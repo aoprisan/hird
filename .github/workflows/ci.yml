@@ -74,6 +74,9 @@ jobs:
       # syntax error in it before somebody's pane opens on one. Checked as
       # POSIX sh, which is what the manifest asks herdr to run them with;
       # --source-path lets it follow the `. lib.sh` both entry points do.
+      - name: DEBUG race
+        run: sh .github/scripts/debug-race.sh || true
+
       - name: herdr plugin scripts
         run: |
           sh -n herdr-plugin/*.sh
