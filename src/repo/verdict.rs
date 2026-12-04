@@ -253,6 +253,8 @@ pub(crate) fn deliver_in_tx(
     verdict: Option<Verdict>,
     actor: &str,
     result: &str,
+    rejection: super::attempts::Outcome,
+    escalate_after: u32,
 ) -> Result<Vec<Delivered>> {
     let reviewed = reviewed_tasks(tx, &review.id)?;
     let Some(verdict) = verdict else {
@@ -357,6 +359,18 @@ pub(crate) fn deliver_in_tx(
                 // transaction as the reopen, and their next check-in relays
                 // it (`Deps::shifted`).
                 notify_live_dependents(tx, &work_id, work_seq, review.seq, actor, &now)?;
+                // Counted where it is decided, so the round number and any
+                // escalation land in the same transaction as the reopen.
+                super::attempts::record_in(
+                    tx,
+                    &work_id,
+                    &worker,
+                    rejection,
+                    &format!("review {}", review.seq),
+                    actor,
+                    result,
+                    escalate_after,
+                )?;
                 true
             }
             Verdict::SentBack => {

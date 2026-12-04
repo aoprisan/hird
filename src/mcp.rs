@@ -1350,6 +1350,10 @@ struct ClaimResult {
     /// answered — an unresolved one would have prevented this claim.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     questions: Vec<QuestionRow>,
+    /// Every earlier attempt at this work that was rejected: whose, by what
+    /// judge, and what the judge said, oldest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    attempts: Vec<crate::model::Attempt>,
     /// What happened to this task before this claim, when it has changed
     /// hands: who held it, how that holding ended, and what moved under them
     /// — because whatever they left uncommitted is in the tree this claim
@@ -1420,6 +1424,16 @@ impl ClaimResult {
                  {reminder}"
             );
         }
+        if let Some(last) = claim.attempts.last() {
+            reminder = format!(
+                "this work has been rejected {} time{} — read `attempts`, newest last, and \
+                 fix what the latest one ({} by {}) says before anything else. {reminder}",
+                claim.attempts.len(),
+                if claim.attempts.len() == 1 { "" } else { "s" },
+                last.outcome,
+                last.source,
+            );
+        }
         if !questions.is_empty() {
             reminder = format!(
                 "read `questions` before continuing — an earlier holder stopped for those \
@@ -1440,6 +1454,7 @@ impl ClaimResult {
             recalled: recall_rows(recalled),
             built_on: ground_rows(claim.ground),
             questions,
+            attempts: claim.attempts,
             previously,
             reminder,
         }
@@ -2173,6 +2188,7 @@ impl HirdMcp {
                 let claim = db
                     .tasks()
                     .gated(self.session.gate.as_deref())
+                    .escalating_after(self.shared.config.max_attempts)
                     .claim_scoped_with_capabilities(
                         args.seq,
                         &actor,
@@ -2221,6 +2237,7 @@ impl HirdMcp {
                 let dispatch = db
                     .tasks()
                     .gated(self.session.gate.as_deref())
+                    .escalating_after(self.shared.config.max_attempts)
                     .claim_next_with_capabilities(
                         &actor,
                         ttl,
@@ -2554,6 +2571,7 @@ impl HirdMcp {
                 let task = db
                     .tasks()
                     .gated(self.session.gate.as_deref())
+                    .escalating_after(self.shared.config.max_attempts)
                     .complete_showing(
                         args.seq,
                         &actor,
@@ -2588,11 +2606,11 @@ impl HirdMcp {
             .with_db(|db| {
                 let evidence = self.witnessed(db, args.seq);
                 footing::settle(db, self.footing(), args.seq);
-                let task = db.tasks().gated(self.session.gate.as_deref()).fail(
-                    args.seq,
-                    &actor,
-                    &args.reason,
-                )?;
+                let task = db
+                    .tasks()
+                    .gated(self.session.gate.as_deref())
+                    .escalating_after(self.shared.config.max_attempts)
+                    .fail(args.seq, &actor, &args.reason)?;
                 Ok::<_, Error>((task, evidence))
             })
             .map_err(stringify)?;
@@ -2879,6 +2897,50 @@ mod tests {
             .unwrap();
         let trail = s.with_db(|db| db.audit().for_task(2)).unwrap();
         assert_eq!(trail[0].role, "reviewer");
+    }
+
+    #[tokio::test]
+    async fn a_claim_hands_over_every_rejected_attempt_and_says_to_read_them() {
+        let s = server();
+        let seq = seed(&s, "write the parser", "");
+        s.with_db(|db| {
+            let ttl = std::time::Duration::from_secs(900);
+            db.tasks().set_review(seq, true, "cli").unwrap();
+            db.scopes()
+                .declare(
+                    seq,
+                    &["src/p.rs".into()],
+                    "cli",
+                    crate::repo::OnConflict::Report,
+                )
+                .unwrap();
+            db.tasks().claim(seq, "codex:b", ttl).unwrap();
+            let review = db.tasks().complete(seq, "codex:b", "built").unwrap();
+            let review = review.review.unwrap();
+            db.tasks().claim(review, "copilot:r", ttl).unwrap();
+            db.tasks()
+                .complete_with(
+                    review,
+                    "copilot:r",
+                    "the lexer drops tabs",
+                    Some(Verdict::SentBack),
+                )
+                .unwrap();
+        });
+        let out = parse(s.task_claim(Parameters(just(seq))).await);
+        assert_eq!(out["attempts"][0]["outcome"], "sent_back");
+        assert_eq!(out["attempts"][0]["output"], "the lexer drops tabs");
+        assert!(
+            out["reminder"]
+                .as_str()
+                .unwrap()
+                .contains("read `attempts`"),
+            "{out}"
+        );
+        // A first claim carries no attempts field at all.
+        let fresh = seed(&s, "another", "");
+        let out = parse(s.task_claim(Parameters(just(fresh))).await);
+        assert!(out.get("attempts").is_none(), "{out}");
     }
 
     #[tokio::test]

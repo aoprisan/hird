@@ -52,6 +52,10 @@ pub struct Claim {
     /// workable again. Handed over on the claim so continuation never depends
     /// on the next agent knowing to inspect history.
     pub questions: Vec<Question>,
+    /// Every earlier attempt at this work that was rejected, with what the
+    /// judge said. Handed over so the claimant starts where the last attempt
+    /// was stopped.
+    pub attempts: Vec<crate::model::Attempt>,
 }
 
 /// The outcome of asking the queue for whatever should be worked next.
@@ -116,11 +120,30 @@ pub struct Finished {
 pub struct Tasks<'a> {
     conn: &'a Connection,
     gate: Option<&'a dyn Gate>,
+    escalate_after: u32,
 }
 
 impl<'a> Tasks<'a> {
     pub(crate) fn new(conn: &'a Connection) -> Tasks<'a> {
-        Tasks { conn, gate: None }
+        Tasks {
+            conn,
+            gate: None,
+            escalate_after: 0,
+        }
+    }
+
+    /// The same repository, escalating a task to a human on every `n`-th
+    /// rejection of its work. Zero, the default, never escalates. A gate's
+    /// own setting wins over this one.
+    pub fn escalating_after(mut self, n: u32) -> Tasks<'a> {
+        self.escalate_after = n;
+        self
+    }
+
+    fn escalation(&self) -> u32 {
+        self.gate
+            .and_then(|gate| gate.escalate_after())
+            .unwrap_or(self.escalate_after)
     }
 
     /// The same repository, with `gate` consulted on every claim and finish.
@@ -931,8 +954,29 @@ impl<'a> Tasks<'a> {
         // `complete`: failing a review means the reading did not happen, and
         // work nobody has judged stays exactly as it was.
         let verdicts = if transition == Transition::Complete {
-            super::verdict::deliver_in_tx(&tx, &task, verdict, actor, result)?
+            super::verdict::deliver_in_tx(
+                &tx,
+                &task,
+                verdict,
+                actor,
+                result,
+                super::attempts::Outcome::SentBack,
+                self.escalation(),
+            )?
         } else {
+            // Failing your own task is a rejected attempt, by the one who
+            // knows the work best. It never asks a question: a failed task is
+            // already the human's to reopen.
+            super::attempts::record_in(
+                &tx,
+                &task.id,
+                actor,
+                super::attempts::Outcome::Failed,
+                "holder",
+                actor,
+                result,
+                0,
+            )?;
             Vec::new()
         };
         // Work marked for review puts itself in front of somebody else the
@@ -1298,6 +1342,7 @@ fn claim_in_tx(
     // one moment it is guaranteed to be listening.
     let ground = deps::ground_for(tx, &id)?;
     let questions = questions::history_for_id(tx, &id)?;
+    let attempts = super::attempts::for_id(tx, &id)?;
 
     let task = fetch_task_by_seq(tx, seq)?.expect("claimed row exists");
     Ok(Claim {
@@ -1307,6 +1352,7 @@ fn claim_in_tx(
         conflicts,
         ground,
         questions,
+        attempts,
     })
 }
 

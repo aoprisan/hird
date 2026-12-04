@@ -87,6 +87,10 @@ fn a_lapse_is_not_a_rejection() {
     // report, and the builder whose lease lapsed may simply take it again.
     assert_eq!(world.db.tasks().get(seq).unwrap().body, body);
     assert!(world.db.verdicts().for_task(seq).unwrap().is_empty());
+    assert!(
+        world.db.attempts().for_task(seq).unwrap().is_empty(),
+        "a lapse counted as an attempt"
+    );
     let trail = kinds(&world, seq);
     assert!(
         !trail.iter().any(|k| k == "reported" || k == "reopened"),

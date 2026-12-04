@@ -13,6 +13,7 @@
 
 use rusqlite::{params, Connection, Transaction};
 
+use super::attempts::{record_in, Outcome, Recorded};
 use super::audit::{append, Move};
 use super::tasks::{fetch_task_by_seq, insert_move};
 use super::verdict::{deliver_in_tx, Delivered};
@@ -101,7 +102,8 @@ pub fn send_back_in(
     source: &str,
     findings: &str,
     evidence: &str,
-) -> Result<Task> {
+    escalate_after: u32,
+) -> Result<(Task, Recorded)> {
     let task = task_in(tx, seq)?;
     if task.status != Status::Done {
         return Err(Error::InvalidTransition {
@@ -110,6 +112,7 @@ pub fn send_back_in(
             transition: "send back",
         });
     }
+    let holder = super::recusal::worker_of(tx, &task.id)?.unwrap_or_default();
     let now = now_ts();
     let note = format!(
         "\n\n---\n\nSent back by {source} ({}):\n\n{}\n",
@@ -158,7 +161,17 @@ pub fn send_back_in(
             Status::Cancelled,
         )?;
     }
-    task_in(tx, seq)
+    let recorded = record_in(
+        tx,
+        &task.id,
+        &holder,
+        Outcome::CiFailed,
+        source,
+        actor,
+        findings,
+        escalate_after,
+    )?;
+    Ok((task_in(tx, seq)?, recorded))
 }
 
 /// Record that finished work is in, with what proves it.
@@ -211,6 +224,7 @@ pub fn rule_in(
     actor: &str,
     verdict: Verdict,
     findings: &str,
+    escalate_after: u32,
 ) -> Result<Vec<Delivered>> {
     let findings = findings.trim();
     if findings.is_empty() {
@@ -246,7 +260,15 @@ pub fn rule_in(
         review.status.as_str(),
         Status::Done,
     )?;
-    deliver_in_tx(tx, &review, Some(verdict), actor, findings)
+    deliver_in_tx(
+        tx,
+        &review,
+        Some(verdict),
+        actor,
+        findings,
+        Outcome::HumanRejected,
+        escalate_after,
+    )
 }
 
 /// The reviews of `work_id` not yet finished, each with its status. A review

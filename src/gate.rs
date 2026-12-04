@@ -54,6 +54,12 @@ pub trait Gate: Send + Sync {
     fn requires_review(&self) -> bool {
         false
     }
+
+    /// After how many rejections a task escalates to a human, overriding the
+    /// queue's own setting. `None` leaves the queue's setting in force.
+    fn escalate_after(&self) -> Option<u32> {
+        None
+    }
 }
 
 #[cfg(test)]

@@ -58,6 +58,8 @@ pub struct Moved {
     pub seq: i64,
     pub from: Stage,
     pub to: Stage,
+    /// Rejected attempts at the work so far, this move's included.
+    pub attempts: usize,
 }
 
 /// One line of the factory board.
@@ -67,6 +69,8 @@ pub struct BoardRow {
     pub title: String,
     pub stage: Stage,
     pub builders: Vec<String>,
+    /// How many times the work has been rejected.
+    pub attempts: usize,
 }
 
 /// The factory over one database, under one policy.
@@ -115,7 +119,15 @@ impl<'a> Factory<'a> {
         )?;
         moves::report_in(&tx, seq, actor, passed, output, evidence)?;
         if !passed {
-            moves::send_back_in(&tx, seq, actor, "CI", output, evidence)?;
+            moves::send_back_in(
+                &tx,
+                seq,
+                actor,
+                "CI",
+                output,
+                evidence,
+                self.policy.max_attempts,
+            )?;
         }
         finish(tx, seq, from)
     }
@@ -165,7 +177,7 @@ impl<'a> Factory<'a> {
                     Decision::Approve => Verdict::Upheld,
                     _ => Verdict::SentBack,
                 };
-                moves::rule_in(&tx, review, actor, verdict, text)?;
+                moves::rule_in(&tx, review, actor, verdict, text, self.policy.max_attempts)?;
                 return finish(tx, seq, from);
             }
             Decision::Answer => {
@@ -199,6 +211,7 @@ impl<'a> Factory<'a> {
             seq,
             from,
             to: self.stage(seq)?,
+            attempts: self.db.attempts().for_task(seq)?.len(),
         })
     }
 
@@ -225,6 +238,7 @@ impl<'a> Factory<'a> {
                 title: task.title.clone(),
                 stage: work_stage(&tx, seq)?,
                 builders: moves::holders_in(&tx, seq)?,
+                attempts: attempts_in(&tx, seq)?,
             });
         }
         tx.commit()?;
@@ -245,8 +259,19 @@ fn work_stage(tx: &Transaction<'_>, seq: i64) -> Result<Stage> {
 
 fn finish(tx: Transaction<'_>, seq: i64, from: Stage) -> Result<Moved> {
     let to = work_stage(&tx, seq)?;
+    let attempts = attempts_in(&tx, seq)?;
     tx.commit()?;
-    Ok(Moved { seq, from, to })
+    Ok(Moved {
+        seq,
+        from,
+        to,
+        attempts,
+    })
+}
+
+fn attempts_in(tx: &Transaction<'_>, seq: i64) -> Result<usize> {
+    let work = task_in(tx, seq)?;
+    repo::attempt_count(tx, &work.id)
 }
 
 fn refuse_unless(seq: i64, roles: &Roles, allowed: &[Role], what: &str) -> Result<()> {

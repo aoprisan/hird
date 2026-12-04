@@ -53,6 +53,16 @@ pub fn upheld_since_completion(conn: &Connection, work_id: &str) -> Result<bool>
     Ok(verdict == "upheld" && completed.is_none_or(|c| at >= c))
 }
 
+/// How many times the work has been rejected.
+pub fn attempt_count(conn: &Connection, task_id: &str) -> Result<usize> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM task_attempts WHERE task_id = ?1",
+        [task_id],
+        |row| row.get(0),
+    )?;
+    Ok(n as usize)
+}
+
 /// Whether the task waits on a human's answer.
 pub fn awaiting_answer(conn: &Connection, task_id: &str) -> Result<bool> {
     Ok(conn.query_row(

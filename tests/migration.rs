@@ -154,3 +154,25 @@ fn events_written_before_the_audit_columns_read_as_unattributed() {
         );
     }
 }
+
+#[test]
+fn work_sent_back_before_attempts_existed_keeps_its_rejection_on_the_record() {
+    let sandbox = Sandbox::new();
+    let db = Db::open(upgraded_copy(&sandbox)).unwrap();
+    // Task 8 was sent back once by review 9, then upheld by review 10.
+    let attempts = db.attempts().for_task(8).unwrap();
+    assert_eq!(attempts.len(), 1, "{attempts:?}");
+    let a = &attempts[0];
+    assert_eq!((a.n, a.outcome.as_str()), (1, "sent_back"));
+    assert_eq!(a.source, "review 9");
+    assert_eq!(a.actor, "codex:bb22");
+    assert_eq!(a.holder, "claude-code:aa11");
+    assert_eq!(a.output, "the error path drops the lock");
+    // Nothing else was ever rejected.
+    for seq in [1, 2, 3, 4, 6, 7, 9, 10, 11, 12] {
+        assert!(
+            db.attempts().for_task(seq).unwrap().is_empty(),
+            "task {seq}"
+        );
+    }
+}

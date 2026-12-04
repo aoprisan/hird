@@ -922,6 +922,23 @@ fn short_time(ts: &str) -> String {
     }
 }
 
+/// One rejected attempt at a task: whose work, who rejected it, and what
+/// they said. Handed to the next claimant so it starts where the last one was
+/// stopped, not where the last one started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attempt {
+    pub n: i64,
+    pub holder: String,
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub model: String,
+    /// `sent_back`, `ci_failed`, `failed` or `human_rejected`.
+    pub outcome: String,
+    pub source: String,
+    pub actor: String,
+    pub output: String,
+    pub at: String,
+}
+
 /// A task whose worker is barred from working another one.
 ///
 /// Carries who that is, so a refusal can name them without a second lookup —

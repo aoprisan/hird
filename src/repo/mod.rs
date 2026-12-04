@@ -3,6 +3,7 @@
 //! The MCP, CLI and TUI layers call these methods and never write SQL of their
 //! own — see the quality bar in DESIGN.md §11.
 
+pub mod attempts;
 mod audit;
 mod bookmark;
 mod deps;
@@ -21,6 +22,7 @@ mod tasks;
 mod verdict;
 mod witness;
 
+pub use attempts::{Attempts, Outcome};
 pub use audit::{Audit, AuditEntry, Move, Stamp};
 pub use bookmark::Bookmarks;
 pub use deps::{dispatch_waves, Claimable, Deps};

@@ -101,6 +101,10 @@ impl Gate for FactoryGate {
     fn requires_review(&self) -> bool {
         true
     }
+
+    fn escalate_after(&self) -> Option<u32> {
+        Some(self.policy.max_attempts)
+    }
 }
 
 #[cfg(test)]
