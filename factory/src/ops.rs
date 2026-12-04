@@ -7,8 +7,9 @@
 
 use hird::db::Db;
 use hird::error::{Error, Result};
-use hird::model::{Task, Verdict};
+use hird::model::{Attempt, Status, Task, TaskLinks, Verdict};
 use hird::repo::moves::{self, task_in};
+use hird::repo::AuditEntry;
 use rusqlite::Transaction;
 use serde::Serialize;
 
@@ -73,6 +74,48 @@ pub struct BoardRow {
     pub attempts: usize,
     /// The dependencies it waits on that are not merged yet, by seq.
     pub waiting_on: Vec<i64>,
+    pub priority: i64,
+    /// Who holds the work now, and until when.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at: Option<String>,
+    /// The review in flight, if one is: open and waiting, or held.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<ReviewRef>,
+    /// The latest CI report on the work: pass (`true`) or fail.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ci: Option<bool>,
+    /// Where the work lives.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub links: Option<TaskLinks>,
+    pub updated_at: String,
+}
+
+/// A review of the work, as the board shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReviewRef {
+    pub seq: i64,
+    pub status: Status,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at: Option<String>,
+}
+
+/// One work task in full, as a viewer opens it: its row, every review of it,
+/// every rejected attempt, and its whole trail.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TaskView {
+    #[serde(flatten)]
+    pub row: BoardRow,
+    pub body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    pub reviews: Vec<ReviewRef>,
+    /// Every rejected attempt in full; the row's `attempts` is their count.
+    pub attempts_detail: Vec<Attempt>,
+    pub trail: Vec<AuditEntry>,
 }
 
 /// The factory over one database, under one policy.
@@ -234,22 +277,68 @@ impl<'a> Factory<'a> {
         let tx = self.db.moves().begin()?;
         let mut rows = Vec::new();
         for seq in repo::work_seqs(&tx, project)? {
-            let task: Task = task_in(&tx, seq)?;
-            rows.push(BoardRow {
-                seq,
-                title: task.title.clone(),
-                stage: work_stage(&tx, seq)?,
-                builders: moves::holders_in(&tx, seq)?,
-                attempts: attempts_in(&tx, seq)?,
-                waiting_on: repo::unmerged_dependencies(&tx, &task.id)?
-                    .into_iter()
-                    .map(|(dep, _)| dep)
-                    .collect(),
-            });
+            rows.push(self.row_in(&tx, seq)?);
         }
         tx.commit()?;
         Ok(rows)
     }
+
+    /// One work task in full, for a viewer.
+    pub fn view(&self, seq: i64) -> Result<TaskView> {
+        let tx = self.db.moves().begin()?;
+        let row = self.row_in(&tx, seq)?;
+        let task = task_in(&tx, seq)?;
+        let reviews = repo::review_statuses(&tx, &task.id)?
+            .into_iter()
+            .map(|(review, _)| review_ref(&tx, review))
+            .collect::<Result<Vec<_>>>()?;
+        tx.commit()?;
+        Ok(TaskView {
+            row,
+            body: task.body,
+            result: task.result,
+            reviews,
+            attempts_detail: self.db.attempts().for_task(seq)?,
+            trail: self.db.audit().for_task(seq)?,
+        })
+    }
+
+    fn row_in(&self, tx: &Transaction<'_>, seq: i64) -> Result<BoardRow> {
+        let task: Task = task_in(tx, seq)?;
+        let review = repo::review_statuses(tx, &task.id)?
+            .into_iter()
+            .find(|(_, status)| matches!(status.as_str(), "open" | "claimed" | "in_progress"))
+            .map(|(review, _)| review_ref(tx, review))
+            .transpose()?;
+        Ok(BoardRow {
+            seq,
+            title: task.title.clone(),
+            stage: work_stage(tx, seq)?,
+            builders: moves::holders_in(tx, seq)?,
+            attempts: attempts_in(tx, seq)?,
+            waiting_on: repo::unmerged_dependencies(tx, &task.id)?
+                .into_iter()
+                .map(|(dep, _)| dep)
+                .collect(),
+            priority: task.priority,
+            holder: task.claimed_by,
+            lease_expires_at: task.lease_expires_at,
+            review,
+            ci: moves::latest_report_in(tx, seq)?,
+            links: self.db.links().for_task(seq)?,
+            updated_at: task.updated_at,
+        })
+    }
+}
+
+fn review_ref(tx: &Transaction<'_>, seq: i64) -> Result<ReviewRef> {
+    let review = task_in(tx, seq)?;
+    Ok(ReviewRef {
+        seq,
+        status: review.status,
+        holder: review.claimed_by,
+        lease_expires_at: review.lease_expires_at,
+    })
 }
 
 fn work_stage(tx: &Transaction<'_>, seq: i64) -> Result<Stage> {

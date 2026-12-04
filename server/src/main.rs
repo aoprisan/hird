@@ -26,6 +26,7 @@
 
 mod factory;
 mod roster;
+mod watch;
 
 #[cfg(test)]
 mod tests;
@@ -196,11 +197,12 @@ async fn main() -> anyhow::Result<()> {
     let config = Config::load_default()?;
     let db_path = config::resolve_db_path(cli.db.as_deref());
     let shared = Arc::new(Shared::new(Db::open(&db_path)?, config.clone()));
-    let fleet = Fleet::assemble(&roster, shared, &config)?;
+    let fleet = Fleet::assemble(&roster, shared.clone(), &config)?;
 
     let app = axum::Router::new()
         .fallback(axum::routing::any(route))
-        .with_state(fleet);
+        .with_state(fleet)
+        .merge(watch::Watch::new(&roster, shared).router());
     let listener = tokio::net::TcpListener::bind((cli.bind.as_str(), cli.port)).await?;
     let addr = listener.local_addr()?;
     println!(
@@ -208,6 +210,7 @@ async fn main() -> anyhow::Result<()> {
         roster.len()
     );
     println!("database: {}", db_path.display());
+    println!("watch:    http://{addr}/watch  (read-only; asks for a roster token)");
     if let Some(policy) = roster.factory() {
         println!(
             "factory: on (max_attempts {}, CI to merge {}, CI before review {})",

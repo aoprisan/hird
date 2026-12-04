@@ -199,3 +199,35 @@ fn a_ci_failure_racing_a_send_back_is_counted_once() {
         assert_eq!(world.stage(seq), Stage::Ready);
     }
 }
+
+/// What a viewer opens: the row as the board draws it, every review of the
+/// work, and every rejected attempt in full beside the count.
+#[test]
+fn the_view_of_rejected_work_carries_its_reviews_attempts_and_ci() {
+    let world = World::new();
+    let seq = world.work_at(Stage::InReview);
+    let row = world.factory().board(Some(PROJECT)).unwrap().remove(0);
+    let review = row.review.clone().expect("the review in flight");
+    assert_eq!(review.holder.as_deref(), Some(actor(Role::Reviewer)));
+    assert!(review.lease_expires_at.is_some());
+    assert_eq!(row.ci, None);
+
+    attempt(&world, seq, Action::ReportFail, Role::Ci).unwrap();
+    let view = world.factory().view(seq).unwrap();
+    assert_eq!(view.row.stage, Stage::Ready);
+    assert_eq!(view.row.ci, Some(false));
+    assert_eq!(view.row.attempts, 1);
+    assert_eq!(view.attempts_detail.len(), 1);
+    assert_eq!(view.attempts_detail[0].outcome, "ci_failed");
+    assert_eq!(view.reviews.len(), 1);
+    assert_eq!(view.reviews[0].status, hird::model::Status::Cancelled);
+    assert!(
+        view.row.review.is_none(),
+        "a cancelled review is not in flight"
+    );
+    assert!(view.trail.iter().any(|e| e.kind == "reported"));
+
+    // A review's own number is not work: the view refuses it by name.
+    let err = world.factory().view(review.seq).unwrap_err();
+    assert!(err.to_string().contains("review of task"), "{err}");
+}

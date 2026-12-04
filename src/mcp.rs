@@ -144,6 +144,26 @@ impl Shared {
             question_herald,
         }
     }
+
+    /// Read the shared database, for a process that serves something beside
+    /// the sessions: a viewer. Held only inside `f`, never across an await.
+    pub fn with_db<T>(&self, f: impl FnOnce(&Db) -> T) -> T {
+        let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        f(&db)
+    }
+
+    /// Sweep expired leases, announcing what comes back when a dispatch hook
+    /// is configured — what a viewer polling the board does, so a board left
+    /// open never shows a dead lease as live, nor swallows a summons.
+    pub fn sweep(&self) {
+        self.with_db(|db| {
+            if self.herald.is_some() {
+                crate::herald::sweep_announcing(db, &self.config, self.herald.as_ref());
+            } else {
+                let _ = db.tasks().sweep_leases();
+            }
+        });
+    }
 }
 
 /// What one connection is: who is calling, from where, and with what.

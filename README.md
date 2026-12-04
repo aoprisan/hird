@@ -1639,6 +1639,29 @@ Four more tools appear beside the twelve, on this server only:
 | `factory_decide` | human | Approve or reject over a reviewer's head, answer an escalation, reopen, cancel. |
 | `factory_board` | anyone | Every task's stage: `ready`, `claimed`, `built`, `in_review`, `approved`, `merged`, `escalated`, `cancelled`. |
 
+**Watching the floor.** `hird-server` also serves `/watch`, a live,
+read-only view of the factory in a browser. Paste any roster token into it.
+It shows:
+
+- the pipeline from `ready` to `merged`, with a dot running along it for
+  every move, and rejections looping back;
+- a lane per stage, where cards slide across as work moves, and each card
+  shows its holder's lease running down, the review in flight, CI, attempts,
+  what it waits on, and the branch and PR;
+- the crew from the roster (identities, harnesses, roles and models, never
+  tokens) with what each is doing now;
+- the audit trail as it lands, with role and model on every move;
+- a drawer per task with its brief, reviews, every rejected attempt in full,
+  and its whole trail.
+
+`just floor` starts a throwaway server and plays a crew through a release over
+real MCP calls, so you can watch it work:
+
+```sh
+just floor
+#   The floor:  http://127.0.0.1:7474/watch#token=…
+```
+
 Stages are derived from what the queue already records, never stored. In a
 factory a dependency clears only once it is merged, so nothing builds on work
 that can still be sent back. Every move lands on the append-only trail with
@@ -1793,6 +1816,8 @@ points `HIRD_DB` at a throwaway file, so running one cannot disturb your board.
 ./examples/protocol.sh          # MCP 2026-07-28 on the wire: no handshake, and who the client says it is
 ./examples/links.sh             # where the work lives: branch, worktree and PR, set by
                                 #   the holder on a check-in and fixed by hand with hird link
+./examples/factory-floor.py     # a crew working hird-server's factory, live at /watch
+                                #   (`just floor`)
 ```
 
 They open real `hird mcp` sessions and send the tool calls a harness would,

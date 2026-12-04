@@ -132,8 +132,8 @@ choice, not a stopgap.
 **The factory, further out.** v3.4 put roles, gates and merges on the
 central queue. Three things it left for when someone needs them:
 
-- A factory view in the TUI and `hird web`. Today the stages are on
-  `factory_board` and nowhere a human looks without a token.
+- A factory view in the TUI. `hird-server` draws the floor at `/watch`,
+  but someone at the server's own terminal has only `factory_board`.
 - A `require_ci_before_review` default worth arguing about once a real CI is
   wired in.
 - Attempts on `hird agents --record`, which would show whose work survives a

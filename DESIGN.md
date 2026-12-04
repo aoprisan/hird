@@ -2479,6 +2479,36 @@ therefore announced by the merge that clears its last dependency, and never
 by the completion or approval before it. Cycles are refused as before, on
 every path.
 
+### Watching the floor
+
+`hird-server` serves `/watch`, the factory drawn live in a browser. It is
+`hird web`'s posture moved to where the roster is:
+
+- **It is read-only.** Every route is a `GET`, and the page has no button
+  that writes.
+- **It asks for a token.** The page itself carries no data. Its two data
+  routes (`/watch/api/floor` and `/watch/api/task/{seq}`) take any roster
+  token, refused with the same answer the MCP endpoint gives, because any
+  role may read the board. They show only the caller's project.
+- **It shows no tokens.** The crew is drawn from the roster's identities,
+  harnesses, roles and models.
+
+The page polls once a second, and each poll sweeps expired leases first, as
+`hird web` does, so a builder who walked away shows as gone rather than as
+working. One answer carries the whole board and the trail since the page's
+cursor, read with `Audit::trail` in insertion order. The page finds each
+move by comparing stages between polls rather than from event kinds, because
+a stage is derived and the trail records statuses. That is what drives the
+animation: a card slides to its new lane, and a dot runs along the pipeline
+from the old stage to the new one.
+
+`examples/factory-floor.py` (`just floor`) gives it something to watch. It
+starts a throwaway server and plays a crew through a release over real MCP
+calls: builders, reviewers, CI, a human, a lapsed lease and an escalation.
+The first run of it found a bug no test had. The factory's forced review
+was being filed for reviews too, so every verdict filed a review of the
+review. That bug is now fixed and has a test of its own.
+
 ### What it deliberately does not do
 
 - **No router, no scheduler.** Roles say who *may* take a task, never who

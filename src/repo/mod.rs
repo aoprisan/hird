@@ -24,7 +24,7 @@ mod verdict;
 mod witness;
 
 pub use attempts::{Attempts, Outcome};
-pub use audit::{Audit, AuditEntry, Move, Stamp};
+pub use audit::{Audit, AuditEntry, Move, Stamp, TrailEntry};
 pub use bookmark::Bookmarks;
 pub use deps::{dispatch_waves, Claimable, Deps};
 pub use events::{Events, FeedEvent, FeedFilter, ReplayedTask};

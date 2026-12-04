@@ -3,7 +3,7 @@
 use serde::Deserialize;
 
 /// How strict the factory is.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {
     /// A reviewer's harness must differ from the harness of every hand that

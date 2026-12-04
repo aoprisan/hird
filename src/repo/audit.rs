@@ -31,6 +31,18 @@ pub struct AuditEntry {
     pub evidence: String,
 }
 
+/// One row of a project's trail, as a live view follows it: the row's place
+/// in the trail (`cursor`, strictly increasing), the task it belongs to, and
+/// every audit column.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TrailEntry {
+    pub cursor: i64,
+    pub seq: i64,
+    pub title: String,
+    #[serde(flatten)]
+    pub entry: AuditEntry,
+}
+
 /// What a session was running as, declared once.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Stamp {
@@ -112,6 +124,64 @@ impl<'a> Audit<'a> {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+}
+
+impl Audit<'_> {
+    /// The trail of `project` (or of every project), in the order it was
+    /// written. With `after`, the rows written since that cursor, oldest
+    /// first, at most `limit` of them; without it, the latest `limit` rows,
+    /// oldest first — where a view starts before it follows.
+    pub fn trail(
+        &self,
+        project: Option<&str>,
+        after: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<TrailEntry>> {
+        let limit = limit.clamp(1, 1_000) as i64;
+        let sql = "SELECT e.rowid, t.seq, t.title, e.at, e.actor, e.model, e.role, e.kind,
+                          e.from_state, e.to_state, e.detail, e.evidence
+                   FROM task_events e JOIN tasks t ON t.id = e.task_id
+                   WHERE (?1 IS NULL OR t.project = ?1) AND e.rowid > ?2
+                   ORDER BY e.rowid DESC LIMIT ?3";
+        let following = "SELECT * FROM (SELECT e.rowid, t.seq, t.title, e.at, e.actor, e.model,
+                          e.role, e.kind, e.from_state, e.to_state, e.detail, e.evidence
+                   FROM task_events e JOIN tasks t ON t.id = e.task_id
+                   WHERE (?1 IS NULL OR t.project = ?1) AND e.rowid > ?2
+                   ORDER BY e.rowid ASC LIMIT ?3)";
+        let mut stmt = self
+            .conn
+            .prepare(if after.is_some() { following } else { sql })?;
+        let rows = stmt.query_map(params![project, after.unwrap_or(0), limit], |row| {
+            Ok(TrailEntry {
+                cursor: row.get(0)?,
+                seq: row.get(1)?,
+                title: row.get(2)?,
+                entry: AuditEntry {
+                    at: row.get(3)?,
+                    actor: row.get(4)?,
+                    model: row.get(5)?,
+                    role: row.get(6)?,
+                    kind: row.get(7)?,
+                    from_state: row.get(8)?,
+                    to_state: row.get(9)?,
+                    detail: row.get(10)?,
+                    evidence: row.get(11)?,
+                },
+            })
+        })?;
+        let mut out = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        out.sort_by_key(|e| e.cursor);
+        Ok(out)
+    }
+
+    /// When an actor whose name starts with `prefix` last wrote to the trail.
+    pub fn last_seen(&self, prefix: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row(
+            "SELECT MAX(at) FROM task_events WHERE substr(actor, 1, length(?1)) = ?1",
+            [prefix],
+            |row| row.get(0),
+        )?)
     }
 }
 
@@ -268,5 +338,43 @@ mod tests {
             .map(|(a, b)| (a.to_string(), b.to_string()))
             .collect();
         assert_eq!(moves, want);
+    }
+}
+
+#[cfg(test)]
+mod trail_tests {
+    use crate::db::Db;
+
+    #[test]
+    fn the_trail_starts_at_its_tail_and_then_follows_from_a_cursor() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.tasks().create("/p", "a", "", 0, "cli").unwrap().seq;
+        db.tasks().create("/elsewhere", "x", "", 0, "cli").unwrap();
+        let b = db.tasks().create("/p", "b", "", 0, "cli").unwrap().seq;
+        let tail = db.audit().trail(Some("/p"), None, 1).unwrap();
+        assert_eq!(tail.len(), 1);
+        assert_eq!((tail[0].seq, tail[0].entry.kind.as_str()), (b, "created"));
+
+        let all = db.audit().trail(Some("/p"), None, 50).unwrap();
+        assert_eq!(all.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![a, b]);
+        assert!(all[0].cursor < all[1].cursor);
+
+        let ttl = std::time::Duration::from_secs(60);
+        db.tasks().claim(a, "ana/codex:1", ttl).unwrap();
+        let since = db
+            .audit()
+            .trail(Some("/p"), Some(all[1].cursor), 50)
+            .unwrap();
+        assert_eq!(since.len(), 1);
+        assert_eq!(since[0].entry.kind, "claimed");
+        assert_eq!(since[0].entry.to_state, "claimed");
+        assert!(db
+            .audit()
+            .trail(Some("/p"), Some(since[0].cursor), 50)
+            .unwrap()
+            .is_empty());
+
+        assert!(db.audit().last_seen("ana/codex:").unwrap().is_some());
+        assert!(db.audit().last_seen("ben/").unwrap().is_none());
     }
 }
