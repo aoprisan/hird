@@ -1,23 +1,27 @@
 [package]
 name = "hird-server"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.88"
 description = "The central queue: hird served over HTTP for harnesses on other machines."
 license = "MIT OR Apache-2.0"
-publish = false
+repository = "https://github.com/aoprisan/hird"
+readme = "README.md"
+keywords = ["mcp", "agent", "queue", "server", "http"]
+categories = ["command-line-utilities", "development-tools", "web-programming::http-server"]
 
 [[bin]]
 name = "hird-server"
 path = "src/main.rs"
 
 [dependencies]
-hird = { path = ".." }
-hird-factory = { path = "../factory" }
+hird = { path = "..", version = "0.3.0" }
+hird-factory = { path = "../factory", version = "0.3.0" }
 anyhow = "1"
 axum = "0.8"
 clap = { version = "4", features = ["derive", "env", "wrap_help"] }
-rmcp = { version = "=3.0.0-beta.4", features = ["server", "macros", "transport-streamable-http-server"] }
+getrandom = "0.4"
+rmcp = { version = "3.12.1", features = ["server", "macros", "transport-streamable-http-server"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 schemars = "1"

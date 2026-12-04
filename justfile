@@ -21,6 +21,10 @@ test:
 serve roster="examples/factory-roster.toml" port="7474":
     cargo run --quiet -p hird-server -- --roster {{roster}} --port {{port}}
 
+# Set up a software factory to try (in ./hird-factory), print the guide, and serve it.
+quickstart *args:
+    cargo run --quiet -p hird-server -- quickstart {{args}}
+
 # Watch a factory run live: a throwaway hird-server, a crew of builders,
 # reviewers, CI and a human working it, and the floor at /watch.
 floor port="7474": build

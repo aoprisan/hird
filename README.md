@@ -74,7 +74,9 @@ Append `-s -- --install-skill` to the `sh` to also install the agent skill,
 and set `HIRD_VERSION=v0.2.2` to pin a release instead of taking the latest.
 
 With a Rust toolchain, `cargo install hird --locked` gets the same binary
-from crates.io, and from a checkout:
+from crates.io (and `cargo install hird-server --locked` gets
+[the central queue](#the-central-queue-over-http), factory included), and from
+a checkout:
 
 ```sh
 ./scripts/install.sh --install-skill
@@ -1532,8 +1534,25 @@ one over HTTP is a different kind of program, so it is a different binary.
 HTTP dependency ever reaches the local one.
 
 ```sh
+cargo install hird-server --locked
 hird-server --roster roster.toml --bind 127.0.0.1 --port 7474
 ```
+
+The software factory comes with it: there is nothing else to install. To try
+one in five minutes:
+
+```sh
+hird-server quickstart                     # claude-code and codex by default
+hird-server quickstart --harness gemini --harness opencode
+```
+
+It writes a `hird-factory/` directory: a factory roster with fresh tokens (you
+as the human, one builder-reviewer token per agent harness, and CI), the
+snippet that connects each harness, `ci` and `human` scripts for the moves no
+agent makes, and a playground git repository with a three-task sample release
+already filed. Then it prints a step-by-step guide (also saved as `GUIDE.md`)
+and serves. Run it again to come back to the same tokens and the same board,
+or pass `--project /path/to/repo` to set one up for a real repository.
 
 The roster ([`examples/roster.toml`](examples/roster.toml)) is the whole
 authorization story: a bearer token per person, and the session that token
@@ -1605,7 +1624,9 @@ is [an open question](REMOTE.md), not an oversight.
 Give roster entries `roles` and the central queue becomes the backbone of a
 software factory. Builders build, reviewers who built none of it review it, CI
 gates it, and humans decide. Work is finished when it is merged, not when its
-author says so. [`examples/factory-roster.toml`](examples/factory-roster.toml)
+author says so. To try one before writing a roster, run `hird-server
+quickstart` ([above](#the-central-queue-over-http)): it sets one up, prints a
+guide, and serves it. [`examples/factory-roster.toml`](examples/factory-roster.toml)
 is a complete roster, and `just serve` runs it:
 
 ```toml
@@ -1668,6 +1689,11 @@ real MCP calls, so you can watch it work:
 just floor
 #   The floor:  http://127.0.0.1:7474/watch#token=…
 ```
+
+`./examples/factory.sh` is the same server with the crew on a script instead:
+one release, every stage, and each refusal the factory exists to make, the
+same way every time. [The factory page](https://aoprisan.github.io/hird/factory.html)
+plays that run back step by step.
 
 Stages are derived from what the queue already records, never stored. In a
 factory a dependency clears only once it is merged, so nothing builds on work
@@ -1823,6 +1849,8 @@ points `HIRD_DB` at a throwaway file, so running one cannot disturb your board.
 ./examples/protocol.sh          # MCP 2026-07-28 on the wire: no handshake, and who the client says it is
 ./examples/links.sh             # where the work lives: branch, worktree and PR, set by
                                 #   the holder on a check-in and fixed by hand with hird link
+./examples/factory.sh           # the factory, one gate at a time: a release walked from
+                                #   ready to merged, every refusal on the way
 ./examples/factory-floor.py     # a crew working hird-server's factory, live at /watch
                                 #   (`just floor`)
 ```

@@ -118,15 +118,12 @@ impl Sandbox {
 }
 
 /// Path to the binary under test, as produced by cargo for this test run.
+///
+/// Cargo hands integration tests the path of every binary in the package.
+/// Guessing it from where the test executable sits stopped working when
+/// cargo moved test executables out of `target/<profile>/deps`.
 pub fn bin() -> PathBuf {
-    // `current_exe` is target/<profile>/deps/<test>-<hash>; the binary sits two
-    // levels up.
-    let mut path = std::env::current_exe().expect("current exe");
-    path.pop();
-    if path.ends_with("deps") {
-        path.pop();
-    }
-    path.join(format!("hird{}", std::env::consts::EXE_SUFFIX))
+    PathBuf::from(env!("CARGO_BIN_EXE_hird"))
 }
 
 /// Assert a path exists, with a message naming it.

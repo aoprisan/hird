@@ -2539,6 +2539,37 @@ The first run of it found a bug no test had. The factory's forced review
 was being filed for reviews too, so every verdict filed a review of the
 review. That bug is now fixed and has a test of its own.
 
+### Getting started: `hird-server quickstart`
+
+A factory is four kinds of token, a policy, and a harness configured per
+token. That is a lot to get right before seeing anything work, so
+`hird-server quickstart` writes all of it into one directory and says what to
+do next:
+
+- **The roster** has fresh 32-byte tokens from the operating system. The
+  person running it is `human`, and each agent harness asked for (`claude-code`
+  and `codex` unless told otherwise) gets one token with both `builder` and
+  `reviewer`. That is the smallest crew in which every piece of work has a
+  reviewer, because no harness may review what it built.
+- **A playground** is the project unless `--project` names one: a fresh git
+  repository with a three-task sample release filed, the second and third
+  waiting on the first. The person's own code is never touched the first
+  time.
+- **The derived files** are a connection snippet per harness, with its
+  token, and `ci` and `human` scripts that make one 2026-07-28 tool call per
+  command over curl. Without the scripts the guide would have to teach
+  JSON-RPC before it could teach the factory. With them, CI is the person
+  running the tests.
+- **The guide** is printed, saved as `GUIDE.md`, and then the server runs
+  as `hird-server --roster` would, with the witness off.
+
+The directory is the state. A second run reads the roster back instead of
+writing one, so tokens already pasted into a harness keep working, and it
+files the sample only into a database it created. Every file holding a token
+is written owner-only. Nothing here is a second way to configure a server:
+the roster is an ordinary roster, and `hird-server --roster` serves it the
+same way.
+
 ### What it deliberately does not do
 
 - **No router, no scheduler.** Roles say who *may* take a task, never who
