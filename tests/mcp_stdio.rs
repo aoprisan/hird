@@ -1259,7 +1259,11 @@ fn discovery_answers_without_a_handshake_and_offers_the_current_spec() {
 
     let response = session.request("server/discover", json!({}));
     let result = &response["result"];
-    assert_eq!(result["serverInfo"]["name"], "hird");
+    // The spec moved the server's own description into `_meta`.
+    assert_eq!(
+        result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "hird"
+    );
     assert!(result["capabilities"]["tools"].is_object());
 
     let versions: Vec<&str> = result["supportedVersions"]
@@ -1427,6 +1431,41 @@ fn a_stateless_agent_and_a_handshaking_one_share_one_queue() {
     legacy.shutdown();
 }
 
+/// Discovery is a whole conversation: a client may ask, read the answer and
+/// hang up without ever opening a session, and that is a clean exit, not an
+/// error for the harness to report.
+#[test]
+fn a_client_that_only_discovers_leaves_a_clean_exit() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let sandbox = Sandbox::new();
+    let mut child = sandbox
+        .command()
+        .arg("mcp")
+        .env("HIRD_HARNESS", "claude-code")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn hird mcp");
+    let request = json!({
+        "jsonrpc": "2.0", "id": 0, "method": "server/discover",
+        "params": {"_meta": support::request_meta(support::CLIENT_NAME)},
+    });
+    writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
+    let output = child.wait_with_output().expect("wait for hird mcp");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("supportedVersions"), "{stdout}");
+    assert!(
+        output.status.success(),
+        "exit {:?}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// A request that cannot open a connection is answered rather than dropped.
 ///
 /// The SDK's own response to an unopenable first message is to close the
@@ -1445,16 +1484,15 @@ fn an_opening_request_that_cannot_open_anything_is_answered() {
     let error = response.get("error").unwrap_or_else(|| {
         panic!("a request missing its required metadata was served: {response}")
     });
-    assert_eq!(error["code"], -32600);
+    // Invalid params, naming exactly the fields that are missing.
+    assert_eq!(error["code"], -32602);
     let message = error["message"].as_str().unwrap_or_default();
-    for expected in ["initialize", "clientInfo", "_meta"] {
+    for expected in ["_meta", "clientCapabilities"] {
         assert!(message.contains(expected), "{message}");
     }
 
-    // And hird stands down rather than serving a session it never opened,
-    // saying the same thing to the human reading the harness's log.
-    let stderr = session.wait_for_exit();
-    assert!(stderr.contains("clientInfo"), "{stderr}");
+    // And hird stands down rather than serving a session it never opened.
+    session.wait_for_exit();
 }
 
 /// A version hird does not implement is refused by name, rather than being

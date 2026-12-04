@@ -222,7 +222,7 @@ discover() {
         "$(stateless_meta)" | env -u HIRD_HARNESS "$HIRD_BIN" mcp 2>/dev/null)
     if command -v jq >/dev/null 2>&1; then
         printf '%s\n' "$out" | jq -r '.result
-            | "server:  \(.serverInfo.name) \(.serverInfo.version)",
+            | "server:  \(._meta."io.modelcontextprotocol/serverInfo" | "\(.name) \(.version)")",
               "speaks:  \(.supportedVersions | join(", "))",
               "caching: \(.cacheScope), ttl \(.ttlMs)ms"'
     else

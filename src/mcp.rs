@@ -20,7 +20,7 @@ use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, DiscoverResult, ErrorCode, Implementation,
-    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerInfo,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::RequestContext;
 use rmcp::{tool, tool_handler, tool_router, ErrorData, RoleServer, ServerHandler, ServiceExt};
@@ -75,6 +75,11 @@ pub async fn serve_session(
             refuse_opener(opener.as_ref());
             anyhow::bail!("this connection was never opened: {SELF_CONTAINED}");
         }
+        // The client hung up before opening a session: after `server/discover`
+        // alone, which is a whole conversation in 2026-07-28, or after the SDK
+        // answered a malformed opener with the field it lacks. Neither is a
+        // failure of this process.
+        Err(rmcp::service::ServerInitializeError::ConnectionClosed(_)) => return Ok(()),
         Err(other) => return Err(other.into()),
     };
     running.waiting().await?;
@@ -2794,8 +2799,8 @@ impl HirdMcp {
 
 #[tool_handler]
 impl ServerHandler for HirdMcp {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(
                 Implementation::new("hird", env!("CARGO_PKG_VERSION"))
                     .with_title("hird work queue & memory"),
