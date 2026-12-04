@@ -225,6 +225,7 @@
   <details class="nav-body" open>
   <summary>Contents</summary>
   <ol>
+    <li><a href="#start">Get started in five minutes</a></li>
     <li><a href="#idea">What the factory adds</a></li>
     <li><a href="#watch">One release, step by step</a></li>
     <li><a href="#beats">The run, in words</a></li>
@@ -260,11 +261,58 @@
     <strong>merged</strong>, not when its author says so.
   </p>
   <div class="cta">
-    <a class="primary" href="#watch">Step through a release</a>
+    <a class="primary" href="#start">Get started</a>
+    <a href="#watch">Step through a release</a>
     <a href="#run">Run the example</a>
     <a href="https://github.com/aoprisan/hird/blob/main/examples/factory.sh">examples/factory.sh</a>
   </div>
 </header>
+
+<section id="start">
+<h2>Get started in five minutes</h2>
+
+<p>
+  You need two agent harnesses, so that each can review what the other
+  built, and a Rust toolchain. One command sets up everything else and walks
+  you through it.
+</p>
+
+<pre><code><span class="k">cargo install</span> hird-server --locked
+<span class="k">hird-server quickstart</span>                       <span class="c"># claude-code and codex by default</span>
+<span class="k">hird-server quickstart</span> --harness gemini --harness opencode</code></pre>
+
+<p>It writes a <code>hird-factory/</code> directory:</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>File</th><th>What it is</th></tr></thead>
+  <tbody>
+    <tr><td><code>roster.toml</code></td><td>A factory roster with fresh tokens: you as <code>human</code>, one builder-and-reviewer token per agent harness, and <code>ci</code>.</td></tr>
+    <tr><td><code>connect/&lt;harness&gt;.md</code></td><td>The command or config that connects that harness, with its token filled in.</td></tr>
+    <tr><td><code>ci</code>, <code>human</code></td><td>Scripts for the moves no agent makes: <code>ci pass 1</code>, <code>ci merge 1</code>, <code>human answer 3 "&hellip;"</code>, <code>human board</code>.</td></tr>
+    <tr><td><code>playground/</code></td><td>A git repository with a sample release already filed: <em>Write fizzbuzz</em>, then <em>Test</em> and <em>Document</em> it, which wait on the first until it is merged.</td></tr>
+    <tr><td><code>GUIDE.md</code></td><td>The steps, which it also prints before it starts serving.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Then it serves, and the guide takes you through one lap of the factory:</p>
+
+<ol class="numbered">
+  <li><strong>Watch the floor.</strong> Open the <code>/watch</code> link it prints.</li>
+  <li><strong>Connect your agents.</strong> One snippet each, from <code>connect/</code>.</li>
+  <li><strong>Put them to work.</strong> Start each in the playground and say <em>work the hird queue</em>. One builds; the other is the only one allowed to review it.</li>
+  <li><strong>Be CI.</strong> Run the tests, then <code>./ci pass 1</code> or <code>./ci fail 1 "what broke"</code>.</li>
+  <li><strong>Merge.</strong> <code>./ci merge 1</code> records the playground&rsquo;s HEAD, and frees the two tasks waiting on it.</li>
+  <li><strong>Decide.</strong> <code>./human</code> approves, rejects, answers escalations, reopens and cancels.</li>
+</ol>
+
+<p>
+  Run it again to come back: the same tokens and the same board. When you are
+  ready for real work, <code>hird-server quickstart --dir factory --project /path/to/repo</code>
+  sets the same thing up for your repository, with nothing filed for you.
+</p>
+</section>
 
 <section id="idea">
 <h2>What the factory adds</h2>
@@ -429,7 +477,10 @@ roles = ["builder"]</code></pre>
   database with a generated roster, so nothing touches your real queue.
 </p>
 
-<pre><code><span class="c"># the run on this page: scripted, the same every time</span>
+<pre><code><span class="c"># a factory of your own, with a guide</span>
+<span class="k">hird-server quickstart</span>
+
+<span class="c"># the run on this page: scripted, the same every time</span>
 <span class="k">./examples/factory.sh</span>              <span class="c"># prints every call and the server's answer</span>
 <span class="k">./examples/factory.sh</span> --pause      <span class="c"># stops between acts; open the /watch URL it prints</span>
 

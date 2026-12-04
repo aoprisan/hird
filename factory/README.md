@@ -9,6 +9,7 @@ into a factory. To run one, install the server:
 
 ```sh
 cargo install hird-server --locked
+hird-server quickstart     # a factory to try, a guide, and a server
 ```
 
 What it holds:

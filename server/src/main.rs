@@ -25,6 +25,7 @@
 //! the queue is touched.
 
 mod factory;
+mod quickstart;
 mod roster;
 mod watch;
 
@@ -39,7 +40,7 @@ use axum::body::Body;
 use axum::extract::State;
 use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
-use clap::Parser;
+use clap::{Args, Parser, Subcommand};
 use hird::config::{self, Config};
 use hird::identity::AgentId;
 use hird::mcp::{HirdMcp, Session, Shared};
@@ -65,12 +66,17 @@ type Endpoint = StreamableHttpService<FactoryMcp, LocalSessionManager>;
                   maps to a person. Every claim is still atomic, because there is still \
                   one SQLite file.\n\n\
                   Terminate TLS in front of this: it speaks plain HTTP, and a bearer \
-                  token on an unencrypted connection is a token you have given away."
+                  token on an unencrypted connection is a token you have given away.\n\n\
+                  New here? `hird-server quickstart` sets up a software factory to try, \
+                  tells you what to do with it, and serves it.",
+    subcommand_negates_reqs = true
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
     /// The roster file: which tokens may connect, and as whom.
-    #[arg(long, value_name = "PATH")]
-    roster: PathBuf,
+    #[arg(long, value_name = "PATH", required = true)]
+    roster: Option<PathBuf>,
     /// Address to listen on.
     #[arg(long, default_value = "127.0.0.1", value_name = "ADDR")]
     bind: String,
@@ -80,6 +86,48 @@ struct Cli {
     /// Database file to use. Overrides HIRD_DB and the default location.
     #[arg(long, value_name = "PATH")]
     db: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Set up a software factory to try, print a step-by-step guide, and serve it.
+    ///
+    /// Writes everything into one directory: a factory roster with fresh tokens
+    /// (you as the human, one builder-reviewer token per agent harness, and CI),
+    /// a database, the snippet that connects each harness, `ci` and `human`
+    /// scripts for the moves no agent makes, and GUIDE.md. Without --project
+    /// the project is a playground git repository with a three-task sample
+    /// release already filed. Run it again to come back: the same tokens, the
+    /// same board.
+    Quickstart(QuickstartArgs),
+}
+
+#[derive(Debug, Args)]
+struct QuickstartArgs {
+    /// Where the factory lives. Created if missing; reused if already set up.
+    #[arg(long, default_value = "hird-factory", value_name = "DIR")]
+    dir: PathBuf,
+    /// An agent harness to give a token: claude-code, codex, copilot,
+    /// copilot-cli, gemini, opencode, or any other name. Repeatable. Two or
+    /// more, so that each can review what the other built.
+    #[arg(
+        long = "harness",
+        value_name = "NAME",
+        default_values_t = ["claude-code".to_string(), "codex".to_string()]
+    )]
+    harnesses: Vec<String>,
+    /// Work on this repository instead of a playground. Nothing is filed for you.
+    #[arg(long, value_name = "PATH")]
+    project: Option<PathBuf>,
+    /// Address to listen on.
+    #[arg(long, default_value = "127.0.0.1", value_name = "ADDR")]
+    bind: String,
+    /// Port to listen on.
+    #[arg(long, default_value_t = 7474)]
+    port: u16,
+    /// Set up and print the guide, but do not start serving.
+    #[arg(long)]
+    no_serve: bool,
 }
 
 /// One roster entry's way in, by lifecycle.
@@ -248,17 +296,61 @@ async fn route(State(fleet): State<Fleet>, request: Request<Body>) -> Response {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let roster = Roster::load(&cli.roster)?;
+    if let Some(Command::Quickstart(args)) = cli.command {
+        return quickstart(args).await;
+    }
+    let roster_path = cli
+        .roster
+        .expect("clap requires --roster without a subcommand");
+    let roster = Roster::load(&roster_path)?;
     let config = Config::load_default()?;
     let db_path = config::resolve_db_path(cli.db.as_deref());
-    let shared = Arc::new(Shared::new(Db::open(&db_path)?, config.clone()));
-    let fleet = Fleet::assemble(&roster, shared.clone(), &config)?;
+    serve(&roster, &db_path, config, &cli.bind, cli.port).await
+}
+
+/// Set a factory up (or find it), say what to do with it, and serve it.
+async fn quickstart(args: QuickstartArgs) -> anyhow::Result<()> {
+    let ready = quickstart::prepare(&quickstart::Options {
+        dir: args.dir,
+        harnesses: args.harnesses,
+        project: args.project,
+        bind: args.bind.clone(),
+        port: args.port,
+    })?;
+    println!("{}", ready.guide);
+    if args.no_serve {
+        let roster = ready.roster.display();
+        println!(
+            "Not serving (--no-serve). Start it with:\n\n    hird-server --roster {roster} --db {} --bind {} --port {}\n",
+            ready.db.display(),
+            args.bind,
+            args.port
+        );
+        return Ok(());
+    }
+    let roster = Roster::load(&ready.roster)?;
+    // The server reads no one's working tree: the agents may be anywhere.
+    let mut config = Config::load_default()?;
+    config.witness = false;
+    println!("Serving. Leave this running; Ctrl-C stops it.\n");
+    serve(&roster, &ready.db, config, &args.bind, args.port).await
+}
+
+async fn serve(
+    roster: &Roster,
+    db_path: &std::path::Path,
+    config: Config,
+    bind: &str,
+    port: u16,
+) -> anyhow::Result<()> {
+    let shared = Arc::new(Shared::new(Db::open(db_path)?, config.clone()));
+    let fleet = Fleet::assemble(roster, shared.clone(), &config)?;
 
     let app = axum::Router::new()
         .fallback(axum::routing::any(route))
         .with_state(fleet)
-        .merge(watch::Watch::new(&roster, shared).router());
-    let listener = tokio::net::TcpListener::bind((cli.bind.as_str(), cli.port)).await?;
+        .merge(watch::Watch::new(roster, shared).router());
+    let listener = tokio::net::TcpListener::bind((bind, port)).await?;
     let addr = listener.local_addr()?;
     println!(
         "hird-server on http://{addr}  ({} in the roster)",

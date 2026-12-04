@@ -1538,7 +1538,21 @@ cargo install hird-server --locked
 hird-server --roster roster.toml --bind 127.0.0.1 --port 7474
 ```
 
-The software factory comes with it: there is nothing else to install.
+The software factory comes with it: there is nothing else to install. To try
+one in five minutes:
+
+```sh
+hird-server quickstart                     # claude-code and codex by default
+hird-server quickstart --harness gemini --harness opencode
+```
+
+It writes a `hird-factory/` directory: a factory roster with fresh tokens (you
+as the human, one builder-reviewer token per agent harness, and CI), the
+snippet that connects each harness, `ci` and `human` scripts for the moves no
+agent makes, and a playground git repository with a three-task sample release
+already filed. Then it prints a step-by-step guide (also saved as `GUIDE.md`)
+and serves. Run it again to come back to the same tokens and the same board,
+or pass `--project /path/to/repo` to set one up for a real repository.
 
 The roster ([`examples/roster.toml`](examples/roster.toml)) is the whole
 authorization story: a bearer token per person, and the session that token
@@ -1610,7 +1624,9 @@ is [an open question](REMOTE.md), not an oversight.
 Give roster entries `roles` and the central queue becomes the backbone of a
 software factory. Builders build, reviewers who built none of it review it, CI
 gates it, and humans decide. Work is finished when it is merged, not when its
-author says so. [`examples/factory-roster.toml`](examples/factory-roster.toml)
+author says so. To try one before writing a roster, run `hird-server
+quickstart` ([above](#the-central-queue-over-http)): it sets one up, prints a
+guide, and serves it. [`examples/factory-roster.toml`](examples/factory-roster.toml)
 is a complete roster, and `just serve` runs it:
 
 ```toml

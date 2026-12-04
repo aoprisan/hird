@@ -22,6 +22,17 @@ identity = "ana"
 harness = "claude-code"
 ```
 
+**New here?** One command sets up a software factory to try and walks you
+through it:
+
+```sh
+hird-server quickstart
+```
+
+It writes a roster with fresh tokens, a connection snippet per agent harness,
+`ci` and `human` helper scripts, and a playground with a sample release
+already filed, prints a step-by-step guide, and serves.
+
 Give the workers `roles` and a `[factory]` table and it becomes the backbone
 of a software factory: builders build, reviewers who held none of the work
 review it, CI gates it, and a human decides. Work is finished when it is
