@@ -1,5 +1,5 @@
 [workspace]
-members = ["server"]
+members = ["server", "factory"]
 
 [package]
 name = "hird"

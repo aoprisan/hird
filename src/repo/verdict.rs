@@ -247,7 +247,7 @@ impl<'a> Verdicts<'a> {
 /// verdict, a task without must not, and both refusals say exactly what to do
 /// instead, because the agent reading them is mid-completion and has nobody
 /// to ask.
-pub(super) fn deliver_in_tx(
+pub(crate) fn deliver_in_tx(
     tx: &Transaction<'_>,
     review: &crate::model::Task,
     verdict: Option<Verdict>,

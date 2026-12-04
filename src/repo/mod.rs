@@ -9,6 +9,7 @@ mod deps;
 mod events;
 pub(crate) mod footing;
 mod memory;
+pub mod moves;
 mod plan;
 mod questions;
 mod recall;
@@ -55,7 +56,7 @@ pub(crate) fn new_id() -> String {
 /// `busy_timeout` instead of deadlocking on a deferred read-to-write upgrade
 /// (which SQLite fails without retrying). One function so that posture is
 /// stated once and no repository can quietly open a weaker one.
-pub(crate) fn immediate_tx(
+pub fn immediate_tx(
     conn: &rusqlite::Connection,
 ) -> crate::error::Result<rusqlite::Transaction<'_>> {
     Ok(rusqlite::Transaction::new_unchecked(

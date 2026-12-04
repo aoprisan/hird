@@ -842,6 +842,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "hird-factory"
+version = "0.2.2"
+dependencies = [
+ "hird",
+ "rusqlite",
+ "serde",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "hird-server"
 version = "0.2.2"
 dependencies = [

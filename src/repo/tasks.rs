@@ -1371,7 +1371,7 @@ fn require_holder(conn: &Connection, seq: i64, actor: &str) -> Result<Task> {
     Ok(task)
 }
 
-fn fetch_task_by_seq(conn: &Connection, seq: i64) -> rusqlite::Result<Option<Task>> {
+pub(crate) fn fetch_task_by_seq(conn: &Connection, seq: i64) -> rusqlite::Result<Option<Task>> {
     conn.query_row(
         &format!("SELECT {TASK_COLUMNS} FROM tasks WHERE seq = ?1"),
         [seq],

@@ -465,6 +465,11 @@ impl Db {
         Recesses::new(&self.conn)
     }
 
+    /// The primitives a policy layer composes its transitions from.
+    pub fn moves(&self) -> crate::repo::moves::Moves<'_> {
+        crate::repo::moves::Moves::new(&self.conn)
+    }
+
     /// The trail read as a record of transitions, and what sessions run as.
     pub fn audit(&self) -> crate::repo::Audit<'_> {
         crate::repo::Audit::new(&self.conn)

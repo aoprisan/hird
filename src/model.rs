@@ -231,6 +231,10 @@ pub enum EventKind {
     /// A finished task this one builds on stopped being finished — sent back
     /// by a review, reopened, cancelled or failed — while this task was held.
     GroundShifted,
+    /// A gate outside the queue — CI — reported on this task's work.
+    Reported,
+    /// The work is in: a merge was recorded, with what proves it.
+    Merged,
 }
 
 impl EventKind {
@@ -257,6 +261,8 @@ impl EventKind {
             EventKind::Reviewed => "reviewed",
             EventKind::Witnessed => "witnessed",
             EventKind::GroundShifted => "ground_shifted",
+            EventKind::Reported => "reported",
+            EventKind::Merged => "merged",
         }
     }
 }
@@ -293,6 +299,8 @@ impl FromStr for EventKind {
             "reviewed" => Ok(EventKind::Reviewed),
             "witnessed" => Ok(EventKind::Witnessed),
             "ground_shifted" => Ok(EventKind::GroundShifted),
+            "reported" => Ok(EventKind::Reported),
+            "merged" => Ok(EventKind::Merged),
             other => Err(format!("unknown event kind {other:?}")),
         }
     }

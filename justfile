@@ -16,6 +16,10 @@ release:
 test:
     cargo test --workspace --all-targets
 
+# The factory's own tests: every transition against the table, and the races.
+test-factory:
+    cargo test -p hird-factory
+
 # Just the fast in-process tests, without spawning the binary.
 test-unit:
     cargo test --lib
