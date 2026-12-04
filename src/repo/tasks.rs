@@ -434,12 +434,14 @@ impl<'a> Tasks<'a> {
         let now = now_ts();
         // Cheap read first: the common case is nothing to do, and this avoids
         // taking a write lock on every single read.
-        let due: Vec<(String, i64, Option<String>)> = {
+        let due: Vec<(String, i64, Option<String>, String)> = {
             let mut stmt = self.conn.prepare(
-                "SELECT id, seq, claimed_by FROM tasks
+                "SELECT id, seq, claimed_by, status FROM tasks
                  WHERE status IN ('claimed','in_progress') AND lease_expires_at < ?1",
             )?;
-            let rows = stmt.query_map([&now], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            let rows = stmt.query_map([&now], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         if due.is_empty() {
@@ -448,7 +450,7 @@ impl<'a> Tasks<'a> {
 
         let tx = self.immediate_tx()?;
         let mut expired = Vec::new();
-        for (id, seq, holder) in due {
+        for (id, seq, holder, was) in due {
             // Re-check under the write lock: another process may have swept
             // this row, or the holder may have renewed, since the read above.
             let changed = tx.execute(
@@ -461,13 +463,15 @@ impl<'a> Tasks<'a> {
                 continue;
             }
             let holder = holder.unwrap_or_else(|| "unknown".to_string());
-            insert_event(
+            insert_move(
                 &tx,
                 &id,
                 &now,
                 "hird",
                 EventKind::LeaseExpired,
                 &format!("lease held by {holder} expired; task returned to open"),
+                &was,
+                Status::Open,
             )?;
             expired.push(seq);
         }
@@ -761,13 +765,15 @@ impl<'a> Tasks<'a> {
             params![next.as_str(), expires, now_s, task.id],
         )?;
         if next != task.status {
-            insert_event(
+            insert_move(
                 &tx,
                 &task.id,
                 &now_s,
                 actor,
                 EventKind::Status,
                 &format!("{} -> {}", task.status, next),
+                task.status.as_str(),
+                next,
             )?;
         }
         insert_event(&tx, &task.id, &now_s, actor, EventKind::Note, note)?;
@@ -880,7 +886,16 @@ impl<'a> Tasks<'a> {
             Transition::Complete => EventKind::Completed,
             _ => EventKind::Failed,
         };
-        insert_event(&tx, &task.id, &now, actor, kind, result)?;
+        insert_move(
+            &tx,
+            &task.id,
+            &now,
+            actor,
+            kind,
+            result,
+            task.status.as_str(),
+            next,
+        )?;
         // A completing review delivers its verdict — or is refused for not
         // carrying one — inside this same transaction, so a verdict cannot
         // land without its review going done, nor the reverse. Only on
@@ -969,7 +984,16 @@ impl<'a> Tasks<'a> {
         } else {
             detail.trim().to_string()
         };
-        insert_event(&tx, &task.id, &now, actor, kind, &detail)?;
+        insert_move(
+            &tx,
+            &task.id,
+            &now,
+            actor,
+            kind,
+            &detail,
+            task.status.as_str(),
+            next,
+        )?;
         let task = fetch_task_by_seq(&tx, seq)?.expect("moved row exists");
         tx.commit()?;
         Ok(task)
@@ -1027,13 +1051,15 @@ pub(crate) fn create_in_tx(
          VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6, ?7, ?7)",
         params![id, seq, project, title, body, priority, now],
     )?;
-    insert_event(
+    insert_move(
         tx,
         &id,
         &now,
         actor,
         EventKind::Created,
         &format!("{title:?} in {project}"),
+        "",
+        Status::Open,
     )?;
     Ok(fetch_task_by_seq(tx, seq)?.expect("task inserted in this transaction"))
 }
@@ -1060,7 +1086,16 @@ fn release_in_tx(
          WHERE id = ?3",
         params![next.as_str(), now, task.id],
     )?;
-    insert_event(tx, &task.id, now, actor, EventKind::Released, detail)?;
+    insert_move(
+        tx,
+        &task.id,
+        now,
+        actor,
+        EventKind::Released,
+        detail,
+        task.status.as_str(),
+        next,
+    )?;
     Ok(fetch_task_by_seq(tx, task.seq)?.expect("released row exists"))
 }
 
@@ -1196,13 +1231,15 @@ fn claim_in_tx(
             lease_expires_at: task.lease_expires_at,
         });
     }
-    insert_event(
+    insert_move(
         tx,
         &id,
         now,
         actor,
         EventKind::Claimed,
         &format!("lease until {expires}"),
+        Status::Open.as_str(),
+        Status::Claimed,
     )?;
 
     // Declared after the claim lands, so the overlap check sees this task as
@@ -1250,12 +1287,28 @@ pub(crate) fn insert_event(
     kind: EventKind,
     detail: &str,
 ) -> Result<()> {
-    tx.execute(
-        "INSERT INTO task_events (id, task_id, at, actor, kind, detail)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![new_id(), task_id, at, actor, kind.as_str(), detail],
-    )?;
-    Ok(())
+    super::audit::append(tx, task_id, at, actor, kind, detail, Default::default())
+}
+
+/// [`insert_event`] for an event that moved the task between statuses, so the
+/// audit can say where from and where to without replaying anything.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_move(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    at: &str,
+    actor: &str,
+    kind: EventKind,
+    detail: &str,
+    from: &str,
+    to: Status,
+) -> Result<()> {
+    let moved = super::audit::Move {
+        from,
+        to: to.as_str(),
+        evidence: "",
+    };
+    super::audit::append(tx, task_id, at, actor, kind, detail, moved)
 }
 
 fn task_id_for_seq(conn: &Connection, seq: i64) -> Result<String> {

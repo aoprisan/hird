@@ -297,6 +297,50 @@ CREATE TABLE project_recess (
   at      TEXT NOT NULL
 );
 "#,
+    // 13 — the audit: every event says which model and role acted, which
+    //      state it moved the task between and on what evidence; the trail
+    //      becomes append-only by construction rather than by convention; and
+    //      a merge is a fact the queue can hold.
+    r#"
+ALTER TABLE task_events ADD COLUMN model      TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_events ADD COLUMN role       TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_events ADD COLUMN from_state TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_events ADD COLUMN to_state   TEXT NOT NULL DEFAULT '';
+-- JSON when present: whatever the actor offered to justify the move.
+ALTER TABLE task_events ADD COLUMN evidence   TEXT NOT NULL DEFAULT '';
+
+-- What an actor string was running as. Written once per session, the first
+-- time it acts with a model or role to declare; events are stamped from it.
+CREATE TABLE agent_sessions (
+  actor      TEXT PRIMARY KEY,
+  model      TEXT NOT NULL DEFAULT '',
+  role       TEXT NOT NULL DEFAULT '',
+  first_seen TEXT NOT NULL
+);
+
+CREATE TABLE task_merges (
+  id       TEXT PRIMARY KEY,
+  task_id  TEXT NOT NULL REFERENCES tasks(id),
+  actor    TEXT NOT NULL,
+  model    TEXT NOT NULL DEFAULT '',
+  -- A commit SHA or a PR URL: what says the work is in.
+  evidence TEXT NOT NULL,
+  at       TEXT NOT NULL
+);
+
+CREATE INDEX idx_task_merges_task ON task_merges(task_id);
+
+CREATE TRIGGER task_events_no_update BEFORE UPDATE ON task_events
+BEGIN SELECT RAISE(ABORT, 'task_events is append-only'); END;
+CREATE TRIGGER task_events_no_delete BEFORE DELETE ON task_events
+BEGIN SELECT RAISE(ABORT, 'task_events is append-only'); END;
+CREATE TRIGGER task_merges_no_update BEFORE UPDATE ON task_merges
+BEGIN SELECT RAISE(ABORT, 'task_merges is append-only'); END;
+CREATE TRIGGER task_merges_no_delete BEFORE DELETE ON task_merges
+BEGIN SELECT RAISE(ABORT, 'task_merges is append-only'); END;
+CREATE TRIGGER agent_sessions_no_update BEFORE UPDATE ON agent_sessions
+BEGIN SELECT RAISE(ABORT, 'agent_sessions is written once per session'); END;
+"#,
 ];
 
 /// An open connection to the hird database.
@@ -419,6 +463,11 @@ impl Db {
     /// Projects the human has stood down, and the standing down of them.
     pub fn recesses(&self) -> Recesses<'_> {
         Recesses::new(&self.conn)
+    }
+
+    /// The trail read as a record of transitions, and what sessions run as.
+    pub fn audit(&self) -> crate::repo::Audit<'_> {
+        crate::repo::Audit::new(&self.conn)
     }
 
     /// What reviews concluded, and what the queue did about it.

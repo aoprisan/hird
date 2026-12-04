@@ -135,3 +135,22 @@ fn the_command_line_reads_an_upgraded_database() {
     let shown = sandbox.run(&["show", "8"]);
     assert!(shown.contains("reviewed work"), "{shown}");
 }
+
+#[test]
+fn events_written_before_the_audit_columns_read_as_unattributed() {
+    let sandbox = Sandbox::new();
+    let db = Db::open(upgraded_copy(&sandbox)).unwrap();
+    let trail = db.audit().for_task(2).unwrap();
+    assert!(!trail.is_empty());
+    for entry in trail {
+        assert_eq!(
+            (
+                entry.model.as_str(),
+                entry.role.as_str(),
+                entry.evidence.as_str()
+            ),
+            ("", "", ""),
+            "{entry:?}"
+        );
+    }
+}

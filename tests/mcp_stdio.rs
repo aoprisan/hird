@@ -1608,3 +1608,26 @@ fn holds_mode_keeps_dependents_waiting_for_the_verdict() {
     assert_eq!(claim["built_on"][0]["standing"], "upheld", "{claim}");
     claude.shutdown();
 }
+
+#[test]
+fn the_model_a_session_runs_is_recorded_on_what_it_does() {
+    let sandbox = Sandbox::new();
+    sandbox.run(&["add", "write the parser"]);
+    let mut session = McpSession::start_running(&sandbox, "codex", "gpt-test-1");
+    session.claim(1);
+    session.shutdown();
+
+    let conn = rusqlite::Connection::open(sandbox.db()).unwrap();
+    let (actor, model, from, to): (String, String, String, String) = conn
+        .query_row(
+            "SELECT actor, model, from_state, to_state FROM task_events WHERE kind = 'claimed'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert!(actor.starts_with("codex:"), "{actor}");
+    assert_eq!(model, "gpt-test-1");
+    assert_eq!((from.as_str(), to.as_str()), ("open", "claimed"));
+    // The model rides beside the actor, never inside it.
+    assert!(!actor.contains("gpt"));
+}

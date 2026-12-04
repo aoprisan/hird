@@ -167,6 +167,12 @@ pub struct Session {
     /// watched. `None` is an ordinary state, not a degraded one — and it is
     /// the ordinary state for a connection whose tree is on another machine.
     witness: Option<Witness>,
+    /// The role an operator granted this connection, when one did. Locally
+    /// there is none; `hird-server` sets it from the roster.
+    role: Option<String>,
+    /// The actor whose model and role were last declared to the audit, so a
+    /// session declares once rather than on every call.
+    declared: Mutex<Option<String>>,
 }
 
 impl Session {
@@ -183,7 +189,29 @@ impl Session {
             project,
             capabilities: crate::capability::normalize_all(&capabilities)?,
             witness,
+            role: None,
+            declared: Mutex::new(None),
         })
+    }
+
+    /// Grant this connection a role. Only an operator's roster may do this; no
+    /// client-supplied value ever reaches it.
+    pub fn with_role(mut self, role: impl Into<String>) -> Session {
+        self.role = Some(role.into());
+        self
+    }
+
+    /// The role this connection was granted, if any.
+    pub fn role(&self) -> Option<&str> {
+        self.role.as_deref()
+    }
+
+    /// What this connection declares to the audit: its model and its role.
+    pub fn stamp(&self) -> crate::repo::Stamp {
+        crate::repo::Stamp {
+            model: self.agent.model().map(str::to_string),
+            role: self.role.clone(),
+        }
     }
 
     /// The session a process's own environment describes — one harness, one
@@ -204,6 +232,7 @@ impl Session {
             Some(who) => agent.acting_for(who.clone()),
             None => agent,
         };
+        let agent = agent.running(std::env::var(identity::MODEL_ENV).unwrap_or_default());
         let project = match &attributes.project {
             Some(project) => identity::resolve_project(Path::new(project)),
             None => {
@@ -290,7 +319,31 @@ impl HirdMcp {
     /// entirely inside it, so it never lands in an async state machine.
     fn with_db<T>(&self, f: impl FnOnce(&Db) -> T) -> T {
         let db = self.shared.db.lock().unwrap_or_else(|e| e.into_inner());
+        self.declare(&db);
         f(&db)
+    }
+
+    /// Tell the audit what this session runs as, once per actor string. The
+    /// actor can change once — when a client names the harness late — so the
+    /// check is against the string, not a flag. Best effort: the audit missing
+    /// a model must never fail the call that would have recorded it.
+    fn declare(&self, db: &Db) {
+        let stamp = self.session.stamp();
+        if stamp.is_empty() {
+            return;
+        }
+        let actor = self.actor();
+        let mut declared = self
+            .session
+            .declared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if declared.as_deref() == Some(actor.as_str()) {
+            return;
+        }
+        if db.audit().declare(&actor, &stamp).is_ok() {
+            *declared = Some(actor);
+        }
     }
 
     fn scope(&self, all_projects: Option<bool>) -> ProjectScope {

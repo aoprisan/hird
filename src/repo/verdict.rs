@@ -335,7 +335,7 @@ pub(super) fn deliver_in_tx(
                      WHERE id = ?1",
                     params![work_id, findings, now],
                 )?;
-                super::tasks::insert_event(
+                super::tasks::insert_move(
                     tx,
                     &work_id,
                     &now,
@@ -346,6 +346,8 @@ pub(super) fn deliver_in_tx(
                         review.seq,
                         crate::fmt::truncate(result.trim(), 120)
                     ),
+                    Status::Done.as_str(),
+                    Status::Open,
                 )?;
                 // The work's dependents were let through on the strength of a
                 // `done` that has just been taken back. Any of them being
