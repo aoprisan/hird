@@ -53,6 +53,8 @@ jobs:
         env:
           HIRD_BIN: ${{ github.workspace }}/target/debug/hird
         run: |
+          # `cargo test` no longer leaves the binary at target/debug; a build does.
+          cargo build --workspace
           bash -n examples/*.sh examples/lib/*.sh examples/harness/*.sh
           ./examples/manual-dispatch.sh
           ./examples/swarm-plan.sh
