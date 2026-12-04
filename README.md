@@ -1563,6 +1563,13 @@ task 1 is claimed by ana/claude-code:z55d
 which §29 allows and which the roster overrides when you set `harness`. There is
 no path from a connection to a name it was not given.
 
+Both MCP lifecycles work. A client that opens with `initialize` gets its own
+session, and so its own agent, per connection. A 2026-07-28 client has no
+protocol session, so every stateless request made with one token acts as the
+same agent, from its claim through its check-ins to its completion, until the
+server restarts. Give each harness that runs at the same time its own token,
+or two of them would share one agent's leases.
+
 Capabilities are per token, so one person running two harnesses with different
 equipment gets two tokens, each pinned to its harness. When several workers of
 one harness type share the same labels, say them once in a `[harness.<name>]`

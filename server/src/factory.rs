@@ -286,7 +286,7 @@ mod tests {
 
     fn connect(shared: &Arc<Shared>, w: &crate::roster::Worker) -> FactoryMcp {
         let policy = Some(Arc::new(Policy::default()));
-        crate::connect(w, policy, shared.clone(), &Config::default()).unwrap()
+        crate::connect(w, policy, shared.clone(), &Config::default(), None).unwrap()
     }
 
     fn parse(raw: Result<String, String>) -> Value {
@@ -465,7 +465,7 @@ mod tests {
     async fn without_a_factory_the_extra_tools_answer_that_there_is_none() {
         let shared = shared();
         let w = worker("ana", "codex", &[]);
-        let plain = crate::connect(&w, None, shared, &Config::default()).unwrap();
+        let plain = crate::connect(&w, None, shared, &Config::default(), None).unwrap();
         let err = plain
             .factory_board(Parameters(BoardArgs { stage: None }))
             .await
@@ -530,6 +530,7 @@ mod tests {
                 Some(Arc::new(Policy::default())),
                 shared.clone(),
                 &config,
+                None,
             )
             .unwrap()
         };

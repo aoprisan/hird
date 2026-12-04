@@ -2280,6 +2280,36 @@ capability label the session would refuse is now refused at parse rather than
 at the moment that one worker connects — which was true of every roster label
 before this, and should not have been.
 
+### Two lifecycles, one agent each (v3.4)
+
+A client that opens with `initialize` gets a protocol session, and each
+session is its own agent with its own suffix, as each local `hird mcp`
+process is. A 2026-07-28 client has no protocol session (§6, v1.6), and rmcp
+serves each of its requests on a fresh service. Until v3.4 each of those
+minted a fresh suffix, so every request was a different agent: a stateless
+client could claim a task and then not check in on it, because the check-in
+came from a stranger.
+
+Each roster entry now has two endpoints. Session requests go to one, as
+before. Stateless requests go to the other, which serves every request as one
+agent, with a suffix minted once when the server starts. That is the same
+lifetime a local session has, and it has the same consequences:
+
+- **A restart is a new session.** Leases held by the old suffix lapse back to
+  the pool, as they do when a local process dies. This also keeps the audit
+  honest. A suffix is declared once into `agent_sessions` (§33), so a suffix
+  that survived restarts would keep stamping a model the roster had since
+  changed.
+- **Stateless requests on one token are one agent.** Two harnesses running
+  at once and sharing a token would act as one hand: either could check in on
+  the other's claim. Give each concurrently running stateless harness its own
+  token, which the roster already allows.
+
+The split is decided from headers alone. The protocol makes a 2026-07-28
+request name its version in `MCP-Protocol-Version`, and a session request
+carries `Mcp-Session-Id`. A wrong guess would be harmless: both endpoints
+serve both lifecycles, and they differ only in how long the suffix lasts.
+
 ### What it deliberately does not do
 
 - **No TLS.** It speaks plain HTTP and says so; a reverse proxy terminates.
