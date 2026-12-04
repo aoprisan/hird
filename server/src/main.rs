@@ -24,6 +24,7 @@
 //! on the token, and a request without a known one is refused before any of
 //! the queue is touched.
 
+mod factory;
 mod roster;
 
 #[cfg(test)]
@@ -42,14 +43,16 @@ use hird::config::{self, Config};
 use hird::identity::AgentId;
 use hird::mcp::{HirdMcp, Session, Shared};
 use hird::Db;
+use hird_factory::{FactoryGate, Policy};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::StreamableHttpService;
 use tower_service::Service;
 
+use crate::factory::{FactoryMcp, Membership};
 use crate::roster::Roster;
 
 /// One MCP endpoint, already bound to one person.
-type Endpoint = StreamableHttpService<HirdMcp, LocalSessionManager>;
+type Endpoint = StreamableHttpService<FactoryMcp, LocalSessionManager>;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -92,22 +95,16 @@ impl Fleet {
     /// the local binary gets from having one process per session.
     fn assemble(roster: &Roster, shared: Arc<Shared>, config: &Config) -> anyhow::Result<Fleet> {
         let mut endpoints = BTreeMap::new();
+        let policy = roster.factory().cloned().map(Arc::new);
         for (token, worker) in roster.entries() {
+            let policy = policy.clone();
             let shared = shared.clone();
             let config = config.clone();
             let worker = worker.clone();
             let service = StreamableHttpService::new(
                 move || {
-                    let agent = AgentId::fresh(worker.harness.clone().unwrap_or_default())
-                        .acting_for(worker.identity.clone());
-                    let session = Session::new(
-                        agent,
-                        worker.project.clone(),
-                        worker.capabilities.clone(),
-                        &config,
-                    )
-                    .map_err(std::io::Error::other)?;
-                    Ok(HirdMcp::connect(shared.clone(), session))
+                    connect(&worker, policy.clone(), shared.clone(), &config)
+                        .map_err(std::io::Error::other)
                 },
                 Arc::new(LocalSessionManager::default()),
                 Default::default(),
@@ -118,6 +115,42 @@ impl Fleet {
             endpoints: Arc::new(endpoints),
         })
     }
+}
+
+/// One connection for `worker`: its identity, and — in a factory — its roles,
+/// stamped on everything it does and enforced on every claim and finish.
+fn connect(
+    worker: &roster::Worker,
+    policy: Option<Arc<Policy>>,
+    shared: Arc<Shared>,
+    config: &Config,
+) -> hird::Result<FactoryMcp> {
+    let agent = AgentId::fresh(worker.harness.clone().unwrap_or_default())
+        .acting_for(worker.identity.clone())
+        .running(worker.model.clone().unwrap_or_default());
+    let session = Session::new(
+        agent,
+        worker.project.clone(),
+        worker.capabilities.clone(),
+        config,
+    )?;
+    let Some(policy) = policy else {
+        return Ok(FactoryMcp::new(HirdMcp::connect(shared, session), None));
+    };
+    // Every worker in a factory gets a gate, roles or none: a token with no
+    // role may read the board and do nothing else.
+    let gate = FactoryGate::new(worker.roles.clone(), (*policy).clone());
+    let session = session
+        .with_role(worker.roles.to_string())
+        .with_gate(Arc::new(gate));
+    let member = Membership {
+        policy,
+        roles: worker.roles.clone(),
+    };
+    Ok(FactoryMcp::new(
+        HirdMcp::connect(shared, session),
+        Some(member),
+    ))
 }
 
 /// The bearer token a request presents, if it presents one properly.
@@ -175,6 +208,12 @@ async fn main() -> anyhow::Result<()> {
         roster.len()
     );
     println!("database: {}", db_path.display());
+    if let Some(policy) = roster.factory() {
+        println!(
+            "factory: on (max_attempts {}, CI to merge {}, CI before review {})",
+            policy.max_attempts, policy.require_ci_to_merge, policy.require_ci_before_review
+        );
+    }
     if config.witness {
         println!(
             "note: the witness is on, and it reads this host's working tree — \

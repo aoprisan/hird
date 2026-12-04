@@ -22,12 +22,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use hird::{capability, identity};
+use hird_factory::{Policy, Role, Roles};
 use serde::Deserialize;
 
 /// A parsed roster: every token that may connect, and what it connects as.
 #[derive(Debug, Clone)]
 pub struct Roster {
     workers: BTreeMap<String, Worker>,
+    /// The factory policy, when this roster runs a factory: it has a
+    /// `[factory]` table, or any worker holds a role. `None` is the plain
+    /// shared queue, exactly as before roles existed.
+    factory: Option<Policy>,
 }
 
 /// One entry: a credential, and the session it resolves to.
@@ -44,6 +49,11 @@ pub struct Worker {
     /// Capability labels this token may claim against: the pinned harness's
     /// defaults and the worker's own, normalized, sorted and deduplicated.
     pub capabilities: Vec<String>,
+    /// What the operator lets this token do in a factory. Empty outside one,
+    /// and empty inside one means it may read the board and nothing else.
+    pub roles: Roles,
+    /// The model this worker runs, when the operator records it.
+    pub model: Option<String>,
 }
 
 /// The file as written.
@@ -56,6 +66,8 @@ struct RosterFile {
     harnesses: BTreeMap<String, HarnessFile>,
     #[serde(default, rename = "worker")]
     workers: Vec<WorkerFile>,
+    /// The factory policy. Its presence alone turns the factory on.
+    factory: Option<Policy>,
 }
 
 /// What every worker pinned to one harness type starts with.
@@ -73,6 +85,9 @@ struct WorkerFile {
     project: Option<String>,
     #[serde(default)]
     capabilities: Vec<String>,
+    #[serde(default)]
+    roles: Vec<String>,
+    model: Option<String>,
 }
 
 impl Roster {
@@ -102,6 +117,7 @@ impl Roster {
             }
         }
         let mut pinned = BTreeSet::new();
+        let mut any_roles = false;
         let mut workers = BTreeMap::new();
         for worker in file.workers {
             let token = worker.token.trim().to_string();
@@ -149,11 +165,33 @@ impl Roster {
             let capabilities =
                 capability::normalize_all(inherited.iter().chain(worker.capabilities.iter()))
                     .map_err(|e| anyhow::anyhow!("worker {identity:?}: {e}"))?;
+            let roles = worker
+                .roles
+                .iter()
+                .map(|raw| raw.parse::<Role>())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| anyhow::anyhow!("worker {identity:?}: {e}"))?;
+            let roles = Roles::new(roles);
+            // The different-harness rule is only as good as the harness
+            // name, and an unpinned harness is whatever the client says.
+            if roles.any(&[Role::Builder, Role::Reviewer]) && harness.is_none() {
+                anyhow::bail!(
+                    "worker {identity:?} is a {roles} but pins no harness; a builder or \
+                     reviewer must pin one, or it could name itself into reviewing its own work"
+                );
+            }
+            any_roles |= !roles.is_empty();
+            let model = worker
+                .model
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty());
             let entry = Worker {
                 identity: identity.clone(),
                 harness,
                 project,
                 capabilities,
+                roles,
+                model,
             };
             if workers.insert(token, entry).is_some() {
                 anyhow::bail!(
@@ -172,7 +210,12 @@ impl Roster {
                  worker to it or remove the table"
             );
         }
-        Ok(Roster { workers })
+        let factory = match file.factory {
+            Some(policy) => Some(policy),
+            None if any_roles => Some(Policy::default()),
+            None => None,
+        };
+        Ok(Roster { workers, factory })
     }
 
     /// The worker a bearer token resolves to, if any.
@@ -183,6 +226,11 @@ impl Roster {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn worker(&self, token: &str) -> Option<&Worker> {
         self.workers.get(token)
+    }
+
+    /// The factory policy, if this roster runs a factory.
+    pub fn factory(&self) -> Option<&Policy> {
+        self.factory.as_ref()
     }
 
     /// Every (token, worker) pair, for building one service per identity.
@@ -371,6 +419,21 @@ capabilities = ["gpu"]
             .unwrap();
         assert_eq!(ana_opencode.harness.as_deref(), Some("opencode"));
         assert_eq!(ana_opencode.capabilities, ["browser", "linux"]);
+    }
+
+    /// The factory example, likewise.
+    #[test]
+    fn the_shipped_example_factory_roster_parses() {
+        let text = include_str!("../../examples/factory-roster.toml");
+        let roster = Roster::parse(text).unwrap();
+        assert_eq!(roster.factory(), Some(&Policy::default()));
+        let ci = roster
+            .worker("REPLACE-ME-with-a-third-32-random-bytes")
+            .unwrap();
+        assert_eq!(ci.roles.to_string(), "ci");
+        // The plain example runs no factory.
+        let plain = Roster::parse(include_str!("../../examples/roster.toml")).unwrap();
+        assert!(plain.factory().is_none());
     }
 
     #[test]

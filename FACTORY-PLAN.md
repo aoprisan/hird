@@ -257,7 +257,7 @@ parameters in §F5.
   exhaustive tests.
 - **Server:** roster `roles`/`model`, the pinned-harness rule, the wrapper
   handler, and the factory tools. Policy comes from a `[factory]` table in the
-  server config.
+  roster file (the server's own operator file; see `examples/factory-roster.toml`).
 
 ### F2: Leases
 No new mechanism. Tests only: a review task's lease expires and returns its

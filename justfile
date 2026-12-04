@@ -16,6 +16,11 @@ release:
 test:
     cargo test --workspace --all-targets
 
+# Serve a queue over HTTP from a roster (the factory example by default;
+# replace its REPLACE-ME tokens before exposing it to anyone).
+serve roster="examples/factory-roster.toml" port="7474":
+    cargo run --quiet -p hird-server -- --roster {{roster}} --port {{port}}
+
 # The factory's own tests: every transition against the table, and the races.
 test-factory:
     cargo test -p hird-factory

@@ -211,6 +211,11 @@ impl Session {
         self
     }
 
+    /// The policy in front of this connection's claims and finishes, if any.
+    pub fn gate(&self) -> Option<&dyn crate::gate::Gate> {
+        self.gate.as_deref()
+    }
+
     /// The role this connection was granted, if any.
     pub fn role(&self) -> Option<&str> {
         self.role.as_deref()
@@ -318,6 +323,17 @@ impl HirdMcp {
         self.session.agent.as_actor()
     }
 
+    /// Who this connection is, and what it may do.
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    /// Offer a client's name for itself to this session's identity, as every
+    /// tool call does. For a server wrapping this one with tools of its own.
+    pub fn name_from_client(&self, client_name: &str) -> bool {
+        self.session.agent.name_from_client(client_name)
+    }
+
     /// The project scope this session defaults to.
     pub fn project(&self) -> &str {
         &self.session.project
@@ -327,7 +343,7 @@ impl HirdMcp {
     ///
     /// Deliberately a synchronous function: the guard is created and dropped
     /// entirely inside it, so it never lands in an async state machine.
-    fn with_db<T>(&self, f: impl FnOnce(&Db) -> T) -> T {
+    pub fn with_db<T>(&self, f: impl FnOnce(&Db) -> T) -> T {
         let db = self.shared.db.lock().unwrap_or_else(|e| e.into_inner());
         self.declare(&db);
         f(&db)
