@@ -246,8 +246,9 @@ pub(super) fn file_review(
     actor: &str,
     result: &str,
     exhibit: Option<&str>,
+    forced: bool,
 ) -> Result<Option<i64>> {
-    if !task.review || already_under_review(tx, &task.id)? {
+    if !(task.review || forced) || already_under_review(tx, &task.id)? {
         return Ok(None);
     }
     // What to read. The witness's account first, because it is the one nobody
@@ -258,7 +259,10 @@ pub(super) fn file_review(
         .map(|o| o.describe())
         .collect();
     let declared = super::scope::Scopes::new(tx).for_task(task.seq)?;
-    if observed.is_empty() && declared.is_empty() {
+    // Forced by a gate, the review is filed with nothing observed or
+    // declared: the work lives somewhere this process cannot see, and the
+    // brief says so rather than the review going unfiled.
+    if observed.is_empty() && declared.is_empty() && !forced {
         return Ok(None);
     }
 

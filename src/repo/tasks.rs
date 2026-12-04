@@ -9,6 +9,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use super::scope::OnConflict;
 use super::{deps, new_id, questions, recusal, requirements, scope, ProjectScope};
 use crate::error::{Error, Result};
+use crate::gate::{Finish, Gate};
 use crate::model::{
     fmt_ts, now_ts, Clearance, Conflict, EventKind, Ground, Question, Status, Task, TaskEvent,
     TaskSummary, Transition,
@@ -71,6 +72,9 @@ pub struct Dispatch {
     /// out loud: a queue whose only remaining work is a review of your own
     /// code is not an idle queue, it is a queue waiting for another harness.
     pub recused: Vec<(i64, crate::model::Recusal)>,
+    /// Ready tasks the policy serving this connection would not let it take,
+    /// each with the policy's reason.
+    pub gated: Vec<(i64, String)>,
     /// Ready tasks passed over because this session lacks one or more
     /// capabilities they require.
     pub incompatible: Vec<(i64, Vec<String>)>,
@@ -111,11 +115,18 @@ pub struct Finished {
 /// Repository over `tasks` and `task_events`.
 pub struct Tasks<'a> {
     conn: &'a Connection,
+    gate: Option<&'a dyn Gate>,
 }
 
 impl<'a> Tasks<'a> {
     pub(crate) fn new(conn: &'a Connection) -> Tasks<'a> {
-        Tasks { conn }
+        Tasks { conn, gate: None }
+    }
+
+    /// The same repository, with `gate` consulted on every claim and finish.
+    pub fn gated(mut self, gate: Option<&'a dyn Gate>) -> Tasks<'a> {
+        self.gate = gate;
+        self
     }
 
     fn immediate_tx(&self) -> Result<Transaction<'_>> {
@@ -562,6 +573,7 @@ impl<'a> Tasks<'a> {
             on_conflict,
             clearance,
             &capabilities,
+            self.gate,
         )?;
         tx.commit()?;
         Ok(claim)
@@ -683,6 +695,14 @@ impl<'a> Tasks<'a> {
                 dispatch.incompatible.push((seq, missing));
                 continue;
             }
+            // Routed around, like a recusal, for the same reason.
+            if let Some(gate) = self.gate {
+                let task = fetch_task_by_seq(&tx, seq)?.expect("candidate row exists");
+                if let Err(reason) = gate.may_claim(&tx, &task, actor) {
+                    dispatch.gated.push((seq, reason));
+                    continue;
+                }
+            }
             if avoid_conflicts {
                 let patterns = declared_patterns(&tx, &id)?;
                 let conflicts = scope::conflicts_for(&tx, &id, &patterns)?;
@@ -701,6 +721,7 @@ impl<'a> Tasks<'a> {
                 OnConflict::Report,
                 clearance,
                 &capabilities,
+                self.gate,
             )?);
             break;
         }
@@ -867,6 +888,14 @@ impl<'a> Tasks<'a> {
         let now = now_ts();
         let tx = self.immediate_tx()?;
         let task = require_holder(&tx, seq, actor)?;
+        if let Some(gate) = self.gate {
+            let how = match transition {
+                Transition::Complete => Finish::Complete,
+                _ => Finish::Fail,
+            };
+            gate.may_finish(&tx, &task, actor, how)
+                .map_err(|reason| Error::Gated { seq, reason })?;
+        }
         let next = task
             .status
             .apply(transition)
@@ -912,7 +941,8 @@ impl<'a> Tasks<'a> {
         // work has nothing to check, and a review of it would be the human's
         // call, not the queue's.
         let review = if transition == Transition::Complete {
-            recusal::file_review(&tx, &task, actor, result, exhibit)?
+            let forced = self.gate.is_some_and(|gate| gate.requires_review());
+            recusal::file_review(&tx, &task, actor, result, exhibit, forced)?
         } else {
             None
         };
@@ -1169,6 +1199,7 @@ fn claim_in_tx(
     on_conflict: OnConflict,
     clearance: Clearance,
     capabilities: &[String],
+    gate: Option<&dyn Gate>,
 ) -> Result<Claim> {
     let id = task_id_for_seq(tx, seq)?;
 
@@ -1214,6 +1245,13 @@ fn claim_in_tx(
             required: missing,
             available: capabilities.to_vec(),
         });
+    }
+    // Last, so every refusal core can give is given first, and in the same
+    // transaction as the compare-and-set below: a gate cannot be raced.
+    if let Some(gate) = gate {
+        let task = fetch_task_by_seq(tx, seq)?.ok_or(Error::TaskNotFound { seq })?;
+        gate.may_claim(tx, &task, actor)
+            .map_err(|reason| Error::Gated { seq, reason })?;
     }
 
     let changed = tx.execute(

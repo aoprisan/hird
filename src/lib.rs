@@ -31,6 +31,7 @@ pub mod error;
 pub mod exhibit;
 pub mod fmt;
 pub mod footing;
+pub mod gate;
 pub mod glob;
 pub mod graph;
 pub mod hash;

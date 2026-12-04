@@ -68,6 +68,10 @@ pub enum Error {
         actor: String,
     },
 
+    /// The policy serving this connection refused the move.
+    #[error("task {seq}: {reason}")]
+    Gated { seq: i64, reason: String },
+
     /// The task is ready, but this session lacks capabilities it requires.
     #[error("{}", missing_capabilities_message(*.seq, .required, .available))]
     MissingCapabilities {

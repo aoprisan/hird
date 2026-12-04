@@ -170,6 +170,9 @@ pub struct Session {
     /// The role an operator granted this connection, when one did. Locally
     /// there is none; `hird-server` sets it from the roster.
     role: Option<String>,
+    /// The policy in front of this connection's claims and finishes, when the
+    /// process serving it put one there. Locally there is none.
+    gate: Option<Arc<dyn crate::gate::Gate>>,
     /// The actor whose model and role were last declared to the audit, so a
     /// session declares once rather than on every call.
     declared: Mutex<Option<String>>,
@@ -190,6 +193,7 @@ impl Session {
             capabilities: crate::capability::normalize_all(&capabilities)?,
             witness,
             role: None,
+            gate: None,
             declared: Mutex::new(None),
         })
     }
@@ -198,6 +202,12 @@ impl Session {
     /// client-supplied value ever reaches it.
     pub fn with_role(mut self, role: impl Into<String>) -> Session {
         self.role = Some(role.into());
+        self
+    }
+
+    /// Put a policy in front of this connection's claims and finishes.
+    pub fn with_gate(mut self, gate: Arc<dyn crate::gate::Gate>) -> Session {
+        self.gate = Some(gate);
         self
     }
 
@@ -1452,6 +1462,9 @@ struct NextResult {
     /// for a different tool and not for time to pass.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     recused: Vec<RecusedRow>,
+    /// Ready tasks the policy serving this connection would not let it take.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    gated: Vec<RecusedRow>,
     /// Ready tasks this session is not equipped to perform.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     incompatible: Vec<IncompatibleRow>,
@@ -1533,6 +1546,11 @@ impl NextResult {
                     why: recusal.describe(),
                 })
                 .collect(),
+            gated: dispatch
+                .gated
+                .into_iter()
+                .map(|(seq, why)| RecusedRow { seq, why })
+                .collect(),
             incompatible: dispatch
                 .incompatible
                 .into_iter()
@@ -1553,6 +1571,28 @@ fn idle_reason(dispatch: &Dispatch) -> String {
              decides when claims resume",
             recess.describe()
         );
+    }
+    // Like a recusal, a role is not something waiting will change.
+    if dispatch.claim.is_none()
+        && dispatch.recused.is_empty()
+        && dispatch.held.is_empty()
+        && dispatch.awaiting_answer.is_empty()
+        && dispatch.blocked.is_empty()
+        && dispatch.deferred.is_empty()
+        && dispatch.incompatible.is_empty()
+    {
+        if let Some((seq, why)) = dispatch.gated.first() {
+            return format!(
+                "{} task{} ready, but this connection may not take {}: task {seq}: {why}",
+                dispatch.gated.len(),
+                plural(dispatch.gated.len(), " is", "s are"),
+                if dispatch.gated.len() == 1 {
+                    "it"
+                } else {
+                    "them"
+                }
+            );
+        }
     }
     let recused = dispatch.recused.len();
     let held = dispatch.held.len();
@@ -2114,15 +2154,18 @@ impl HirdMcp {
         // of recall work on the very first call.
         let (claim, recalled, previously) = self
             .with_db(|db| {
-                let claim = db.tasks().claim_scoped_with_capabilities(
-                    args.seq,
-                    &actor,
-                    ttl,
-                    &paths,
-                    policy,
-                    self.shared.config.clearance(),
-                    &self.session.capabilities,
-                )?;
+                let claim = db
+                    .tasks()
+                    .gated(self.session.gate.as_deref())
+                    .claim_scoped_with_capabilities(
+                        args.seq,
+                        &actor,
+                        ttl,
+                        &paths,
+                        policy,
+                        self.shared.config.clearance(),
+                        &self.session.capabilities,
+                    )?;
                 // The tree as it stands is this task's baseline, so anything
                 // that moves from here is inside its window and everything
                 // already dirty is not.
@@ -2159,14 +2202,17 @@ impl HirdMcp {
         let recall_limit = self.shared.config.recall_limit();
         let (dispatch, recalled, previously) = self
             .with_db(|db| {
-                let dispatch = db.tasks().claim_next_with_capabilities(
-                    &actor,
-                    ttl,
-                    &scope,
-                    avoid,
-                    self.shared.config.clearance(),
-                    &self.session.capabilities,
-                )?;
+                let dispatch = db
+                    .tasks()
+                    .gated(self.session.gate.as_deref())
+                    .claim_next_with_capabilities(
+                        &actor,
+                        ttl,
+                        &scope,
+                        avoid,
+                        self.shared.config.clearance(),
+                        &self.session.capabilities,
+                    )?;
                 let (recalled, previously) = match &dispatch.claim {
                     Some(claim) => {
                         self.begin_witnessing(db, claim.task.seq);
@@ -2489,13 +2535,16 @@ impl HirdMcp {
                 // statements about the tree it is leaving behind, not the one
                 // it found halfway through its own edits.
                 footing::settle(db, self.footing(), args.seq);
-                let task = db.tasks().complete_showing(
-                    args.seq,
-                    &actor,
-                    &args.result,
-                    verdict,
-                    exhibit.as_deref(),
-                )?;
+                let task = db
+                    .tasks()
+                    .gated(self.session.gate.as_deref())
+                    .complete_showing(
+                        args.seq,
+                        &actor,
+                        &args.result,
+                        verdict,
+                        exhibit.as_deref(),
+                    )?;
                 let dispatched = self.dispatched(db, &task);
                 Ok::<_, Error>((task, evidence, dispatched))
             })
@@ -2523,7 +2572,11 @@ impl HirdMcp {
             .with_db(|db| {
                 let evidence = self.witnessed(db, args.seq);
                 footing::settle(db, self.footing(), args.seq);
-                let task = db.tasks().fail(args.seq, &actor, &args.reason)?;
+                let task = db.tasks().gated(self.session.gate.as_deref()).fail(
+                    args.seq,
+                    &actor,
+                    &args.reason,
+                )?;
                 Ok::<_, Error>((task, evidence))
             })
             .map_err(stringify)?;
@@ -2756,6 +2809,60 @@ mod tests {
             .with_db(|db| db.tasks().create(PROJECT, title, body, 0, "cli"))
             .unwrap()
             .seq
+    }
+
+    /// Refuses every claim, so a test can see the twelve tools obey a gate.
+    struct Closed;
+
+    impl crate::gate::Gate for Closed {
+        fn may_claim(&self, _: &rusqlite::Connection, _: &Task, _: &str) -> Result<(), String> {
+            Err("this connection only reviews".into())
+        }
+    }
+
+    fn gated_server() -> HirdMcp {
+        let config = Config::default();
+        let session = Session::new(
+            AgentId::new("codex", "g1"),
+            PROJECT.to_string(),
+            Vec::new(),
+            &config,
+        )
+        .unwrap()
+        .with_role("reviewer")
+        .with_gate(Arc::new(Closed));
+        HirdMcp::connect(
+            Arc::new(Shared::new(Db::open_in_memory().unwrap(), config)),
+            session,
+        )
+    }
+
+    #[tokio::test]
+    async fn the_existing_tools_obey_the_gate_a_session_carries() {
+        let s = gated_server();
+        let seq = seed(&s, "write the parser", "");
+        let err = s.task_claim(Parameters(just(seq))).await.unwrap_err();
+        assert!(err.contains("this connection only reviews"), "{err}");
+
+        let out = parse(
+            s.task_next(Parameters(TaskNextArgs {
+                all_projects: None,
+                avoid_conflicts: None,
+            }))
+            .await,
+        );
+        assert!(out["claimed"].is_null(), "{out}");
+        assert_eq!(out["gated"][0]["seq"], seq);
+        assert!(
+            out["idle"].as_str().unwrap().contains("may not take"),
+            "{out}"
+        );
+
+        // The role it declared is stamped on what it does.
+        s.with_db(|db| db.tasks().create(PROJECT, "x", "", 0, &s.actor()))
+            .unwrap();
+        let trail = s.with_db(|db| db.audit().for_task(2)).unwrap();
+        assert_eq!(trail[0].role, "reviewer");
     }
 
     #[tokio::test]
