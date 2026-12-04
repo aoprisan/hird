@@ -87,7 +87,8 @@ run_dispatch() {
         HIRD_TITLE="test the relay" \
         HIRD_RECUSED='' \
         HIRD_REQUIRES="${1:-}" \
-        sh ${DISPATCH_TRACE:+-x} "$repo/herdr-plugin/dispatch.sh" 2>"${DISPATCH_TRACE:-/dev/null}"
+        PATH="${dispatch_path:-$PATH}" \
+        sh "$repo/herdr-plugin/dispatch.sh"
 }
 
 # A reachable but working preferred agent is skipped for the idle worker below
@@ -113,9 +114,9 @@ run_dispatch filesystem,shell
 printf '%s\n' idle >"$tmp/state/claude"
 printf '%s\n' idle >"$tmp/state/codex"
 : >"$tmp/prompts"
-DISPATCH_TRACE="$tmp/trace.1" run_dispatch &
+run_dispatch &
 first=$!
-DISPATCH_TRACE="$tmp/trace.2" run_dispatch &
+run_dispatch &
 second=$!
 wait "$first"
 wait "$second"
@@ -123,13 +124,41 @@ prompted=$(tr '\n' ' ' <"$tmp/prompts")
 [ "$(wc -l <"$tmp/prompts" | tr -d ' ')" = 2 ] ||
     fail "simultaneous announcements did not produce two prompts (prompted: $prompted)"
 grep -qx claude "$tmp/prompts" || fail "the first idle worker was not prompted (prompted: $prompted)"
-grep -qx codex "$tmp/prompts" || {
-    for t in "$tmp"/trace.*; do
-        echo "=== $t" >&2
-        grep -nE 'mkdir|rmdir|kill|lock|pid\.|agent (get|prompt)|_state=|sleep|exit' "$t" >&2 || :
-    done
-    fail "the second idle worker was not prompted (prompted: $prompted)"
-}
+grep -qx codex "$tmp/prompts" || fail "the second idle worker was not prompted (prompted: $prompted)"
+
+# The same race under a `mkdir` that reports success for a directory that
+# already exists. Some implementations do that when two processes create one
+# directory at the same moment, which is how this was found: on a CI image
+# whose `mkdir` let both relays in, every run prompted claude twice. The lock
+# must not take mkdir's word for it.
+mkdir -p "$tmp/liar"
+cat >"$tmp/liar/mkdir" <<'EOF'
+#!/bin/sh
+[ -d "$1" ] && exit 0
+exec REAL_MKDIR "$@"
+EOF
+sed "s|REAL_MKDIR|$(command -v mkdir)|" "$tmp/liar/mkdir" >"$tmp/liar/mkdir.tmp"
+mv "$tmp/liar/mkdir.tmp" "$tmp/liar/mkdir"
+chmod +x "$tmp/liar/mkdir"
+dispatch_path="$tmp/liar:$PATH"
+round=0
+while [ "$round" -lt 10 ]; do
+    round=$((round + 1))
+    printf '%s\n' idle >"$tmp/state/claude"
+    printf '%s\n' idle >"$tmp/state/codex"
+    : >"$tmp/prompts"
+    run_dispatch &
+    first=$!
+    run_dispatch &
+    second=$!
+    wait "$first"
+    wait "$second"
+    prompted=$(tr '\n' ' ' <"$tmp/prompts")
+    { grep -qx claude "$tmp/prompts" && grep -qx codex "$tmp/prompts"; } ||
+        fail "a mkdir that admits two relays put both on one worker (prompted: $prompted)"
+done
+unset dispatch_path
+[ ! -d "$tmp/dispatch.lock" ] || fail "the lock outlived two relays that shared a lying mkdir"
 
 # A herdr whose `agent get` this cannot read at all must not silence the relay.
 # The status check is an optimization over the old prompt-whoever-answers

@@ -137,19 +137,51 @@ lock_reap() {
 lock_acquire() {
     _lock_waits=0
     _lock_nameless=0
-    while ! mkdir "$lock" 2>/dev/null; do
-        # A lock that is not a directory is not one we are queueing behind:
-        # an unwritable or missing parent never becomes free, and spinning on
-        # it only delays an announcement that would have been delivered.
-        [ -d "$lock" ] || return 1
-        lock_reap
+    while :; do
+        if mkdir "$lock" 2>/dev/null; then
+            # Our name goes in before we look, so two relays that both got
+            # here each see the other.
+            if : >"$lock/pid.$$" 2>/dev/null; then
+                if lock_alone; then
+                    locked=yes
+                    return 0
+                fi
+                # Not every `mkdir` refuses a directory another process
+                # created an instant earlier: some report success to both, so
+                # its answer cannot be the whole lock. Step back: take only our
+                # own name out, and remove the directory only if that left it
+                # empty, which is to say the other relay stepped back too.
+                rm -f "$lock/pid.$$"
+                rmdir "$lock" 2>/dev/null || :
+            fi
+            # Either way the directory was not ours: wait, and try again.
+        else
+            # A lock that is not a directory is not one we are queueing
+            # behind: an unwritable or missing parent never becomes free, and
+            # spinning on it only delays an announcement that would have been
+            # delivered.
+            [ -d "$lock" ] || return 1
+            lock_reap
+        fi
         _lock_waits=$((_lock_waits + 1))
         [ "$_lock_waits" -lt "$_lock_max_waits" ] || return 1
         lock_wait
     done
-    locked=yes
-    : >"$lock/pid.$$" 2>/dev/null || {
-        lock_release
-        return 1
-    }
+}
+
+# Whether `$lock` names no live relay but this one.
+lock_alone() {
+    for _f in "$lock"/pid.*; do
+        [ -e "$_f" ] || continue
+        _owner=${_f##*/pid.}
+        [ "$_owner" = "$$" ] && continue
+        case $_owner in
+            '' | *[!0-9]*) return 1 ;;
+        esac
+        kill -0 "$_owner" 2>/dev/null && return 1
+        # A dead name is not a rival. Clearing it touches only the record of
+        # that one process, exactly as lock_reap would.
+        rm -f "$_f"
+    done
+    return 0
 }
