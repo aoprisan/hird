@@ -13,6 +13,14 @@ cargo install hird-server --locked
 hird-server --roster roster.toml --bind 127.0.0.1 --port 7474
 ```
 
+No Rust toolchain? Each [release](https://github.com/aoprisan/hird/releases)
+carries a prebuilt `hird-server` for Linux (static, x86_64 and aarch64) and
+Apple silicon, and the install script fetches it with `--server`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/aoprisan/hird/main/scripts/get.sh | sh -s -- --server
+```
+
 ```toml
 project = "/srv/acme"
 

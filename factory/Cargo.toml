@@ -1,6 +1,6 @@
 [package]
 name = "hird-factory"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 rust-version = "1.88"
 description = "The factory: roles, gated stages and the transitions between them, over the hird queue."
@@ -11,7 +11,7 @@ keywords = ["mcp", "agent", "queue", "ci", "code-review"]
 categories = ["development-tools"]
 
 [dependencies]
-hird = { path = "..", version = "0.3.0" }
+hird = { path = "..", version = "0.3.1" }
 rusqlite = { version = "0.39", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 

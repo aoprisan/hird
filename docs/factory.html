@@ -273,11 +273,13 @@
 
 <p>
   You need two agent harnesses, so that each can review what the other
-  built, and a Rust toolchain. One command sets up everything else and walks
-  you through it.
+  built. Install <code>hird-server</code> from a release binary (Linux or
+  Apple silicon, no Rust needed) or with Cargo, and one command sets up
+  everything else and walks you through it.
 </p>
 
-<pre><code><span class="k">cargo install</span> hird-server --locked
+<pre><code><span class="k">curl</span> -fsSL https://raw.githubusercontent.com/aoprisan/hird/main/scripts/get.sh | sh -s -- --server
+<span class="c"># or, with a Rust toolchain:</span> <span class="k">cargo install</span> hird-server --locked
 <span class="k">hird-server quickstart</span>                       <span class="c"># claude-code and codex by default</span>
 <span class="k">hird-server quickstart</span> --harness gemini --harness opencode</code></pre>
 

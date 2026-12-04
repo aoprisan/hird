@@ -1,8 +1,9 @@
 name: Release
 
-# Pushing a version tag builds prebuilt binaries for Linux and macOS, attaches
-# them to a GitHub release with per-asset checksums, and publishes the crate
-# to crates.io — so installing hird stops requiring a Rust toolchain.
+# Pushing a version tag builds prebuilt binaries for Linux and macOS — `hird`
+# and `hird-server`, one archive each per platform — attaches them to a GitHub
+# release with per-asset checksums, and publishes the crates to crates.io, so
+# installing either stops requiring a Rust toolchain.
 #
 # Cutting a release: bump the version in Cargo.toml, land it on main, then
 #
@@ -84,21 +85,23 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }} -p hird -p hird-server
 
-      # The tarball holds the bare binary at its root — scripts/get.sh
-      # extracts and runs `./hird --install`, so the layout is part of the
-      # interface. The checksum file names the asset relative, the way
-      # `sha256sum -c` wants it.
+      # One tarball per binary, each holding the bare binary at its root —
+      # scripts/get.sh extracts and runs `./hird --install`, so the layout is
+      # part of the interface. The checksum file names the asset relative, the
+      # way `sha256sum -c` wants it.
       - name: Package
         run: |
-          asset="hird-$GITHUB_REF_NAME-${{ matrix.target }}.tar.gz"
-          tar -C "target/${{ matrix.target }}/release" -czf "$asset" hird
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "$asset" > "$asset.sha256"
-          else
-            shasum -a 256 "$asset" > "$asset.sha256"
-          fi
+          for bin in hird hird-server; do
+            asset="$bin-$GITHUB_REF_NAME-${{ matrix.target }}.tar.gz"
+            tar -C "target/${{ matrix.target }}/release" -czf "$asset" "$bin"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$asset" > "$asset.sha256"
+            else
+              shasum -a 256 "$asset" > "$asset.sha256"
+            fi
+          done
 
       - uses: actions/upload-artifact@v4
         with:

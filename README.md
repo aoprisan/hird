@@ -71,7 +71,9 @@ binary for your platform (Linux x86_64/aarch64, macOS Apple silicon — the
 Linux ones are static musl builds that run on any distribution), verifies
 it against the release's checksum, and installs it as `~/.local/bin/hird`.
 Append `-s -- --install-skill` to the `sh` to also install the agent skill,
-and set `HIRD_VERSION=v0.2.2` to pin a release instead of taking the latest.
+`-s -- --server` to also install `hird-server` (the central queue and the
+software factory) as `~/.local/bin/hird-server`, and set
+`HIRD_VERSION=v0.3.1` to pin a release instead of taking the latest.
 
 With a Rust toolchain, `cargo install hird --locked` gets the same binary
 from crates.io (and `cargo install hird-server --locked` gets
@@ -1534,7 +1536,8 @@ one over HTTP is a different kind of program, so it is a different binary.
 HTTP dependency ever reaches the local one.
 
 ```sh
-cargo install hird-server --locked
+curl -fsSL https://raw.githubusercontent.com/aoprisan/hird/main/scripts/get.sh | sh -s -- --server
+#   or, with a Rust toolchain: cargo install hird-server --locked
 hird-server --roster roster.toml --bind 127.0.0.1 --port 7474
 ```
 
