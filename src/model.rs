@@ -928,9 +928,23 @@ pub struct Recusal {
     /// means the work has not been done yet, so the recusal bars nobody — a
     /// constraint waiting for something to constrain.
     pub worker: Option<String>,
+    /// Everybody else who ever held the task being recused from, oldest
+    /// first. A lease that lapsed or work that was released and finished by
+    /// somebody else still leaves its first author barred: having written
+    /// some of the work is enough to be the wrong reader of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<String>,
 }
 
 impl Recusal {
+    /// Every hand that held the work, latest first.
+    pub fn holders(&self) -> impl Iterator<Item = &str> {
+        self.worker
+            .as_deref()
+            .into_iter()
+            .chain(self.earlier.iter().map(String::as_str))
+    }
+
     /// One sentence, aimed at a model that has to relay it to a human.
     pub fn describe(&self) -> String {
         let what = format!(

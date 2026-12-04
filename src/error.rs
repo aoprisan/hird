@@ -64,7 +64,7 @@ pub enum Error {
     #[error("{}", recused_message(*.seq, .recusal, .actor))]
     Recused {
         seq: i64,
-        recusal: Recusal,
+        recusal: Box<Recusal>,
         actor: String,
     },
 

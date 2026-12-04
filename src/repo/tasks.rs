@@ -1202,7 +1202,7 @@ fn claim_in_tx(
     if let Some(recusal) = recusal::bars_in(tx, &id, actor)? {
         return Err(Error::Recused {
             seq,
-            recusal,
+            recusal: Box::new(recusal),
             actor: actor.to_string(),
         });
     }

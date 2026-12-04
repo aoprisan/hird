@@ -874,6 +874,12 @@ picked up by somebody else is credited to whoever finished it, and a recusal
 filed before anybody has worked the task bars nobody rather than locking the
 queue.
 
+**(v3.4)** The bar widened from the latest worker to **every hand that ever
+held the work**. A lease that lapsed, or work released and finished by somebody
+else, still leaves its first author barred: having written some of the work is
+enough to be the wrong reader of it. The latest worker is still the one the
+record credits and the verdict names.
+
 ### Why the review files itself
 
 A review a human has to remember to file is a review that does not happen. This

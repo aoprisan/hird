@@ -137,12 +137,17 @@ pub(super) fn recusals_in(conn: &Connection, task_id: &str) -> Result<Vec<Recusa
             from_title: row.get(1)?,
             reason: row.get(2)?,
             worker: None,
+            earlier: Vec::new(),
         })
     })?;
     let mut out: Vec<Recusal> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
     for recusal in &mut out {
         let from_id = id_for_seq(conn, recusal.from_seq)?;
         recusal.worker = worker_of(conn, &from_id)?;
+        recusal.earlier = holders_of(conn, &from_id)?
+            .into_iter()
+            .filter(|holder| Some(holder) != recusal.worker.as_ref())
+            .collect();
     }
     Ok(out)
 }
@@ -156,8 +161,12 @@ pub(super) fn recusals_in(conn: &Connection, task_id: &str) -> Result<Vec<Recusa
 pub(super) fn barred_harnesses(conn: &Connection, task_id: &str) -> Result<Vec<String>> {
     let mut out: Vec<String> = recusals_in(conn, task_id)?
         .into_iter()
-        .filter_map(|recusal| recusal.worker)
-        .map(|worker| actor_harness(&worker).to_string())
+        .flat_map(|recusal| {
+            recusal
+                .holders()
+                .map(|holder| actor_harness(holder).to_string())
+                .collect::<Vec<_>>()
+        })
         .collect();
     out.sort();
     out.dedup();
@@ -167,12 +176,21 @@ pub(super) fn barred_harnesses(conn: &Connection, task_id: &str) -> Result<Vec<S
 /// The first recusal that bars `actor` from `task_id`, if any.
 pub(super) fn bars_in(conn: &Connection, task_id: &str, actor: &str) -> Result<Option<Recusal>> {
     let mine = actor_harness(actor);
-    Ok(recusals_in(conn, task_id)?.into_iter().find(|recusal| {
-        recusal
-            .worker
-            .as_deref()
-            .is_some_and(|worker| actor_harness(worker) == mine)
-    }))
+    for recusal in recusals_in(conn, task_id)? {
+        // Name the hand that actually bars this actor, which is not always
+        // the latest one: an author whose lease lapsed is still the author.
+        let barring = recusal
+            .holders()
+            .find(|holder| actor_harness(holder) == mine)
+            .map(str::to_string);
+        if let Some(holder) = barring {
+            return Ok(Some(Recusal {
+                worker: Some(holder),
+                ..recusal
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// Who worked a task, as far as the record goes.
@@ -192,6 +210,19 @@ pub(super) fn worker_of(conn: &Connection, task_id: &str) -> Result<Option<Strin
             |row| row.get(0),
         )
         .optional()?)
+}
+
+/// Everyone who ever held a task, oldest first: each distinct actor that
+/// claimed, completed or failed it. Tenures say the same, but only once a
+/// holding has ended; the trail also knows the one still in progress.
+pub(super) fn holders_of(conn: &Connection, task_id: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT actor FROM task_events
+         WHERE task_id = ?1 AND kind IN ('claimed','completed','failed')
+         GROUP BY actor ORDER BY MIN(rowid)",
+    )?;
+    let rows = stmt.query_map([task_id], |row| row.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
 }
 
 /// File a review of `task`'s work, if it asked for one and left something to
@@ -448,7 +479,7 @@ mod tests {
     /// is the agent whose reading a second pair of eyes is meant to be second
     /// to.
     #[test]
-    fn the_worker_is_whoever_last_held_the_task() {
+    fn the_worker_is_whoever_last_held_the_task_and_every_holder_is_barred() {
         let db = db();
         let work = task(&db, "Port the loader");
         db.tasks().claim(work, "codex:9f2c", TTL).unwrap();
@@ -464,8 +495,47 @@ mod tests {
             .bars(review, "claude-code:af31")
             .unwrap()
             .is_some());
-        // Codex touched it and gave it back; it did not write what is there.
-        assert!(db.recusals().bars(review, "codex:9f2c").unwrap().is_none());
+        // Codex touched it and gave it back. It may not have written what is
+        // there now, but it may have written some of it, and the factory's
+        // rule is that no hand that held the work reviews it (FACTORY-PLAN §4).
+        let barred = db.recusals().bars(review, "codex:9f2c").unwrap().unwrap();
+        assert_eq!(barred.worker.as_deref(), Some("codex:9f2c"));
+        // The record still credits the finisher.
+        let listed = db.recusals().for_task(review).unwrap();
+        assert_eq!(listed[0].worker.as_deref(), Some("claude-code:af31"));
+        assert_eq!(listed[0].earlier, vec!["codex:9f2c".to_string()]);
+    }
+
+    #[test]
+    fn an_earlier_holder_whose_lease_lapsed_cannot_review() {
+        let db = db();
+        let work = task(&db, "Port the loader");
+        db.tasks().claim(work, "codex:9f2c", TTL).unwrap();
+        db.conn()
+            .execute(
+                "UPDATE tasks SET lease_expires_at = '2000-01-01T00:00:00Z' WHERE seq = ?1",
+                [work],
+            )
+            .unwrap();
+        db.tasks().sweep_leases().unwrap();
+        worked(&db, work, "claude-code:af31");
+
+        let review = task(&db, "Review the loader port");
+        db.recusals().add(review, work, "", "cli").unwrap();
+        // A different Codex session is still Codex.
+        let err = db
+            .tasks()
+            .claim(review, "codex:other", TTL)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("codex:9f2c worked"), "{err}");
+        // The summons avoids both harnesses.
+        assert_eq!(
+            barred_harnesses(db.conn(), &id_for_seq(db.conn(), review).unwrap()).unwrap(),
+            vec!["claude-code".to_string(), "codex".to_string()]
+        );
+        // A third harness may take it.
+        db.tasks().claim(review, "copilot:1", TTL).unwrap();
     }
 
     #[test]
