@@ -22,8 +22,11 @@ dispatch (v2.6), the readings — `hird show --why`, `plan lint`, `ls --at`,
 (v2.8) — and the picture: `hird graph --json`, the TUI's graph screen, and
 `hird web`, the board drawn live in a browser with a scrubber over the trail
 (v2.9), the principal (v3.0), per-connection sessions (v3.1), and
-`hird-server`, the central queue over HTTP as a second binary (v3.2) — and the fold that put the readings back under four commands
-(v3.3). The herdr
+`hird-server`, the central queue over HTTP as a second binary (v3.2) — the fold that put the readings back under four commands
+(v3.3), and the factory (v3.4). The factory adds roles from the roster,
+derived stages from `ready` to `merged`, attempts that escalate to a human,
+dependencies that clear on merge, branch and PR links, and an append-only
+audit trail that records the model behind every move. The herdr
 plugin packages the pairing, with an optional harness classifier. Releases are
 tagged and published; the current one is 0.2.2.
 
@@ -32,16 +35,21 @@ specification. This file is only about what is not built yet.
 
 ## What every item below must respect
 
-These are the constraints the design has held through thirty-one sections,
+These are the constraints the design has held through thirty-three sections,
 and a roadmap item that breaks one is a different project:
 
 - **Twelve MCP tools, six statuses.** Everything an agent is told without
   asking rides along on calls it already makes. A feature that needs a
-  thirteenth tool needs a better design first.
+  thirteenth tool needs a better design first. The factory's four tools
+  (v3.4, §33) are served only by a `hird-server` whose roster grants roles.
+  The local queue still has twelve, and the factory's stages are derived
+  from the six statuses rather than added to them.
 - **Pull, not push.** `task_next` is a tool an agent chooses to call. The
   dispatch hook wakes workers; nothing in hird assigns, routes or schedules.
   hird has no worker roster and chooses nobody — a hook, such as the herdr
-  plugin's classifier, may, and that choice stays outside the binary.
+  plugin's classifier, may, and that choice stays outside the binary. The
+  factory's roles do not change this. They say who *may* take a task, never
+  who *will*.
 - **No daemon, no accounts, and no server inside `hird`.** One binary, one
   SQLite file, one process per session. `hird web` (v2.9) listens on a
   socket, and it is worth being exact about why that is not a breach: it is a
@@ -120,6 +128,18 @@ clear: no network calls, no index that has to be rebuilt when the trail is
 the source of truth, and degradation to today's behavior where the model is
 absent. Until then, FTS5 with the substring fallback is the deliberate
 choice, not a stopgap.
+
+**The factory, further out.** v3.4 put roles, gates and merges on the
+central queue. Three things it left for when someone needs them:
+
+- A factory view in the TUI and `hird web`. Today the stages are on
+  `factory_board` and nowhere a human looks without a token.
+- A `require_ci_before_review` default worth arguing about once a real CI is
+  wired in.
+- Attempts on `hird agents --record`, which would show whose work survives a
+  gate rather than just a review.
+
+Each has to stay a report: the never list below still applies.
 
 **The record, over time.** `hird record` aggregates every verdict ever
 delivered into one table. Once a queue has months of history, "whose work

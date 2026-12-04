@@ -2330,3 +2330,166 @@ form it folded into. They go at the next breaking release.
 The rule this leaves behind is the human-side twin of the twelve-tool line: a
 new reading is a flag on `show`, `ls`, `events` or `agents` before it is a
 command.
+
+## 33. (v3.4) The factory — roles, gates, and work that is finished when it is in
+
+Core hird is a queue. Tasks are claimed under leases, dependencies are
+enforced, reviews file themselves and verdicts act. What it never had is a
+notion of *who may do what*, or of work being *in* rather than merely done.
+An AI software factory needs both. Builders build. Reviewers who built none
+of the work review it. CI gates it. Humans decide. A change is finished when
+it is merged, not when its author says so.
+
+This version adds both without making the local queue any different to the
+person running it. The split is three layers:
+
+| Layer | Holds | Knows about roles? |
+|---|---|---|
+| `hird` (core) | Generic building blocks: a gate seam, the audit trail, attempts, merges, links | No |
+| `hird-factory` (new crate) | The policy: roles, stages, the transition table, the gate | Yes |
+| `hird-server` | The only way in: roles come from its roster, and it serves four more tools | Reads them |
+
+CI checks `hird-factory` for a web stack the same way it checks `hird`.
+
+### Core gains seams, not a second state machine
+
+The six statuses are unchanged. Everything core gained is something a policy
+can compose:
+
+- **The gate** (`src/gate.rs`). A `Gate` is consulted *inside* the
+  transactions that claim and finish work, after every core check has passed
+  and before anything is written. It has `may_claim`, `may_finish`,
+  `requires_review`, `escalate_after` and `holds`. A refusal rolls back like
+  a recusal does, leaving no trace. Locally there is no gate. A session
+  carries one only when the process serving it builds one.
+- **The audit trail** (migration 13). `task_events` gains `model`, `role`,
+  `from_state`, `to_state` and `evidence`. Every status move fills
+  `from_state` and `to_state`. `model` and `role` are stamped from
+  `agent_sessions`, which records what each actor runs as, once. Triggers
+  refuse every `UPDATE` and `DELETE` on `task_events`, `task_merges` and
+  `task_attempts`, and every `UPDATE` on `agent_sessions`. Append-only is now
+  enforced rather than a convention. The model comes from `HIRD_MODEL`
+  locally, or from the roster on the server. It is never part of the actor
+  string, so §29's identity rules are untouched.
+- **Merges** (migration 13). `task_merges` records that work is in, with the
+  commit SHA or PR URL that proves it. A merge counts only if it comes after
+  the work's latest completion in audit order, so merged work that is
+  reopened and rebuilt is not merged until it is merged again.
+- **Attempts** (migration 14). `task_attempts` records every rejection: who
+  held the work, what model it ran, who rejected it (a review's seq, `CI`, a
+  human, or the holder itself on `task_fail`), and the gate's output. The
+  table is backfilled from verdicts that sent work back before it existed.
+  Every claim hands the claimant the full list, with a reminder to read it.
+  `max_attempts` (default `0`, off) turns every Nth rejection into a question
+  asked as `hird`. The existing question gate (§24) then holds the work
+  until a human answers. That is escalation without a new status, and
+  without a retry loop: the queue asks, it never reschedules.
+- **Links** (migration 15). `task_links` holds a task's current branch,
+  worktree and pull request. Every change also lands as a `linked` event.
+  The holder sets them through optional `branch`, `worktree` and `pr_url`
+  parameters on `task_update`. The human uses `hird link`. Both `hird show`
+  and `task_get` show them.
+- **Recusal covers every holder** (§15, v3.4 note). The bar was the latest
+  worker. It is now every hand that ever held the work, because a builder
+  whose lease lapsed is still the builder.
+
+### Stages are derived
+
+`hird-factory` stores nothing core could not read. A work task's stage is
+computed from core status, its reviews, verdicts, attempts, CI reports and
+merges (`factory/src/stage.rs`):
+
+| Stage | Derived from |
+|---|---|
+| `ready` | `open`, no unanswered question |
+| `claimed` | `claimed` or `in_progress` |
+| `built` | `done`, no review of it held, not upheld since its latest completion |
+| `in_review` | `done`, and a review of it is held |
+| `approved` | `done`, upheld after its latest completion, not merged |
+| `merged` | `done`, with a merge recorded after its latest completion |
+| `escalated` | `failed`, or `open` with an unanswered question |
+| `cancelled` | `cancelled` |
+
+`rejected` is not a resting stage. It is a transition: an attempt row plus a
+reopen, landing in `ready` or, on the Nth attempt, `escalated`. A review task
+has no stage of its own. It is the means by which work moves through
+`in_review`.
+
+### Roles come from the roster and nowhere else
+
+A roster entry's `roles` is a set drawn from `builder`, `reviewer`, `ci` and
+`human`. A `[factory]` table sets the policy (`reviewer_harness_differs`,
+`max_attempts`, `require_ci_to_merge`, `require_ci_before_review`). Either
+one turns the factory on for that server. No client, environment variable or
+tool argument can grant a role. A worker with `builder` or `reviewer` must
+pin `harness`, or the roster is refused at load. The different-harness rule
+is only as strong as the harness name, and an unpinned name is whatever the
+client says. An entry with no `roles` behaves exactly as before.
+
+Each factory connection carries a `FactoryGate` built from its entry's roles,
+and the twelve core tools obey it. Without that, a builder could take a
+review through plain `task_claim`. The gate rules are:
+
+- Taking a review needs `reviewer`.
+- A reviewer may not have held the work in any tenure.
+- Under `reviewer_harness_differs`, no harness that held the work may review
+  it.
+- Building needs `builder`.
+- Every completion files a review, even when nothing was observed. On a
+  server the working tree is somewhere else, so "nothing was observed" is
+  the normal case.
+
+### Four tools, served only by `hird-server`
+
+| Tool | Role | Move |
+|---|---|---|
+| `factory_gate` | ci | Report a test run on built, in-review or approved work. A failure records an attempt, cancels any unfinished review, and sends the work back with the output. |
+| `factory_merge` | ci, human | Record that approved work is in, with evidence. It needs the latest CI report to be a pass when `require_ci_to_merge` is set. It announces any dependents it frees. |
+| `factory_decide` | human | `approve` or `reject` built or in-review work, `answer` an escalation, `reopen` escalated, approved, merged or cancelled work, or `cancel` unfinished work. |
+| `factory_board` | any | Every work task with its stage, its builders, its attempts, and what it waits on. |
+
+The local binary still has twelve tools, and the line in §31 holds. The four
+exist only where roles exist, on a server whose operator wrote them down.
+Each one runs in one `IMMEDIATE` transaction that checks the stage it moves
+from, so two agents racing for the same move cannot both win.
+
+The rules themselves are data. `factory/src/transitions.rs` has 23 rules,
+and the tests drive every action, at every stage, under every role against
+them: 416 cases, allowed and forbidden alike. Each forbidden case the
+factory exists to prevent also has a test of its own: a builder approving
+their own task, another session of the builder's harness reviewing it, and
+an earlier holder whose lease lapsed reviewing it.
+
+### Leases, and what expiry costs
+
+Leases are unchanged, and a reviewer holds a review under a lease like any
+other task. When a review lease lapses, the work goes back to `built` and
+the review back to the pool. When a build lease lapses, the work goes back
+to `ready`. Neither records an attempt: an agent that vanished has not been
+rejected, and counting it would escalate work for a crash.
+
+### A dependency clears only once merged
+
+Core still clears a dependency on `done`, and `under_review = "holds"` still
+waits for a verdict. In a factory neither is enough, because approved work
+can still fail CI or be rejected at merge. The gate's `holds` keeps a work
+task while any dependency is unmerged, and its refusal names them. The
+herald consults the same hold before it announces anything. A dependent is
+therefore announced by the merge that clears its last dependency, and never
+by the completion or approval before it. Cycles are refused as before, on
+every path.
+
+### What it deliberately does not do
+
+- **No router, no scheduler.** Roles say who *may* take a task, never who
+  *will*. Work is still pulled: `task_next` hands a builder the next task its
+  gate allows, and the dispatch hook still only announces. Escalation asks a
+  human. It does not retry.
+- **No stored stage.** A stage column would be a second source of truth
+  that could disagree with the first.
+- **No factory without a server.** Locally, the person running the queue
+  is every role at once, and gating them against themselves would be
+  ceremony. The building blocks (attempts, merges, links and the audit
+  trail) are there locally all the same.
+- **No CI integration.** CI is a role with a token. It reports what it ran
+  and records merges, and how it learns about work is its own business.

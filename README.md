@@ -1218,6 +1218,7 @@ hird salvage <seq> <path> [--baseline] [--tenure N] [--out <file> [--force]]
 hird cancel <seq> [--reason <text>]
 hird reopen <seq> [--reason <text>]
 hird answer <seq> <answer>
+hird link <seq> [--branch <name>] [--worktree <path>] [--pr <url>]
 hird recess [reason] [--project <path>]
 hird resume [--project <path>]
 hird dep add <seq> --needs <seq>,…
@@ -1592,6 +1593,59 @@ is a file you edit, deliberately outside the queue's own database, so a
 compromised queue cannot grant access to itself. Whether that grows into OAuth
 is [an open question](REMOTE.md), not an oversight.
 
+### The factory: roles on the central queue
+
+Give roster entries `roles` and the central queue becomes the backbone of a
+software factory. Builders build, reviewers who built none of it review it, CI
+gates it, and humans decide. Work is finished when it is merged, not when its
+author says so. [`examples/factory-roster.toml`](examples/factory-roster.toml)
+is a complete roster, and `just serve` runs it:
+
+```toml
+[factory]
+reviewer_harness_differs = true   # no harness that held the work reviews it
+max_attempts = 3                  # the third rejection asks a human
+require_ci_to_merge = true        # merge only what CI last passed
+
+[[worker]]
+token = "…"
+identity = "ana"
+harness = "claude-code"           # builders and reviewers must pin a harness
+model = "model-id"               # recorded on everything this worker does
+roles = ["builder", "reviewer"]
+
+[[worker]]
+token = "…"
+identity = "ci"
+harness = "ci"
+roles = ["ci"]
+```
+
+Roles come from the roster and nowhere else. The twelve tools obey them inside
+the same transaction that claims or finishes:
+
+- A builder's token cannot take a review.
+- A reviewer cannot take one for work any of its hands, or (under the policy)
+  its harness, ever held.
+- Every completion files a review, even though the server never sees the
+  working tree.
+
+Four more tools appear beside the twelve, on this server only:
+
+| Tool | Who | What |
+|---|---|---|
+| `factory_gate` | ci | Report a test run. A failure sends the work back with the output, as an attempt the next builder is handed. |
+| `factory_merge` | ci, human | Record that approved work is in, with the SHA or PR URL. It needs a passing CI report, and announces the dependents it frees. |
+| `factory_decide` | human | Approve or reject over a reviewer's head, answer an escalation, reopen, cancel. |
+| `factory_board` | anyone | Every task's stage: `ready`, `claimed`, `built`, `in_review`, `approved`, `merged`, `escalated`, `cancelled`. |
+
+Stages are derived from what the queue already records, never stored. In a
+factory a dependency clears only once it is merged, so nothing builds on work
+that can still be sent back. Every move lands on the append-only trail with
+its role, model, from- and to-state, and evidence. Nothing is assigned: roles
+say who *may* take work, and agents still pull it. The design, including every
+allowed and forbidden transition, is in DESIGN.md §33.
+
 ## Projects
 
 Every task and assertion is filed under a project — the canonical path of your
@@ -1659,6 +1713,12 @@ dispatch_hook = ""
 # Its twin for the other audience: run, detached, the moment a task raises a
 # question and steps out of dispatch to wait on a human. Empty means no hook.
 question_hook = ""
+
+# After how many rejections — sent back by a review, failed by CI, rejected by
+# a human, or given up with task_fail — a task asks a human what to do, held
+# out of dispatch until `hird answer`. Every attempt is kept and handed to the
+# next claimant either way. Default 0: never escalate.
+max_attempts = 0
 ```
 
 Agents are told the configured TTL in the MCP handshake and asked to check in at
@@ -1670,12 +1730,14 @@ more room.
 | `HIRD_HARNESS` | This session's harness name. Set it in the MCP registration. |
 | `HIRD_IDENTITY` | Who this session acts for, on a queue more than one person files into. Optional. |
 | `HIRD_CAPABILITIES` | Comma-separated capabilities this MCP session can satisfy. |
+| `HIRD_MODEL` | The model this session runs, recorded beside the actor on everything it does. Optional. |
 | `HIRD_PROJECT` | Override project detection. |
 | `HIRD_DB` | Override the database path. |
 
 ## MCP tools
 
-Twelve, and no more.
+Twelve, and no more. A factory roster on `hird-server` adds four of its own,
+on that server only: see [the factory](#the-factory-roles-on-the-central-queue).
 
 | Tool | Purpose |
 |---|---|
@@ -1684,7 +1746,7 @@ Twelve, and no more.
 | `task_next` | **Be handed the next compatible, workable task, already claimed.** |
 | `task_claim` | Take a named task. Atomic; fails if held, blocked, recused or capability-incompatible. |
 | `task_scope` | Say which files you will change; find out who else is in them. |
-| `task_update` | Record progress and renew the lease. Holder only. |
+| `task_update` | Record progress and renew the lease; optionally set the task's `branch`, `worktree` and `pr_url`. Holder only. |
 | `task_split` | Break a task into pieces the other agents can work. Holder only. |
 | `task_complete` | Finish, with a summary. Holder only. |
 | `task_fail` | Give up, with a reason. Holder only. |
@@ -1729,6 +1791,8 @@ points `HIRD_DB` at a throwaway file, so running one cannot disturb your board.
 ./examples/events.sh            # the board as a log: a follower tails the trail
                                 #   while two harnesses work, then reads it as JSON
 ./examples/protocol.sh          # MCP 2026-07-28 on the wire: no handshake, and who the client says it is
+./examples/links.sh             # where the work lives: branch, worktree and PR, set by
+                                #   the holder on a check-in and fixed by hand with hird link
 ```
 
 They open real `hird mcp` sessions and send the tool calls a harness would,
@@ -1806,6 +1870,10 @@ process in the room that knows whose work it is. The exhibit (§19) is the
 witness given a memory of its own: every version it fingerprints is kept, so
 "a file moved" becomes "this is the change", a review is handed the diff it is
 judging, and the write that lands on uncommitted work stops being a loss.
+The factory (§33) takes recusal to its conclusion on the central queue. Roles
+the operator writes down, a gate inside every claim and finish, and an
+append-only trail that records which model did what. Work counts as finished
+once it is merged.
 Still absent: multi-machine sync and vector search. The append-only event trail
 is meant to make sync tractable later. `ROADMAP.md` lays out what comes next,
 what comes later, and what stays out on purpose.

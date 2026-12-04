@@ -1,8 +1,10 @@
 # The factory — Step 0 plan
 
-Status: **proposed, awaiting approval.** Nothing in this document is built
-yet. Once approved, it is the binding plan for features 1–5. Any deviation
-gets flagged before it is made.
+Status: **built.** All five features shipped as planned, in the commits
+listed in §7, and DESIGN.md §33 is now the specification. This file is kept
+as the plan of record. Its "as built" notes record where the build refined
+the plan. Section 1 describes hird *before* the factory: the schema has
+since gone from 12 migrations to 15.
 
 The split is already decided: **core `hird`** gets generic building blocks, a
 new **`hird-factory`** crate holds the role-gated policy, and **`hird-server`**

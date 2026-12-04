@@ -4,7 +4,7 @@
 # `roles` say what its token may do, and a `[factory]` table sets the policy.
 # Either one turns the factory on: four more tools (factory_gate,
 # factory_merge, factory_decide, factory_board) beside the twelve, and every
-# claim and finish checked against the token's roles. See FACTORY-PLAN.md.
+# claim and finish checked against the token's roles. See DESIGN.md §33.
 #
 #   hird-server --roster factory-roster.toml --bind 127.0.0.1 --port 7474
 #
@@ -17,7 +17,7 @@ project = "/srv/acme"
 # The reviewer's harness must differ from the harness of every hand that held
 # the work. Core recusal already insists on this; it is stated here too.
 reviewer_harness_differs = true
-# After this many rejected attempts the work escalates to a human (feature 3).
+# After this many rejected attempts the work escalates to a human.
 max_attempts = 3
 # A merge needs the latest CI report on the work to be a pass.
 require_ci_to_merge = true
@@ -31,7 +31,7 @@ require_ci_before_review = false
 token = "REPLACE-ME-with-32-random-bytes-in-hex"
 identity = "ana"
 harness = "claude-code"
-model = "claude-opus-5-5"
+model = "REPLACE-ME-with-the-model-id"
 roles = ["builder", "reviewer"]
 
 [[worker]]

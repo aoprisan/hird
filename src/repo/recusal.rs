@@ -501,7 +501,7 @@ mod tests {
             .is_some());
         // Codex touched it and gave it back. It may not have written what is
         // there now, but it may have written some of it, and the factory's
-        // rule is that no hand that held the work reviews it (FACTORY-PLAN §4).
+        // rule is that no hand that held the work reviews it (DESIGN §15, §33).
         let barred = db.recusals().bars(review, "codex:9f2c").unwrap().unwrap();
         assert_eq!(barred.worker.as_deref(), Some("codex:9f2c"));
         // The record still credits the finisher.
