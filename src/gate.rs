@@ -37,6 +37,14 @@ pub trait Gate: Send + Sync {
         Ok(())
     }
 
+    /// Why nobody may claim `task` right now, whoever asks: a hold on the
+    /// task itself rather than on a caller. The herald reads it so it never
+    /// summons an agent to work every connection would be refused; a gate's
+    /// `may_claim` should refuse whatever this holds.
+    fn holds(&self, _conn: &Connection, _task: &Task) -> Option<String> {
+        None
+    }
+
     /// May `actor`, the holder, finish `task` this way?
     fn may_finish(
         &self,

@@ -399,7 +399,39 @@ impl HirdMcp {
             .claimable(seq, self.shared.config.clearance())
             .ok()
             .flatten()?;
+        if self.held(db, seq) {
+            return None;
+        }
         Some(announcement(cause, claimable))
+    }
+
+    /// Whether this session's gate holds task `seq` against every claimant,
+    /// so announcing it would summon an agent only to be refused.
+    fn held(&self, db: &Db, seq: i64) -> bool {
+        let Some(gate) = self.session.gate() else {
+            return false;
+        };
+        !matches!(db.tasks().held_by(seq, gate), Ok(None))
+    }
+
+    /// Announce the open dependents of `seq` that now wait for nothing, as
+    /// unblocked: for a move outside the core tools that clears ground — a
+    /// factory's merge — after its transaction has committed.
+    pub fn announce_unblocked_by(&self, seq: i64) {
+        if self.shared.herald.is_none() {
+            return;
+        }
+        let clearance = self.shared.config.clearance();
+        let announcements = self.with_db(|db| {
+            db.deps()
+                .released_by(seq, clearance)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|c| !self.held(db, c.seq))
+                .map(|c| announcement(Cause::Unblocked, c))
+                .collect::<Vec<_>>()
+        });
+        self.announce(&announcements);
     }
 
     /// Announcements for tasks a sweep just returned to the pool.
@@ -466,6 +498,7 @@ impl HirdMcp {
         }
         released.sort_by_key(|c| c.seq);
         released.dedup_by_key(|c| c.seq);
+        released.retain(|c| !self.held(db, c.seq));
 
         let mut out: Vec<Announcement> = released
             .into_iter()
@@ -2897,6 +2930,81 @@ mod tests {
             .unwrap();
         let trail = s.with_db(|db| db.audit().for_task(2)).unwrap();
         assert_eq!(trail[0].role, "reviewer");
+    }
+
+    /// Holds every task whose title starts with "held", whoever asks.
+    struct Holding;
+
+    impl crate::gate::Gate for Holding {
+        fn holds(&self, _: &rusqlite::Connection, task: &Task) -> Option<String> {
+            task.title
+                .starts_with("held")
+                .then(|| "it waits on something the queue cannot see".into())
+        }
+    }
+
+    /// The herald consults the session's gate before it summons anyone: a
+    /// task every connection would be refused is not announced, while one the
+    /// same finish released and the gate lets go is.
+    #[tokio::test]
+    async fn the_herald_stays_quiet_about_work_the_gate_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("herald.log");
+        let config = Config {
+            dispatch_hook: format!("echo \"$HIRD_EVENT $HIRD_TASK\" >> {}", log.display()),
+            ..Config::default()
+        };
+        let session = Session::new(
+            AgentId::new("claude-code", "h1"),
+            PROJECT.to_string(),
+            Vec::new(),
+            &config,
+        )
+        .unwrap()
+        .with_gate(Arc::new(Holding));
+        let s = HirdMcp::connect(
+            Arc::new(Shared::new(Db::open_in_memory().unwrap(), config)),
+            session,
+        );
+        let dep = seed(&s, "lay the ground", "");
+        let held = seed(&s, "held on the ground", "");
+        let free = seed(&s, "free on the ground", "");
+        s.with_db(|db| {
+            db.deps().add(held, dep, "cli").unwrap();
+            db.deps().add(free, dep, "cli").unwrap();
+        });
+        s.task_claim(Parameters(just(dep))).await.unwrap();
+        s.task_complete(Parameters(TaskCompleteArgs {
+            seq: dep,
+            result: "laid".into(),
+            verdict: None,
+        }))
+        .await
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let contents = loop {
+            let contents = std::fs::read_to_string(&log).unwrap_or_default();
+            if contents.contains(&format!("unblocked {free}")) {
+                break contents;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the hook never heard the release; log so far:\n{contents}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        // Hooks run detached and in no promised order: give a stray
+        // announcement of the held task time to land before saying it never
+        // did.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let contents = std::fs::read_to_string(&log).unwrap_or(contents);
+        assert!(!contents.contains(&format!(" {held}")), "{contents}");
+        s.with_db(|db| {
+            let reason = db.tasks().held_by(held, &Holding).unwrap().unwrap();
+            assert!(reason.contains("cannot see"), "{reason}");
+            assert!(db.tasks().held_by(free, &Holding).unwrap().is_none());
+        });
     }
 
     #[tokio::test]

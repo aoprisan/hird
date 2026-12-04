@@ -11,7 +11,7 @@
 //! None of these know about roles. They are the queue's own verbs, named for
 //! what they do to a task.
 
-use rusqlite::{params, Connection, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use super::attempts::{record_in, Outcome, Recorded};
 use super::audit::{append, Move};
@@ -205,14 +205,25 @@ pub fn merge_in(tx: &Transaction<'_>, seq: i64, actor: &str, evidence: &str) -> 
     )
 }
 
-/// Whether a merge has been recorded for the task.
+/// Whether the task's current round of work is merged: a merge was recorded
+/// after the work's latest completion. Merges are append-only, so work that
+/// was merged, reopened and built again is not merged until it is merged
+/// again. Order is the audit log's, not the clock's, so a merge and a
+/// completion in the same millisecond still read in the order they happened.
 pub fn merged_in(conn: &Connection, seq: i64) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM task_merges m JOIN tasks t ON t.id = m.task_id
-                        WHERE t.seq = ?1)",
-        [seq],
-        |row| row.get(0),
-    )?)
+    Ok(conn
+        .query_row(
+            "SELECT COALESCE(
+           (SELECT MAX(e.rowid) FROM task_events e WHERE e.task_id = t.id AND e.kind = 'merged')
+             > COALESCE((SELECT MAX(e.rowid) FROM task_events e
+                         WHERE e.task_id = t.id AND e.kind = 'completed'), 0),
+           0)
+         FROM tasks t WHERE t.seq = ?1",
+            [seq],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(false))
 }
 
 /// Close a review on a human's word: the review ends `done` with the human's

@@ -77,8 +77,43 @@ impl Gate for FactoryGate {
                 self.require(Role::Reviewer, "taking a review")?;
                 self.may_review(conn, of, actor)
             }
-            StageOf::Work(_) => self.require(Role::Builder, "building"),
+            StageOf::Work(_) => {
+                self.require(Role::Builder, "building")?;
+                match self.holds(conn, task) {
+                    Some(reason) => Err(reason),
+                    None => Ok(()),
+                }
+            }
         }
+    }
+
+    /// Work waits until everything it depends on is merged — not merely
+    /// built, nor approved: until then the ground can still be sent back.
+    /// Core's own clearance (`done`) has already been met by the time this
+    /// is asked, so what is left to name is the gap between done and in.
+    fn holds(&self, conn: &Connection, task: &Task) -> Option<String> {
+        // A review is never held here: what it waits on is the work it
+        // reviews, and that is reached through recusal, not dependencies.
+        let unmerged = match crate::repo::reviewed_work(conn, &task.id) {
+            Ok(Some(_)) => return None,
+            Ok(None) => crate::repo::unmerged_dependencies(conn, &task.id),
+            Err(e) => return Some(e.to_string()),
+        };
+        let unmerged = match unmerged {
+            Ok(unmerged) if unmerged.is_empty() => return None,
+            Ok(unmerged) => unmerged,
+            Err(e) => return Some(e.to_string()),
+        };
+        let named: Vec<String> = unmerged
+            .iter()
+            .map(|(seq, title)| format!("{seq} ({title})"))
+            .collect();
+        Some(format!(
+            "task {} depends on work that is not merged yet: {}; in this factory a \
+             dependency clears only once it is merged",
+            task.seq,
+            named.join(", ")
+        ))
     }
 
     fn may_finish(

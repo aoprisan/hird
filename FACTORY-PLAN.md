@@ -285,6 +285,13 @@ Backdating the row is how the current tests already avoid sleeping.
   claimable dependents.
 - Cycle rejection already exists. I'll add a factory-level test that it holds
   for tasks created through the server.
+- *As built:* core's `Gate` gains `holds(conn, task)` — a hold on the task
+  whoever asks — which the herald consults before announcing, so a
+  dependent is announced by the merge that clears its last dependency and
+  never by the completion or approval before it. "Merged" means a merge
+  recorded after the work's latest completion, in audit order: merged work
+  that is reopened and rebuilt waits to be merged again, and so do its
+  dependents. `factory_board` rows carry `waiting_on`.
 
 ### F5: Traceability
 - **Core:** migration 15 adds `task_links(task_id PK, branch, worktree, pr_url, updated_by, at)`.

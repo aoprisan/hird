@@ -145,7 +145,11 @@ impl FactoryMcp {
         &self,
         Parameters(args): Parameters<MergeArgs>,
     ) -> Result<String, String> {
-        self.act(|factory, actor, roles| factory.merge(args.seq, actor, roles, &args.evidence))
+        let out = self
+            .act(|factory, actor, roles| factory.merge(args.seq, actor, roles, &args.evidence))?;
+        // Committed: what waited on this work and on nothing else can go now.
+        self.core.announce_unblocked_by(args.seq);
+        Ok(out)
     }
 
     /// Humans only. Approve or reject work under review, answer an escalated
@@ -483,5 +487,104 @@ mod tests {
             "factory_board, factory_decide, factory_gate, factory_merge: {names:?}"
         );
         assert!(names.iter().all(|n| n.starts_with("factory_")));
+    }
+
+    /// Approve dependency work through the server: claim, build, pass CI,
+    /// review and uphold.
+    async fn approve(t: &Team, seq: i64) {
+        claim(&t.builder, seq).unwrap();
+        complete(&t.builder, seq, None);
+        t.ci.factory_gate(Parameters(GateArgs {
+            seq,
+            outcome: "pass".into(),
+            output: None,
+            evidence: Some("run 1".into()),
+        }))
+        .await
+        .unwrap();
+        let review = t.human.core.with_db(|db| {
+            Factory::new(db, &Policy::default())
+                .review_of(seq)
+                .unwrap()
+                .unwrap()
+        });
+        claim(&t.reviewer, review).unwrap();
+        complete(&t.reviewer, review, Some(hird::model::Verdict::Upheld));
+    }
+
+    /// Work filed through the server waits on its dependencies until they are
+    /// merged; the merge that clears the last one is what announces it, and
+    /// a cycle is refused here exactly as it is locally.
+    #[tokio::test]
+    async fn a_merge_releases_dependents_and_the_herald_hears_only_the_last_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("herald.log");
+        let config = Config {
+            dispatch_hook: format!("echo \"$HIRD_EVENT $HIRD_TASK\" >> {}", log.display()),
+            ..Config::default()
+        };
+        let shared = Arc::new(Shared::new(Db::open_in_memory().unwrap(), config.clone()));
+        let join = |w: &crate::roster::Worker| {
+            crate::connect(
+                w,
+                Some(Arc::new(Policy::default())),
+                shared.clone(),
+                &config,
+            )
+            .unwrap()
+        };
+        let t = Team {
+            builder: join(&worker("bo", "claude-code", &[Role::Builder])),
+            reviewer: join(&worker("rae", "codex", &[Role::Reviewer])),
+            ci: join(&worker("ci", "ci", &[Role::Ci])),
+            human: join(&worker("ana", "human", &[Role::Human])),
+        };
+        let file = |title: &str| {
+            t.human
+                .core
+                .with_db(|db| db.tasks().create(PROJECT, title, "", 0, "cli"))
+                .unwrap()
+                .seq
+        };
+        let (first, second, next) = (file("lexer"), file("parser"), file("checker"));
+        t.human.core.with_db(|db| {
+            db.deps().add(next, first, "cli").unwrap();
+            db.deps().add(next, second, "cli").unwrap();
+            let cycle = db.deps().add(first, next, "cli").unwrap_err();
+            assert!(cycle.to_string().contains("cycle"), "{cycle}");
+        });
+        approve(&t, first).await;
+        approve(&t, second).await;
+
+        let merge = |seq| MergeArgs {
+            seq,
+            evidence: format!("sha-{seq}"),
+        };
+        t.ci.factory_merge(Parameters(merge(first))).await.unwrap();
+        let refused = claim(&t.builder, next).unwrap_err().to_string();
+        assert!(refused.contains(&format!("{second} (parser)")), "{refused}");
+        assert!(!refused.contains(&format!("{first} (lexer)")), "{refused}");
+
+        t.ci.factory_merge(Parameters(merge(second))).await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let heard = loop {
+            let heard = std::fs::read_to_string(&log).unwrap_or_default();
+            if heard.contains(&format!("unblocked {next}")) {
+                break heard;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the merge never announced task {next}; log so far:\n{heard}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        // Once, from the last merge: the first merge left it held, and the
+        // herald does not summon anyone to held work.
+        assert_eq!(
+            heard.matches(&format!("unblocked {next}")).count(),
+            1,
+            "{heard}"
+        );
+        claim(&t.builder, next).unwrap();
     }
 }

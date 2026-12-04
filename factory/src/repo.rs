@@ -83,3 +83,25 @@ pub fn work_seqs(conn: &Connection, project: Option<&str>) -> Result<Vec<i64>> {
     let rows = stmt.query_map([project], |row| row.get(0))?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
+
+/// The dependencies of `task_id`, by seq, with their titles.
+pub fn dependencies(conn: &Connection, task_id: &str) -> Result<Vec<(i64, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT t.seq, t.title FROM task_deps d JOIN tasks t ON t.id = d.depends_on_id
+         WHERE d.task_id = ?1 ORDER BY t.seq",
+    )?;
+    let rows = stmt.query_map([task_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// The dependencies of `task_id` that are not merged, by seq: in a factory,
+/// work is not ground to build on until it is in.
+pub fn unmerged_dependencies(conn: &Connection, task_id: &str) -> Result<Vec<(i64, String)>> {
+    let mut unmerged = Vec::new();
+    for (seq, title) in dependencies(conn, task_id)? {
+        if !hird::repo::moves::merged_in(conn, seq)? {
+            unmerged.push((seq, title));
+        }
+    }
+    Ok(unmerged)
+}

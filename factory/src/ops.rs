@@ -71,6 +71,8 @@ pub struct BoardRow {
     pub builders: Vec<String>,
     /// How many times the work has been rejected.
     pub attempts: usize,
+    /// The dependencies it waits on that are not merged yet, by seq.
+    pub waiting_on: Vec<i64>,
 }
 
 /// The factory over one database, under one policy.
@@ -239,6 +241,10 @@ impl<'a> Factory<'a> {
                 stage: work_stage(&tx, seq)?,
                 builders: moves::holders_in(&tx, seq)?,
                 attempts: attempts_in(&tx, seq)?,
+                waiting_on: repo::unmerged_dependencies(&tx, &task.id)?
+                    .into_iter()
+                    .map(|(dep, _)| dep)
+                    .collect(),
             });
         }
         tx.commit()?;

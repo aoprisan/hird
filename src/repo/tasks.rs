@@ -397,6 +397,13 @@ impl<'a> Tasks<'a> {
         self.get_opt(seq)?.ok_or(Error::TaskNotFound { seq })
     }
 
+    /// Why `gate` holds task `seq` against every claimant, if it does — the
+    /// herald's check before it announces anything.
+    pub fn held_by(&self, seq: i64, gate: &dyn Gate) -> Result<Option<String>> {
+        let task = fetch_task_by_seq(self.conn, seq)?.ok_or(Error::TaskNotFound { seq })?;
+        Ok(gate.holds(self.conn, &task))
+    }
+
     /// Like [`Tasks::get`] but `None` instead of an error when absent.
     pub fn get_opt(&self, seq: i64) -> Result<Option<Task>> {
         self.sweep_leases()?;
