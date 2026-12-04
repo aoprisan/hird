@@ -30,7 +30,7 @@ is the only way into the factory.
 | `task_requirements` (m11) | Capability labels a claimant must carry |
 | `project_recess` (m12) | Project stood down by the human |
 
-The schema version is `PRAGMA user_version`. A database from a newer binary is
+The schema version is `meta.schema_version`. A database from a newer binary is
 refused when it is opened.
 
 ### Identity
@@ -299,10 +299,10 @@ Backdating the row is how the current tests already avoid sleeping.
   `from_state`/`to_state` with statuses.
 
 ### Migrations and tests
-- A **fixture** is committed *first*: `tests/fixtures/v12.sql`, a dump of a
+- A **fixture** is committed *first*: `tests/fixtures/schema-v12.db`, a
   database built by the current binary (tasks in every status, dependencies,
   a recusal and verdicts, a question, tenures, memory). The test loads it,
-  opens it with the new code, and asserts: `user_version` is current, every
+  opens it with the new code, and asserts: `schema_version` is current, every
   row survives, `task_list`/`task_get` read it, and new columns hold their
   defaults.
 - **Concurrency:** N threads × {claim, review claim, merge, gate-fail vs
