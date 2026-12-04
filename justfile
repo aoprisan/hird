@@ -77,6 +77,7 @@ examples: build
     ./examples/recess.sh
     ./examples/events.sh
     ./examples/protocol.sh
+    ./examples/links.sh
 
 # Where this machine's database lives.
 db-path:

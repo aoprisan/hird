@@ -134,6 +134,25 @@ pub enum Command {
         #[arg(long, default_value = "")]
         reason: String,
     },
+    /// Record where a task's work lives: its branch, worktree and pull
+    /// request.
+    ///
+    /// Only the links named change; an empty value clears one. Every change
+    /// lands on the task's trail, so `hird show` keeps the history. Agents
+    /// set the same links through `task_update`, which only the holder may
+    /// call; this is the human's path, and works whoever holds the task.
+    Link {
+        seq: i64,
+        /// The git branch the work is on.
+        #[arg(long)]
+        branch: Option<String>,
+        /// The worktree the work is done in.
+        #[arg(long)]
+        worktree: Option<String>,
+        /// The pull request that carries the work, as an http(s) URL.
+        #[arg(long = "pr", value_name = "URL")]
+        pr_url: Option<String>,
+    },
     /// Answer the question keeping an open task out of dispatch.
     Answer {
         seq: i64,
@@ -842,6 +861,26 @@ pub fn run(cli: &Cli, out: &mut impl Write) -> anyhow::Result<()> {
             let task = db.tasks().reopen(*seq, ACTOR_CLI, reason)?;
             writeln!(out, "task {} reopened", task.seq)?;
             announce_claimable(herald.as_ref(), &db, &config, Cause::Reopened, task.seq);
+            Ok(())
+        }
+        Command::Link {
+            seq,
+            branch,
+            worktree,
+            pr_url,
+        } => {
+            let change = crate::repo::LinkChange {
+                branch: branch.clone(),
+                worktree: worktree.clone(),
+                pr_url: pr_url.clone(),
+            };
+            match db.links().set(*seq, ACTOR_CLI, &change)? {
+                Some(links) => {
+                    writeln!(out, "task {seq} linked")?;
+                    write_links(out, &links)?;
+                }
+                None => writeln!(out, "task {seq} has no links")?,
+            }
             Ok(())
         }
         Command::Answer { seq, answer } => {
@@ -2921,6 +2960,20 @@ fn salvage(
     Ok(())
 }
 
+/// A task's links, one aligned line each, in `hird show`'s voice.
+fn write_links(out: &mut impl Write, links: &crate::model::TaskLinks) -> std::io::Result<()> {
+    if let Some(branch) = &links.branch {
+        writeln!(out, "branch    {branch}")?;
+    }
+    if let Some(worktree) = &links.worktree {
+        writeln!(out, "worktree  {worktree}")?;
+    }
+    if let Some(pr) = &links.pr_url {
+        writeln!(out, "pr        {pr}")?;
+    }
+    Ok(())
+}
+
 pub(crate) fn show(db: &Db, seq: i64, config: &Config, out: &mut impl Write) -> anyhow::Result<()> {
     let task = db.tasks().get(seq)?;
     let now = Utc::now();
@@ -2940,6 +2993,9 @@ pub(crate) fn show(db: &Db, seq: i64, config: &Config, out: &mut impl Write) -> 
         writeln!(out, "held by   {holder}{lease}")?;
     }
     writeln!(out, "created   {}", fmt::age_phrase(&task.created_at, now))?;
+    if let Some(links) = db.links().for_task(seq)? {
+        write_links(out, &links)?;
+    }
 
     let (blockers, conflicts) = db.tasks().readiness(seq, config.clearance())?;
     if !blockers.is_empty() {

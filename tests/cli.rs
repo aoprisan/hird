@@ -2616,3 +2616,47 @@ fn show_reads_a_hash_number_as_a_task_and_refuses_task_flags_on_a_path() {
     let err = sandbox.run_failing(&["ls", "--at", "1h", "--status", "open"]);
     assert!(err.contains("cannot be used with"), "{err}");
 }
+
+#[test]
+fn link_records_branch_worktree_and_pr_and_show_displays_them() {
+    let sandbox = Sandbox::new();
+    sandbox.run(&["add", "write the parser"]);
+    let out = sandbox.run(&[
+        "link",
+        "1",
+        "--branch",
+        "feat/parser",
+        "--worktree",
+        "/work/parser",
+    ]);
+    assert!(out.contains("task 1 linked"), "{out}");
+    assert!(out.contains("branch    feat/parser"), "{out}");
+
+    let pr = "https://github.com/acme/app/pull/12";
+    sandbox.run(&["link", "1", "--pr", pr]);
+    let shown = sandbox.run(&["show", "1"]);
+    assert!(shown.contains("branch    feat/parser"), "{shown}");
+    assert!(shown.contains("worktree  /work/parser"), "{shown}");
+    assert!(shown.contains(&format!("pr        {pr}")), "{shown}");
+
+    // An empty value clears one link and leaves the others; the history keeps
+    // every change.
+    sandbox.run(&["link", "1", "--worktree", ""]);
+    let shown = sandbox.run(&["show", "1"]);
+    assert!(!shown.contains("worktree  /work/parser"), "{shown}");
+    assert!(shown.contains("branch    feat/parser"), "{shown}");
+    assert!(shown.contains("worktree cleared"), "{shown}");
+}
+
+#[test]
+fn link_refuses_a_bad_value_and_a_call_that_names_nothing() {
+    let sandbox = Sandbox::new();
+    sandbox.run(&["add", "write the parser"]);
+    let err = sandbox.run_failing(&["link", "1", "--pr", "not a url"]);
+    assert!(err.contains("pr_url"), "{err}");
+    let err = sandbox.run_failing(&["link", "1"]);
+    assert!(err.contains("nothing to link"), "{err}");
+    let err = sandbox.run_failing(&["link", "9", "--branch", "b"]);
+    assert!(err.contains('9'), "{err}");
+    assert!(!sandbox.run(&["show", "1"]).contains("branch "));
+}

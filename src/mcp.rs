@@ -36,11 +36,11 @@ use crate::herald::{Announcement, Cause, Herald};
 use crate::identity::{self, AgentId};
 use crate::model::{
     Assertion, Blocker, Conflict, Contention, Footprint, Ground, Observed, Question, Recusal,
-    Shifted, Standing, Status, Task, TaskEvent, TaskSummary, Verdict, VerdictRecord,
+    Shifted, Standing, Status, Task, TaskEvent, TaskLinks, TaskSummary, Verdict, VerdictRecord,
 };
 use crate::repo::{
-    Claim, Claimable, Delivered, Dispatch, Finished, MemoryQuery, NewAssertion, ProjectScope,
-    Recalled, Subtask,
+    Claim, Claimable, Delivered, Dispatch, Finished, LinkChange, MemoryQuery, NewAssertion,
+    ProjectScope, Recalled, Subtask,
 };
 use crate::witness::{self, Witness};
 
@@ -897,7 +897,7 @@ pub struct TaskReleaseArgs {
     pub question: Option<String>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct TaskUpdateArgs {
     /// The task number.
     pub seq: i64,
@@ -906,6 +906,16 @@ pub struct TaskUpdateArgs {
     /// Pass "in_progress" the first time you actually start work.
     #[serde(default)]
     pub status: Option<String>,
+    /// The git branch the work is on. An empty string clears it.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// The worktree the work is done in. An empty string clears it.
+    #[serde(default)]
+    pub worktree: Option<String>,
+    /// The pull request that carries the work, as an http(s) URL. An empty
+    /// string clears it.
+    #[serde(default)]
+    pub pr_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1061,6 +1071,9 @@ struct TaskDetail {
     lease_expires_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     result: Option<String>,
+    /// Where the work lives: branch, worktree, pull request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    links: Option<TaskLinks>,
     /// Questions earlier holders asked, including the answer that resumed
     /// each completed round and the current unanswered one, when present.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1180,6 +1193,7 @@ struct TaskContext {
     events: Vec<TaskEvent>,
     questions: Vec<Question>,
     requirements: Vec<String>,
+    links: Option<TaskLinks>,
 }
 
 impl TaskDetail {
@@ -1195,6 +1209,7 @@ impl TaskDetail {
             holder: task.claimed_by,
             lease_expires_at: task.lease_expires_at,
             result: task.result,
+            links: context.links,
             questions: context
                 .questions
                 .into_iter()
@@ -1909,6 +1924,9 @@ struct UpdateResult {
     status: Status,
     lease_expires_at: String,
     note_recorded: String,
+    /// The task's links after this update, when it set any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    links: Option<TaskLinks>,
     /// Dependencies of this task that have stopped being `done` since the
     /// claim let it through — sent back by a review, reopened, cancelled or
     /// failed. One sentence each; the first also lands in `advice`.
@@ -2194,6 +2212,7 @@ impl HirdMcp {
                     events: db.tasks().events(&task.id, EVENT_WINDOW)?,
                     questions: db.questions().for_task(args.seq)?,
                     requirements: db.requirements().for_task(args.seq)?,
+                    links: db.links().for_task(args.seq)?,
                 },
             ))
         });
@@ -2493,6 +2512,7 @@ impl HirdMcp {
     }
 
     /// Record progress and renew your lease. Only the holder may call this.
+    /// Optionally record where the work lives: `branch`, `worktree`, `pr_url`.
     #[tool(name = "task_update")]
     async fn task_update(
         &self,
@@ -2518,11 +2538,17 @@ impl HirdMcp {
         };
         let actor = self.actor();
         let ttl = self.shared.config.lease_ttl();
-        let (task, evidence, shifted) = self
+        let change = LinkChange {
+            branch: args.branch,
+            worktree: args.worktree,
+            pr_url: args.pr_url,
+        };
+        let asked_to_link = !change.is_empty();
+        let (task, links, evidence, shifted) = self
             .with_db(|db| {
-                let task = db
+                let (task, links) = db
                     .tasks()
-                    .update(args.seq, &actor, start, &args.note, ttl)?;
+                    .update_linked(args.seq, &actor, start, &args.note, ttl, &change)?;
                 // The heartbeat is the natural place to look: the agent is
                 // between edits, and this is the last chance to tell it a file
                 // moved before it writes the next one. The same goes for the
@@ -2532,7 +2558,7 @@ impl HirdMcp {
                 // building on it. Best-effort like every rider: a failure here
                 // may not cost the agent the update it actually asked for.
                 let shifted = db.deps().shifted(args.seq).unwrap_or_default();
-                Ok::<_, Error>((task, self.witnessed(db, args.seq), shifted))
+                Ok::<_, Error>((task, links, self.witnessed(db, args.seq), shifted))
             })
             .map_err(stringify)?;
 
@@ -2548,6 +2574,8 @@ impl HirdMcp {
             status: task.status,
             lease_expires_at: task.lease_expires_at.unwrap_or_default(),
             note_recorded: args.note.trim().to_string(),
+            // Echoed only when asked for, so a plain check-in reads as before.
+            links: links.filter(|_| asked_to_link),
             ground_shifted,
             advice,
             witness: evidence,
@@ -3179,6 +3207,7 @@ mod tests {
                 seq,
                 note: "  read the lexer  ".into(),
                 status: Some("in_progress".into()),
+                ..Default::default()
             }))
             .await,
         );
@@ -3198,6 +3227,7 @@ mod tests {
                 seq,
                 note: "n".into(),
                 status: Some("done".into()),
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -3219,6 +3249,7 @@ mod tests {
                 seq,
                 note: "n".into(),
                 status: None,
+                ..Default::default()
             }))
             .await
             .unwrap_err(),
@@ -3407,6 +3438,7 @@ mod tests {
                 seq: dependent,
                 note: "wiring the loader in".into(),
                 status: None,
+                ..Default::default()
             }))
             .await,
         );

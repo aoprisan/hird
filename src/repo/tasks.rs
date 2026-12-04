@@ -6,13 +6,14 @@ use std::time::Duration;
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 
+use super::links::LinkChange;
 use super::scope::OnConflict;
 use super::{deps, new_id, questions, recusal, requirements, scope, ProjectScope};
 use crate::error::{Error, Result};
 use crate::gate::{Finish, Gate};
 use crate::model::{
     fmt_ts, now_ts, Clearance, Conflict, EventKind, Ground, Question, Status, Task, TaskEvent,
-    TaskSummary, Transition,
+    TaskLinks, TaskSummary, Transition,
 };
 
 /// Columns selected for a full [`Task`], in the order [`row_to_task`] expects.
@@ -786,6 +787,24 @@ impl<'a> Tasks<'a> {
         note: &str,
         lease_ttl: Duration,
     ) -> Result<Task> {
+        self.update_linked(seq, actor, start, note, lease_ttl, &LinkChange::default())
+            .map(|(task, _)| task)
+    }
+
+    /// [`Tasks::update`], also setting or clearing the task's branch,
+    /// worktree and pull request links in the same transaction — so only the
+    /// holder can, and a refused check-in changes no link. Returns the links
+    /// as they stand after the update.
+    pub fn update_linked(
+        &self,
+        seq: i64,
+        actor: &str,
+        start: bool,
+        note: &str,
+        lease_ttl: Duration,
+        links: &LinkChange,
+    ) -> Result<(Task, Option<TaskLinks>)> {
+        let links = links.normalized()?;
         let note = note.trim();
         if note.is_empty() {
             return Err(Error::invalid(
@@ -836,9 +855,14 @@ impl<'a> Tasks<'a> {
             EventKind::LeaseRenewed,
             &format!("lease until {expires}"),
         )?;
+        let linked = if links.is_empty() {
+            super::links::for_id(&tx, &task.id)?
+        } else {
+            super::links::set_in(&tx, &task.id, actor, &links, &now_s)?
+        };
         let task = fetch_task_by_seq(&tx, seq)?.expect("updated row exists");
         tx.commit()?;
-        Ok(task)
+        Ok((task, linked))
     }
 
     /// Finish a held task successfully.

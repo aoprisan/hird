@@ -176,3 +176,21 @@ fn work_sent_back_before_attempts_existed_keeps_its_rejection_on_the_record() {
         );
     }
 }
+
+/// Tasks from before links existed have none, and take them like any other.
+#[test]
+fn tasks_from_before_links_existed_can_be_linked() {
+    let sandbox = Sandbox::new();
+    let db = Db::open(upgraded_copy(&sandbox)).unwrap();
+    for seq in 1..=12 {
+        assert_eq!(db.links().for_task(seq).unwrap(), None, "task {seq}");
+    }
+    let change = hird::repo::LinkChange {
+        branch: Some("feat/old".into()),
+        ..Default::default()
+    };
+    db.links().set(4, "cli", &change).unwrap();
+    drop(db);
+    let shown = sandbox.run(&["show", "4"]);
+    assert!(shown.contains("branch    feat/old"), "{shown}");
+}

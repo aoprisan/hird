@@ -384,6 +384,19 @@ SELECT v.id,
 FROM task_verdicts v JOIN tasks r ON r.id = v.review_id
 WHERE v.verdict = 'sent_back';
 "#,
+    // 15 — links: where a task's work lives — its branch, its worktree, its
+    //      pull request. Current state only; every change also lands on the
+    //      append-only trail as a `linked` event, so the history is kept there.
+    r#"
+CREATE TABLE task_links (
+  task_id    TEXT PRIMARY KEY REFERENCES tasks(id),
+  branch     TEXT NOT NULL DEFAULT '',
+  worktree   TEXT NOT NULL DEFAULT '',
+  pr_url     TEXT NOT NULL DEFAULT '',
+  updated_by TEXT NOT NULL,
+  at         TEXT NOT NULL
+);
+"#,
 ];
 
 /// An open connection to the hird database.
@@ -511,6 +524,11 @@ impl Db {
     /// Every rejected attempt at a task.
     pub fn attempts(&self) -> crate::repo::Attempts<'_> {
         crate::repo::Attempts::new(&self.conn)
+    }
+
+    /// Where each task's work lives: branch, worktree, pull request.
+    pub fn links(&self) -> crate::repo::Links<'_> {
+        crate::repo::Links::new(&self.conn)
     }
 
     /// The primitives a policy layer composes its transitions from.

@@ -235,6 +235,8 @@ pub enum EventKind {
     Reported,
     /// The work is in: a merge was recorded, with what proves it.
     Merged,
+    /// The task's branch, worktree or pull request link was set or cleared.
+    Linked,
 }
 
 impl EventKind {
@@ -263,6 +265,7 @@ impl EventKind {
             EventKind::GroundShifted => "ground_shifted",
             EventKind::Reported => "reported",
             EventKind::Merged => "merged",
+            EventKind::Linked => "linked",
         }
     }
 }
@@ -301,6 +304,7 @@ impl FromStr for EventKind {
             "ground_shifted" => Ok(EventKind::GroundShifted),
             "reported" => Ok(EventKind::Reported),
             "merged" => Ok(EventKind::Merged),
+            "linked" => Ok(EventKind::Linked),
             other => Err(format!("unknown event kind {other:?}")),
         }
     }
@@ -360,6 +364,29 @@ pub struct TaskEvent {
     pub actor: String,
     pub kind: EventKind,
     pub detail: String,
+}
+
+/// Where a task's work lives: the branch it is built on, the worktree it is
+/// built in, the pull request that carries it. Each is absent until someone
+/// sets it; the trail keeps every earlier value as a `linked` event.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskLinks {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+    /// Who last changed them, and when.
+    pub updated_by: String,
+    pub at: String,
+}
+
+impl TaskLinks {
+    /// Whether every link has been cleared.
+    pub fn is_empty(&self) -> bool {
+        self.branch.is_none() && self.worktree.is_none() && self.pr_url.is_none()
+    }
 }
 
 /// One question a holder asked before releasing a task.

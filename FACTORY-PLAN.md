@@ -301,6 +301,12 @@ Backdating the row is how the current tests already avoid sleeping.
   `pr_url?` on `task_update` (holder-only; **flagged**). The fallback if you
   decline is a factory-only `factory_link` tool, which local agents would not
   have.
+- *As built:* `hird link` works whoever holds the task (the human's path);
+  `task_update` is the holder's. An empty value clears a link; a change that
+  moves nothing writes nothing. Links show in `hird show` and as `links` in
+  `task_get`; `task_update` echoes them only when it set some, so a plain
+  heartbeat's reply is unchanged. `examples/links.sh` runs under
+  `just examples`.
 - **Audit:** every factory transition writes one event with `role`, `model`,
   `from_state`, `to_state` and `evidence`. Core transitions fill
   `from_state`/`to_state` with statuses.
