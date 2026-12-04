@@ -119,10 +119,11 @@ run_dispatch &
 second=$!
 wait "$first"
 wait "$second"
+prompted=$(tr '\n' ' ' <"$tmp/prompts")
 [ "$(wc -l <"$tmp/prompts" | tr -d ' ')" = 2 ] ||
-    fail "simultaneous announcements did not produce two prompts"
-grep -qx claude "$tmp/prompts" || fail "the first idle worker was not prompted"
-grep -qx codex "$tmp/prompts" || fail "the second idle worker was not prompted"
+    fail "simultaneous announcements did not produce two prompts (prompted: $prompted)"
+grep -qx claude "$tmp/prompts" || fail "the first idle worker was not prompted (prompted: $prompted)"
+grep -qx codex "$tmp/prompts" || fail "the second idle worker was not prompted (prompted: $prompted)"
 
 # A herdr whose `agent get` this cannot read at all must not silence the relay.
 # The status check is an optimization over the old prompt-whoever-answers
