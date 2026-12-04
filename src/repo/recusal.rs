@@ -240,6 +240,15 @@ pub(super) fn holders_of(conn: &Connection, task_id: &str) -> Result<Vec<String>
 /// this covers both a review still open and one a human filed by hand, and it
 /// is what keeps a reopened task from stacking them up. And it never fails the
 /// completion: a task that could not have a review filed for it is still done.
+/// Whether `task_id` is a review: barred from the work it reviews (§15).
+fn is_review(conn: &Connection, task_id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM task_recusals WHERE task_id = ?1)",
+        [task_id],
+        |row| row.get(0),
+    )?)
+}
+
 pub(super) fn file_review(
     tx: &Transaction<'_>,
     task: &crate::model::Task,
@@ -249,6 +258,11 @@ pub(super) fn file_review(
     forced: bool,
 ) -> Result<Option<i64>> {
     if !(task.review || forced) || already_under_review(tx, &task.id)? {
+        return Ok(None);
+    }
+    // A gate forces a review of *work*. A review's own verdict is the check;
+    // forcing one of it would file a review of every review, without end.
+    if !task.review && is_review(tx, &task.id)? {
         return Ok(None);
     }
     // What to read. The witness's account first, because it is the one nobody

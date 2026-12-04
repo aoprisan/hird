@@ -342,3 +342,43 @@ fn a_failing_report_racing_an_approval_lands_exactly_one_of_them() {
         }
     }
 }
+
+/// The factory forces a review of every finished piece of *work*. A review's
+/// verdict is itself the check: completing one files nothing further, so the
+/// board holds one review per round of work, not a chain of reviews of
+/// reviews.
+#[test]
+fn a_verdict_files_no_review_of_the_review() {
+    let world = World::new();
+    let seq = world.work_at(Stage::Approved);
+    let all = || {
+        world
+            .db
+            .tasks()
+            .list(&hird::repo::ProjectScope::All, None)
+            .unwrap()
+    };
+    assert_eq!(all().len(), 2, "the work and its one review: {:?}", all());
+
+    attempt(&world, seq, Action::Reopen, Role::Human).unwrap();
+    attempt(&world, seq, Action::Claim, Role::Builder).unwrap();
+    attempt(&world, seq, Action::Complete, Role::Builder).unwrap();
+    attempt_as(
+        &world,
+        seq,
+        Action::ClaimReview,
+        &[Role::Reviewer],
+        "copilot:r2",
+    )
+    .unwrap();
+    attempt_as(
+        &world,
+        seq,
+        Action::SendBack,
+        &[Role::Reviewer],
+        "copilot:r2",
+    )
+    .unwrap();
+    assert_eq!(all().len(), 3, "and one review per round: {:?}", all());
+    assert!(world.review(seq).is_none(), "nothing left to review");
+}
