@@ -111,8 +111,10 @@
   Linux ones are static musl builds that run on any distribution), verifies
   it against the release's checksum, and installs it as
   <code>~/.local/bin/hird</code>. Append <code>-s -- --install-skill</code>
-  to the <code>sh</code> to also install the agent skill, and set
-  <code>HIRD_VERSION=v0.2.2</code> to pin a release instead of taking the
+  to the <code>sh</code> to also install the agent skill,
+  <code>-s -- --server</code> to also install <code>hird-server</code> (the
+  central queue and the <a href="factory.html">software factory</a>), and set
+  <code>HIRD_VERSION=v0.3.1</code> to pin a release instead of taking the
   latest.
 </p>
 

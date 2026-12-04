@@ -37,14 +37,21 @@ pub struct Prepared {
     pub roster: PathBuf,
     pub db: PathBuf,
     pub guide: String,
+    /// Who holds which token.
+    pub crew: Crew,
+    /// The playground, when the project is one.
+    pub playground: Option<PathBuf>,
 }
 
 /// The crew as the guide and the scripts need it, read back from the roster.
-struct Crew {
-    project: String,
-    human: (String, String),
-    ci: String,
-    agents: Vec<(String, String)>,
+pub struct Crew {
+    pub project: String,
+    /// (identity, token)
+    pub human: (String, String),
+    /// The ci token.
+    pub ci: String,
+    /// (harness, token), sorted by harness.
+    pub agents: Vec<(String, String)>,
 }
 
 /// The sample release filed into the playground: (title, body, needs).
@@ -145,6 +152,8 @@ pub fn prepare(opts: &Options) -> anyhow::Result<Prepared> {
         roster: roster_path,
         db: db_path,
         guide,
+        crew,
+        playground: is_playground.then_some(playground),
     })
 }
 
@@ -609,7 +618,8 @@ fn guide(
 
     writeln!(
         g,
-        "## Next\n\n- **Add work**: `hird add --db {} --project {project} \"title\" --body \
+        "## Next\n\n- **A guided tour first**: `hird-server quickstart --tour --dir \
+         <another dir>` plays a sample task through every gate, step by step.\n- **Add work**: `hird add --db {} --project {project} \"title\" --body \
          \"...\"` (`cargo install hird --locked`).\n- **Come back**: `hird-server quickstart --dir \
          {d}` — same tokens, same board.\n- **Your own repository**: `hird-server quickstart --dir \
          <another dir> --project /path/to/repo`.\n- **Read more**: \

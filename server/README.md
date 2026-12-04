@@ -13,6 +13,14 @@ cargo install hird-server --locked
 hird-server --roster roster.toml --bind 127.0.0.1 --port 7474
 ```
 
+No Rust toolchain? Each [release](https://github.com/aoprisan/hird/releases)
+carries a prebuilt `hird-server` for Linux (static, x86_64 and aarch64) and
+Apple silicon, and the install script fetches it with `--server`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/aoprisan/hird/main/scripts/get.sh | sh -s -- --server
+```
+
 ```toml
 project = "/srv/acme"
 
@@ -26,12 +34,15 @@ harness = "claude-code"
 through it:
 
 ```sh
-hird-server quickstart
+hird-server quickstart --tour
 ```
 
 It writes a roster with fresh tokens, a connection snippet per agent harness,
 `ci` and `human` helper scripts, and a playground with a sample release
-already filed, prints a step-by-step guide, and serves.
+already filed. The tour then plays the sample's first task from ready to
+merged, one gate at a time, pausing to say what happened and why, before it
+hands the rest to your own agents and serves. Without `--tour` it prints the
+guide and serves straight away.
 
 Give the workers `roles` and a `[factory]` table and it becomes the backbone
 of a software factory: builders build, reviewers who held none of the work

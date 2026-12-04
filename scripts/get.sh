@@ -11,9 +11,15 @@
 # standalone snapshot at ~/.local/bin/hird. Arguments are forwarded to
 # `hird --install`, which is how `--install-skill` works here too.
 #
+# `--server` also installs hird-server, the central queue and the software
+# factory, from the same release and checked the same way, next to it:
+#
+#   curl -fsSL https://raw.githubusercontent.com/aoprisan/hird/main/scripts/get.sh | sh -s -- --server
+#   hird-server quickstart
+#
 # HIRD_VERSION pins a release tag (default: the latest release):
 #
-#   HIRD_VERSION=v0.2.2 sh scripts/get.sh
+#   HIRD_VERSION=v0.3.1 sh scripts/get.sh
 #
 # Building from source instead is scripts/install.sh, which needs a Rust
 # toolchain and nothing here.
@@ -21,6 +27,16 @@
 set -eu
 
 repo="aoprisan/hird"
+
+# `--server` is this script's own; everything else goes to `hird --install`.
+server=no
+for arg do
+    shift
+    case $arg in
+        --server) server=yes ;;
+        *) set -- "$@" "$arg" ;;
+    esac
+done
 
 say() { printf '%s\n' "$*" >&2; }
 die() {
@@ -63,24 +79,46 @@ if [ -z "$tag" ]; then
     [ -n "$tag" ] || die "could not resolve the latest release; pin one with HIRD_VERSION=v0.x.y"
 fi
 
-asset="hird-$tag-$target.tar.gz"
-url="https://github.com/$repo/releases/download/$tag/$asset"
-
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-
-say "downloading $asset"
-fetch "$url" >"$tmp/$asset" || die "release $tag has no asset $asset ($url)"
-fetch "$url.sha256" >"$tmp/$asset.sha256" || die "release $tag has no checksum for $asset"
-
 cd "$tmp"
-if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum -c "$asset.sha256" >/dev/null || die "checksum mismatch on $asset"
-elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 -c "$asset.sha256" >/dev/null || die "checksum mismatch on $asset"
-else
-    say "neither sha256sum nor shasum is available; skipping checksum verification"
-fi
 
-tar -xzf "$asset"
+# Download one binary's archive for this platform, check it against the
+# release's checksum, and unpack it here.
+get() {
+    asset="$1-$tag-$target.tar.gz"
+    url="https://github.com/$repo/releases/download/$tag/$asset"
+    say "downloading $asset"
+    if ! fetch "$url" >"$asset"; then
+        [ "$1" = hird-server ] &&
+            die "release $tag has no $asset; hird-server binaries start with v0.3.1 (or: cargo install hird-server --locked)"
+        die "release $tag has no asset $asset ($url)"
+    fi
+    fetch "$url.sha256" >"$asset.sha256" || die "release $tag has no checksum for $asset"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum -c "$asset.sha256" >/dev/null || die "checksum mismatch on $asset"
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 -c "$asset.sha256" >/dev/null || die "checksum mismatch on $asset"
+    else
+        say "neither sha256sum nor shasum is available; skipping checksum verification"
+    fi
+    tar -xzf "$asset"
+}
+
+# Both downloads happen before anything is installed, so a release missing
+# the server archive leaves the machine as it was.
+get hird
+[ "$server" = no ] || get hird-server
+
 ./hird --install "$@"
+
+if [ "$server" = yes ]; then
+    bin_dir="$HOME/.local/bin"
+    mkdir -p "$bin_dir"
+    # Copied to a temporary name and renamed over the old one, so a server
+    # that is running keeps its binary rather than having it rewritten.
+    cp hird-server "$bin_dir/.hird-server.new"
+    chmod 755 "$bin_dir/.hird-server.new"
+    mv -f "$bin_dir/.hird-server.new" "$bin_dir/hird-server"
+    say "installed $bin_dir/hird-server — try: hird-server quickstart"
+fi

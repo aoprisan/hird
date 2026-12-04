@@ -71,7 +71,9 @@ binary for your platform (Linux x86_64/aarch64, macOS Apple silicon — the
 Linux ones are static musl builds that run on any distribution), verifies
 it against the release's checksum, and installs it as `~/.local/bin/hird`.
 Append `-s -- --install-skill` to the `sh` to also install the agent skill,
-and set `HIRD_VERSION=v0.2.2` to pin a release instead of taking the latest.
+`-s -- --server` to also install `hird-server` (the central queue and the
+software factory) as `~/.local/bin/hird-server`, and set
+`HIRD_VERSION=v0.3.1` to pin a release instead of taking the latest.
 
 With a Rust toolchain, `cargo install hird --locked` gets the same binary
 from crates.io (and `cargo install hird-server --locked` gets
@@ -1534,7 +1536,8 @@ one over HTTP is a different kind of program, so it is a different binary.
 HTTP dependency ever reaches the local one.
 
 ```sh
-cargo install hird-server --locked
+curl -fsSL https://raw.githubusercontent.com/aoprisan/hird/main/scripts/get.sh | sh -s -- --server
+#   or, with a Rust toolchain: cargo install hird-server --locked
 hird-server --roster roster.toml --bind 127.0.0.1 --port 7474
 ```
 
@@ -1542,7 +1545,8 @@ The software factory comes with it: there is nothing else to install. To try
 one in five minutes:
 
 ```sh
-hird-server quickstart                     # claude-code and codex by default
+hird-server quickstart --tour              # set up, then walk through the sample step by step
+hird-server quickstart                     # set up and serve, no tour
 hird-server quickstart --harness gemini --harness opencode
 ```
 
@@ -1551,7 +1555,11 @@ as the human, one builder-reviewer token per agent harness, and CI), the
 snippet that connects each harness, `ci` and `human` scripts for the moves no
 agent makes, and a playground git repository with a three-task sample release
 already filed. Then it prints a step-by-step guide (also saved as `GUIDE.md`)
-and serves. Run it again to come back to the same tokens and the same board,
+and serves. With `--tour` it first plays the sample's first task through
+every gate itself, as the agents, CI and you would, pausing after each step to
+say what happened and why: the claim, the review no builder may take, a
+failing CI run handed to the rebuild, the other harness's review, and a merge
+that frees the rest. It leaves the other two tasks for your own agents. Run it again to come back to the same tokens and the same board,
 or pass `--project /path/to/repo` to set one up for a real repository.
 
 The roster ([`examples/roster.toml`](examples/roster.toml)) is the whole
@@ -1625,8 +1633,8 @@ Give roster entries `roles` and the central queue becomes the backbone of a
 software factory. Builders build, reviewers who built none of it review it, CI
 gates it, and humans decide. Work is finished when it is merged, not when its
 author says so. To try one before writing a roster, run `hird-server
-quickstart` ([above](#the-central-queue-over-http)): it sets one up, prints a
-guide, and serves it. [`examples/factory-roster.toml`](examples/factory-roster.toml)
+quickstart --tour` ([above](#the-central-queue-over-http)): it sets one up,
+walks you through a sample task gate by gate, and serves it. [`examples/factory-roster.toml`](examples/factory-roster.toml)
 is a complete roster, and `just serve` runs it:
 
 ```toml
