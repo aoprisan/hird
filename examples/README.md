@@ -25,6 +25,9 @@ installed, but nothing requires it.
 | [`recess.sh`](recess.sh) | **The human stands the queue down** — `hird recess` refuses new claims in the human's words, tells `task_next` callers to stand by rather than "the queue is empty", keeps the dispatch hook quiet, and `hird resume` announces everything that waited as `resumed`. |
 | [`events.sh`](events.sh) | **The board as a log** — a follower tails the trail while two harnesses work, then the same record is read after the fact, filtered by kind, and emitted as JSON: monitoring without the TUI, and the feed other tooling builds on. |
 | [`protocol.sh`](protocol.sh) | **MCP 2026-07-28 on the wire** — `server/discover`, a task worked without ever calling `initialize`, and a harness that never set `HIRD_HARNESS` named by its own client. |
+| [`factory.sh`](factory.sh) | **The software factory, one gate at a time** — a throwaway `hird-server` with a factory roster and a crew of six (two builders, two reviewers, CI, a human) walks one release from `ready` to `merged`: CI failing work back as an attempt, a reviewer barred because its harness held the work, a merge refused until CI passes, a flaky task escalating to the human on its third rejection. Every refusal is the server's own words. Played back on [the factory page](https://aoprisan.github.io/hird/factory.html). |
+| [`factory-floor.py`](factory-floor.py) | **The factory floor, live** — the same server with a crew playing at random, for watching `/watch` in a browser (`just floor`). |
+| [`factory-roster.toml`](factory-roster.toml) | A factory roster, annotated: roles per worker and the `[factory]` policy. |
 | [`task-body.md`](task-body.md) | A task body worth writing, for `--body-file`. |
 | [`config.toml`](config.toml) | Every configuration key, annotated, at its default. |
 | [`harness/`](harness) | MCP registration for Claude Code, Codex CLI, Copilot in VS Code, the Copilot CLI, the Gemini CLI and OpenCode — what `hird register <harness>` writes, for reading or for pasting somewhere it does not reach. |
@@ -45,6 +48,7 @@ installed, but nothing requires it.
 ./examples/recess.sh           # likewise
 ./examples/events.sh           # needs git; makes its own throwaway repository
 ./examples/protocol.sh         # needs neither
+./examples/factory.sh          # needs curl; builds hird-server if it is not on PATH
 ```
 
 ## Why the scripts speak JSON-RPC

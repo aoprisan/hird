@@ -1669,6 +1669,11 @@ just floor
 #   The floor:  http://127.0.0.1:7474/watch#token=…
 ```
 
+`./examples/factory.sh` is the same server with the crew on a script instead:
+one release, every stage, and each refusal the factory exists to make, the
+same way every time. [The factory page](https://aoprisan.github.io/hird/factory.html)
+plays that run back step by step.
+
 Stages are derived from what the queue already records, never stored. In a
 factory a dependency clears only once it is merged, so nothing builds on work
 that can still be sent back. Every move lands on the append-only trail with
@@ -1823,6 +1828,8 @@ points `HIRD_DB` at a throwaway file, so running one cannot disturb your board.
 ./examples/protocol.sh          # MCP 2026-07-28 on the wire: no handshake, and who the client says it is
 ./examples/links.sh             # where the work lives: branch, worktree and PR, set by
                                 #   the holder on a check-in and fixed by hand with hird link
+./examples/factory.sh           # the factory, one gate at a time: a release walked from
+                                #   ready to merged, every refusal on the way
 ./examples/factory-floor.py     # a crew working hird-server's factory, live at /watch
                                 #   (`just floor`)
 ```
