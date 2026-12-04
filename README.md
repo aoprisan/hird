@@ -74,7 +74,9 @@ Append `-s -- --install-skill` to the `sh` to also install the agent skill,
 and set `HIRD_VERSION=v0.2.2` to pin a release instead of taking the latest.
 
 With a Rust toolchain, `cargo install hird --locked` gets the same binary
-from crates.io, and from a checkout:
+from crates.io (and `cargo install hird-server --locked` gets
+[the central queue](#the-central-queue-over-http), factory included), and from
+a checkout:
 
 ```sh
 ./scripts/install.sh --install-skill
@@ -1532,8 +1534,11 @@ one over HTTP is a different kind of program, so it is a different binary.
 HTTP dependency ever reaches the local one.
 
 ```sh
+cargo install hird-server --locked
 hird-server --roster roster.toml --bind 127.0.0.1 --port 7474
 ```
+
+The software factory comes with it: there is nothing else to install.
 
 The roster ([`examples/roster.toml`](examples/roster.toml)) is the whole
 authorization story: a bearer token per person, and the session that token
