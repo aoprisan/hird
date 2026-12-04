@@ -120,5 +120,5 @@ if [ "$server" = yes ]; then
     cp hird-server "$bin_dir/.hird-server.new"
     chmod 755 "$bin_dir/.hird-server.new"
     mv -f "$bin_dir/.hird-server.new" "$bin_dir/hird-server"
-    say "installed $bin_dir/hird-server — try: hird-server quickstart"
+    say "installed $bin_dir/hird-server — try: hird-server quickstart --tour"
 fi
