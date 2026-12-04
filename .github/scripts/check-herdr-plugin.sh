@@ -87,7 +87,7 @@ run_dispatch() {
         HIRD_TITLE="test the relay" \
         HIRD_RECUSED='' \
         HIRD_REQUIRES="${1:-}" \
-        sh "$repo/herdr-plugin/dispatch.sh"
+        sh ${DISPATCH_TRACE:+-x} "$repo/herdr-plugin/dispatch.sh" 2>"${DISPATCH_TRACE:-/dev/null}"
 }
 
 # A reachable but working preferred agent is skipped for the idle worker below
@@ -113,9 +113,9 @@ run_dispatch filesystem,shell
 printf '%s\n' idle >"$tmp/state/claude"
 printf '%s\n' idle >"$tmp/state/codex"
 : >"$tmp/prompts"
-run_dispatch &
+DISPATCH_TRACE="$tmp/trace.1" run_dispatch &
 first=$!
-run_dispatch &
+DISPATCH_TRACE="$tmp/trace.2" run_dispatch &
 second=$!
 wait "$first"
 wait "$second"
@@ -123,7 +123,13 @@ prompted=$(tr '\n' ' ' <"$tmp/prompts")
 [ "$(wc -l <"$tmp/prompts" | tr -d ' ')" = 2 ] ||
     fail "simultaneous announcements did not produce two prompts (prompted: $prompted)"
 grep -qx claude "$tmp/prompts" || fail "the first idle worker was not prompted (prompted: $prompted)"
-grep -qx codex "$tmp/prompts" || fail "the second idle worker was not prompted (prompted: $prompted)"
+grep -qx codex "$tmp/prompts" || {
+    for t in "$tmp"/trace.*; do
+        echo "=== $t" >&2
+        grep -nE 'mkdir|rmdir|kill|lock|pid\.|agent (get|prompt)|_state=|sleep|exit' "$t" >&2 || :
+    done
+    fail "the second idle worker was not prompted (prompted: $prompted)"
+}
 
 # A herdr whose `agent get` this cannot read at all must not silence the relay.
 # The status check is an optimization over the old prompt-whoever-answers
