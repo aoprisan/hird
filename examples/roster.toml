@@ -10,6 +10,10 @@
 #
 # Keep it readable only by the user running the server (`chmod 600`), and keep
 # it out of the repository: every line is a credential.
+#
+# One token per harness that runs at the same time. A 2026-07-28 client has no
+# protocol session, so all its requests on one token act as one agent. Two
+# harnesses sharing a token would share that agent's leases.
 
 # The project every worker files into unless it names its own. Required in one
 # place or the other — a server cannot guess a project from its own working

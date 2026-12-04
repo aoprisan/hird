@@ -116,6 +116,12 @@ pub struct Config {
     /// `HIRD_ASKED_BY` and `HIRD_DB` in its environment; empty means no hook.
     /// See [`crate::herald`].
     pub question_hook: String,
+    /// After this many rejected attempts at one task — sent back by a review,
+    /// failed by a gate or by its holder — the queue asks a human how to
+    /// proceed, and nobody can claim the task until they answer. Counted per
+    /// round: the next escalation comes this many rejections after the last.
+    /// Zero, the default, never escalates. A factory's policy overrides it.
+    pub max_attempts: u32,
 }
 
 impl Default for Config {
@@ -132,6 +138,7 @@ impl Default for Config {
             exhibit: true,
             dispatch_hook: String::new(),
             question_hook: String::new(),
+            max_attempts: 0,
         }
     }
 }
@@ -249,6 +256,13 @@ pub fn resolve_db_path(flag: Option<&Path>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escalation_is_off_unless_configured() {
+        assert_eq!(Config::default().max_attempts, 0);
+        let cfg: Config = toml::from_str("max_attempts = 4").unwrap();
+        assert_eq!(cfg.max_attempts, 4);
+    }
 
     #[test]
     fn defaults_match_the_design() {

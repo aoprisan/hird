@@ -38,6 +38,7 @@ impl Sandbox {
         let mut cmd = Command::new(bin());
         cmd.current_dir(self.project())
             .env_remove("HIRD_HARNESS")
+            .env_remove("HIRD_MODEL")
             .env("HOME", self.dir.path())
             .env("XDG_CONFIG_HOME", self.dir.path().join("config"))
             .env("XDG_DATA_HOME", self.dir.path().join("data"))
@@ -207,6 +208,16 @@ impl McpSession {
 
     /// A session started the way a harness that forgot to set `HIRD_HARNESS`
     /// starts one.
+    /// A session that says which model it runs, the way `HIRD_MODEL` does.
+    pub fn start_running(sandbox: &Sandbox, harness: &str, model: &str) -> McpSession {
+        let mut command = sandbox.command();
+        command
+            .env("HIRD_HARNESS", harness)
+            .env("HIRD_MODEL", model)
+            .arg("mcp");
+        McpSession::from_command(command, Lifecycle::Handshake(CLIENT_NAME))
+    }
+
     pub fn start_unnamed(sandbox: &Sandbox) -> McpSession {
         McpSession::spawn(sandbox, None, Lifecycle::Handshake(CLIENT_NAME))
     }

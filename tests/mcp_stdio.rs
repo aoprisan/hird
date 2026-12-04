@@ -1608,3 +1608,92 @@ fn holds_mode_keeps_dependents_waiting_for_the_verdict() {
     assert_eq!(claim["built_on"][0]["standing"], "upheld", "{claim}");
     claude.shutdown();
 }
+
+#[test]
+fn the_model_a_session_runs_is_recorded_on_what_it_does() {
+    let sandbox = Sandbox::new();
+    sandbox.run(&["add", "write the parser"]);
+    let mut session = McpSession::start_running(&sandbox, "codex", "gpt-test-1");
+    session.claim(1);
+    session.shutdown();
+
+    let conn = rusqlite::Connection::open(sandbox.db()).unwrap();
+    let (actor, model, from, to): (String, String, String, String) = conn
+        .query_row(
+            "SELECT actor, model, from_state, to_state FROM task_events WHERE kind = 'claimed'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert!(actor.starts_with("codex:"), "{actor}");
+    assert_eq!(model, "gpt-test-1");
+    assert_eq!((from.as_str(), to.as_str()), ("open", "claimed"));
+    // The model rides beside the actor, never inside it.
+    assert!(!actor.contains("gpt"));
+}
+
+#[test]
+fn the_holder_links_its_work_through_task_update_and_nobody_else_can() {
+    let sandbox = Sandbox::new();
+    sandbox.run(&["add", "write the parser"]);
+    let mut holder = McpSession::start(&sandbox, "claude-code");
+    holder.claim(1);
+    let pr = "https://github.com/acme/app/pull/12";
+    let out = holder
+        .call(
+            "task_update",
+            json!({"seq": 1, "note": "opened the PR", "branch": "feat/parser", "pr_url": pr}),
+        )
+        .unwrap();
+    assert_eq!(out["links"]["branch"], "feat/parser");
+    assert_eq!(out["links"]["pr_url"], pr);
+
+    // A plain check-in reads exactly as it did before links existed.
+    let out = holder
+        .call("task_update", json!({"seq": 1, "note": "still going"}))
+        .unwrap();
+    assert!(out.get("links").is_none(), "{out}");
+
+    // Another session may not move the links, and its refusal changes none.
+    let mut other = McpSession::start(&sandbox, "codex");
+    let err = other
+        .call(
+            "task_update",
+            json!({"seq": 1, "note": "hijack", "branch": "evil"}),
+        )
+        .unwrap_err();
+    assert!(!err.is_empty());
+    let got = other.call("task_get", json!({"seq": 1})).unwrap();
+    assert_eq!(got["links"]["branch"], "feat/parser");
+    assert_eq!(got["links"]["pr_url"], pr);
+    assert!(got["links"]["updated_by"]
+        .as_str()
+        .unwrap()
+        .starts_with("claude-code:"));
+
+    // A bad URL is refused before the note lands.
+    let err = holder
+        .call(
+            "task_update",
+            json!({"seq": 1, "note": "typo", "pr_url": "pull/12"}),
+        )
+        .unwrap_err();
+    assert!(err.contains("pr_url"), "{err}");
+    holder.shutdown();
+    other.shutdown();
+
+    let shown = sandbox.run(&["show", "1"]);
+    assert!(shown.contains("branch    feat/parser"), "{shown}");
+    assert!(!shown.contains("typo"), "{shown}");
+}
+
+/// A task never linked keeps `task_get` exactly as it was.
+#[test]
+fn task_get_has_no_links_until_some_are_set() {
+    let sandbox = Sandbox::new();
+    sandbox.run(&["add", "write the parser"]);
+    let mut session = McpSession::start(&sandbox, "codex");
+    let got = session.call("task_get", json!({"seq": 1})).unwrap();
+    assert!(got.get("links").is_none(), "{got}");
+    session.shutdown();
+}

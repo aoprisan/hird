@@ -36,11 +36,11 @@ use crate::herald::{Announcement, Cause, Herald};
 use crate::identity::{self, AgentId};
 use crate::model::{
     Assertion, Blocker, Conflict, Contention, Footprint, Ground, Observed, Question, Recusal,
-    Shifted, Standing, Status, Task, TaskEvent, TaskSummary, Verdict, VerdictRecord,
+    Shifted, Standing, Status, Task, TaskEvent, TaskLinks, TaskSummary, Verdict, VerdictRecord,
 };
 use crate::repo::{
-    Claim, Claimable, Delivered, Dispatch, Finished, MemoryQuery, NewAssertion, ProjectScope,
-    Recalled, Subtask,
+    Claim, Claimable, Delivered, Dispatch, Finished, LinkChange, MemoryQuery, NewAssertion,
+    ProjectScope, Recalled, Subtask,
 };
 use crate::witness::{self, Witness};
 
@@ -144,6 +144,26 @@ impl Shared {
             question_herald,
         }
     }
+
+    /// Read the shared database, for a process that serves something beside
+    /// the sessions: a viewer. Held only inside `f`, never across an await.
+    pub fn with_db<T>(&self, f: impl FnOnce(&Db) -> T) -> T {
+        let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        f(&db)
+    }
+
+    /// Sweep expired leases, announcing what comes back when a dispatch hook
+    /// is configured — what a viewer polling the board does, so a board left
+    /// open never shows a dead lease as live, nor swallows a summons.
+    pub fn sweep(&self) {
+        self.with_db(|db| {
+            if self.herald.is_some() {
+                crate::herald::sweep_announcing(db, &self.config, self.herald.as_ref());
+            } else {
+                let _ = db.tasks().sweep_leases();
+            }
+        });
+    }
 }
 
 /// What one connection is: who is calling, from where, and with what.
@@ -167,6 +187,15 @@ pub struct Session {
     /// watched. `None` is an ordinary state, not a degraded one — and it is
     /// the ordinary state for a connection whose tree is on another machine.
     witness: Option<Witness>,
+    /// The role an operator granted this connection, when one did. Locally
+    /// there is none; `hird-server` sets it from the roster.
+    role: Option<String>,
+    /// The policy in front of this connection's claims and finishes, when the
+    /// process serving it put one there. Locally there is none.
+    gate: Option<Arc<dyn crate::gate::Gate>>,
+    /// The actor whose model and role were last declared to the audit, so a
+    /// session declares once rather than on every call.
+    declared: Mutex<Option<String>>,
 }
 
 impl Session {
@@ -183,7 +212,41 @@ impl Session {
             project,
             capabilities: crate::capability::normalize_all(&capabilities)?,
             witness,
+            role: None,
+            gate: None,
+            declared: Mutex::new(None),
         })
+    }
+
+    /// Grant this connection a role. Only an operator's roster may do this; no
+    /// client-supplied value ever reaches it.
+    pub fn with_role(mut self, role: impl Into<String>) -> Session {
+        self.role = Some(role.into());
+        self
+    }
+
+    /// Put a policy in front of this connection's claims and finishes.
+    pub fn with_gate(mut self, gate: Arc<dyn crate::gate::Gate>) -> Session {
+        self.gate = Some(gate);
+        self
+    }
+
+    /// The policy in front of this connection's claims and finishes, if any.
+    pub fn gate(&self) -> Option<&dyn crate::gate::Gate> {
+        self.gate.as_deref()
+    }
+
+    /// The role this connection was granted, if any.
+    pub fn role(&self) -> Option<&str> {
+        self.role.as_deref()
+    }
+
+    /// What this connection declares to the audit: its model and its role.
+    pub fn stamp(&self) -> crate::repo::Stamp {
+        crate::repo::Stamp {
+            model: self.agent.model().map(str::to_string),
+            role: self.role.clone(),
+        }
     }
 
     /// The session a process's own environment describes — one harness, one
@@ -204,6 +267,7 @@ impl Session {
             Some(who) => agent.acting_for(who.clone()),
             None => agent,
         };
+        let agent = agent.running(std::env::var(identity::MODEL_ENV).unwrap_or_default());
         let project = match &attributes.project {
             Some(project) => identity::resolve_project(Path::new(project)),
             None => {
@@ -279,6 +343,17 @@ impl HirdMcp {
         self.session.agent.as_actor()
     }
 
+    /// Who this connection is, and what it may do.
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    /// Offer a client's name for itself to this session's identity, as every
+    /// tool call does. For a server wrapping this one with tools of its own.
+    pub fn name_from_client(&self, client_name: &str) -> bool {
+        self.session.agent.name_from_client(client_name)
+    }
+
     /// The project scope this session defaults to.
     pub fn project(&self) -> &str {
         &self.session.project
@@ -288,9 +363,33 @@ impl HirdMcp {
     ///
     /// Deliberately a synchronous function: the guard is created and dropped
     /// entirely inside it, so it never lands in an async state machine.
-    fn with_db<T>(&self, f: impl FnOnce(&Db) -> T) -> T {
+    pub fn with_db<T>(&self, f: impl FnOnce(&Db) -> T) -> T {
         let db = self.shared.db.lock().unwrap_or_else(|e| e.into_inner());
+        self.declare(&db);
         f(&db)
+    }
+
+    /// Tell the audit what this session runs as, once per actor string. The
+    /// actor can change once — when a client names the harness late — so the
+    /// check is against the string, not a flag. Best effort: the audit missing
+    /// a model must never fail the call that would have recorded it.
+    fn declare(&self, db: &Db) {
+        let stamp = self.session.stamp();
+        if stamp.is_empty() {
+            return;
+        }
+        let actor = self.actor();
+        let mut declared = self
+            .session
+            .declared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if declared.as_deref() == Some(actor.as_str()) {
+            return;
+        }
+        if db.audit().declare(&actor, &stamp).is_ok() {
+            *declared = Some(actor);
+        }
     }
 
     fn scope(&self, all_projects: Option<bool>) -> ProjectScope {
@@ -320,7 +419,39 @@ impl HirdMcp {
             .claimable(seq, self.shared.config.clearance())
             .ok()
             .flatten()?;
+        if self.held(db, seq) {
+            return None;
+        }
         Some(announcement(cause, claimable))
+    }
+
+    /// Whether this session's gate holds task `seq` against every claimant,
+    /// so announcing it would summon an agent only to be refused.
+    fn held(&self, db: &Db, seq: i64) -> bool {
+        let Some(gate) = self.session.gate() else {
+            return false;
+        };
+        !matches!(db.tasks().held_by(seq, gate), Ok(None))
+    }
+
+    /// Announce the open dependents of `seq` that now wait for nothing, as
+    /// unblocked: for a move outside the core tools that clears ground — a
+    /// factory's merge — after its transaction has committed.
+    pub fn announce_unblocked_by(&self, seq: i64) {
+        if self.shared.herald.is_none() {
+            return;
+        }
+        let clearance = self.shared.config.clearance();
+        let announcements = self.with_db(|db| {
+            db.deps()
+                .released_by(seq, clearance)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|c| !self.held(db, c.seq))
+                .map(|c| announcement(Cause::Unblocked, c))
+                .collect::<Vec<_>>()
+        });
+        self.announce(&announcements);
     }
 
     /// Announcements for tasks a sweep just returned to the pool.
@@ -387,6 +518,7 @@ impl HirdMcp {
         }
         released.sort_by_key(|c| c.seq);
         released.dedup_by_key(|c| c.seq);
+        released.retain(|c| !self.held(db, c.seq));
 
         let mut out: Vec<Announcement> = released
             .into_iter()
@@ -785,7 +917,7 @@ pub struct TaskReleaseArgs {
     pub question: Option<String>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct TaskUpdateArgs {
     /// The task number.
     pub seq: i64,
@@ -794,6 +926,16 @@ pub struct TaskUpdateArgs {
     /// Pass "in_progress" the first time you actually start work.
     #[serde(default)]
     pub status: Option<String>,
+    /// The git branch the work is on. An empty string clears it.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// The worktree the work is done in. An empty string clears it.
+    #[serde(default)]
+    pub worktree: Option<String>,
+    /// The pull request that carries the work, as an http(s) URL. An empty
+    /// string clears it.
+    #[serde(default)]
+    pub pr_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -949,6 +1091,9 @@ struct TaskDetail {
     lease_expires_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     result: Option<String>,
+    /// Where the work lives: branch, worktree, pull request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    links: Option<TaskLinks>,
     /// Questions earlier holders asked, including the answer that resumed
     /// each completed round and the current unanswered one, when present.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1068,6 +1213,7 @@ struct TaskContext {
     events: Vec<TaskEvent>,
     questions: Vec<Question>,
     requirements: Vec<String>,
+    links: Option<TaskLinks>,
 }
 
 impl TaskDetail {
@@ -1083,6 +1229,7 @@ impl TaskDetail {
             holder: task.claimed_by,
             lease_expires_at: task.lease_expires_at,
             result: task.result,
+            links: context.links,
             questions: context
                 .questions
                 .into_iter()
@@ -1271,6 +1418,10 @@ struct ClaimResult {
     /// answered — an unresolved one would have prevented this claim.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     questions: Vec<QuestionRow>,
+    /// Every earlier attempt at this work that was rejected: whose, by what
+    /// judge, and what the judge said, oldest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    attempts: Vec<crate::model::Attempt>,
     /// What happened to this task before this claim, when it has changed
     /// hands: who held it, how that holding ended, and what moved under them
     /// — because whatever they left uncommitted is in the tree this claim
@@ -1341,6 +1492,16 @@ impl ClaimResult {
                  {reminder}"
             );
         }
+        if let Some(last) = claim.attempts.last() {
+            reminder = format!(
+                "this work has been rejected {} time{} — read `attempts`, newest last, and \
+                 fix what the latest one ({} by {}) says before anything else. {reminder}",
+                claim.attempts.len(),
+                if claim.attempts.len() == 1 { "" } else { "s" },
+                last.outcome,
+                last.source,
+            );
+        }
         if !questions.is_empty() {
             reminder = format!(
                 "read `questions` before continuing — an earlier holder stopped for those \
@@ -1361,6 +1522,7 @@ impl ClaimResult {
             recalled: recall_rows(recalled),
             built_on: ground_rows(claim.ground),
             questions,
+            attempts: claim.attempts,
             previously,
             reminder,
         }
@@ -1399,6 +1561,9 @@ struct NextResult {
     /// for a different tool and not for time to pass.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     recused: Vec<RecusedRow>,
+    /// Ready tasks the policy serving this connection would not let it take.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    gated: Vec<RecusedRow>,
     /// Ready tasks this session is not equipped to perform.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     incompatible: Vec<IncompatibleRow>,
@@ -1480,6 +1645,11 @@ impl NextResult {
                     why: recusal.describe(),
                 })
                 .collect(),
+            gated: dispatch
+                .gated
+                .into_iter()
+                .map(|(seq, why)| RecusedRow { seq, why })
+                .collect(),
             incompatible: dispatch
                 .incompatible
                 .into_iter()
@@ -1500,6 +1670,28 @@ fn idle_reason(dispatch: &Dispatch) -> String {
              decides when claims resume",
             recess.describe()
         );
+    }
+    // Like a recusal, a role is not something waiting will change.
+    if dispatch.claim.is_none()
+        && dispatch.recused.is_empty()
+        && dispatch.held.is_empty()
+        && dispatch.awaiting_answer.is_empty()
+        && dispatch.blocked.is_empty()
+        && dispatch.deferred.is_empty()
+        && dispatch.incompatible.is_empty()
+    {
+        if let Some((seq, why)) = dispatch.gated.first() {
+            return format!(
+                "{} task{} ready, but this connection may not take {}: task {seq}: {why}",
+                dispatch.gated.len(),
+                plural(dispatch.gated.len(), " is", "s are"),
+                if dispatch.gated.len() == 1 {
+                    "it"
+                } else {
+                    "them"
+                }
+            );
+        }
     }
     let recused = dispatch.recused.len();
     let held = dispatch.held.len();
@@ -1752,6 +1944,9 @@ struct UpdateResult {
     status: Status,
     lease_expires_at: String,
     note_recorded: String,
+    /// The task's links after this update, when it set any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    links: Option<TaskLinks>,
     /// Dependencies of this task that have stopped being `done` since the
     /// claim let it through — sent back by a review, reopened, cancelled or
     /// failed. One sentence each; the first also lands in `advice`.
@@ -2037,6 +2232,7 @@ impl HirdMcp {
                     events: db.tasks().events(&task.id, EVENT_WINDOW)?,
                     questions: db.questions().for_task(args.seq)?,
                     requirements: db.requirements().for_task(args.seq)?,
+                    links: db.links().for_task(args.seq)?,
                 },
             ))
         });
@@ -2061,15 +2257,19 @@ impl HirdMcp {
         // of recall work on the very first call.
         let (claim, recalled, previously) = self
             .with_db(|db| {
-                let claim = db.tasks().claim_scoped_with_capabilities(
-                    args.seq,
-                    &actor,
-                    ttl,
-                    &paths,
-                    policy,
-                    self.shared.config.clearance(),
-                    &self.session.capabilities,
-                )?;
+                let claim = db
+                    .tasks()
+                    .gated(self.session.gate.as_deref())
+                    .escalating_after(self.shared.config.max_attempts)
+                    .claim_scoped_with_capabilities(
+                        args.seq,
+                        &actor,
+                        ttl,
+                        &paths,
+                        policy,
+                        self.shared.config.clearance(),
+                        &self.session.capabilities,
+                    )?;
                 // The tree as it stands is this task's baseline, so anything
                 // that moves from here is inside its window and everything
                 // already dirty is not.
@@ -2106,14 +2306,18 @@ impl HirdMcp {
         let recall_limit = self.shared.config.recall_limit();
         let (dispatch, recalled, previously) = self
             .with_db(|db| {
-                let dispatch = db.tasks().claim_next_with_capabilities(
-                    &actor,
-                    ttl,
-                    &scope,
-                    avoid,
-                    self.shared.config.clearance(),
-                    &self.session.capabilities,
-                )?;
+                let dispatch = db
+                    .tasks()
+                    .gated(self.session.gate.as_deref())
+                    .escalating_after(self.shared.config.max_attempts)
+                    .claim_next_with_capabilities(
+                        &actor,
+                        ttl,
+                        &scope,
+                        avoid,
+                        self.shared.config.clearance(),
+                        &self.session.capabilities,
+                    )?;
                 let (recalled, previously) = match &dispatch.claim {
                     Some(claim) => {
                         self.begin_witnessing(db, claim.task.seq);
@@ -2328,6 +2532,7 @@ impl HirdMcp {
     }
 
     /// Record progress and renew your lease. Only the holder may call this.
+    /// Optionally record where the work lives: `branch`, `worktree`, `pr_url`.
     #[tool(name = "task_update")]
     async fn task_update(
         &self,
@@ -2353,11 +2558,17 @@ impl HirdMcp {
         };
         let actor = self.actor();
         let ttl = self.shared.config.lease_ttl();
-        let (task, evidence, shifted) = self
+        let change = LinkChange {
+            branch: args.branch,
+            worktree: args.worktree,
+            pr_url: args.pr_url,
+        };
+        let asked_to_link = !change.is_empty();
+        let (task, links, evidence, shifted) = self
             .with_db(|db| {
-                let task = db
+                let (task, links) = db
                     .tasks()
-                    .update(args.seq, &actor, start, &args.note, ttl)?;
+                    .update_linked(args.seq, &actor, start, &args.note, ttl, &change)?;
                 // The heartbeat is the natural place to look: the agent is
                 // between edits, and this is the last chance to tell it a file
                 // moved before it writes the next one. The same goes for the
@@ -2367,7 +2578,7 @@ impl HirdMcp {
                 // building on it. Best-effort like every rider: a failure here
                 // may not cost the agent the update it actually asked for.
                 let shifted = db.deps().shifted(args.seq).unwrap_or_default();
-                Ok::<_, Error>((task, self.witnessed(db, args.seq), shifted))
+                Ok::<_, Error>((task, links, self.witnessed(db, args.seq), shifted))
             })
             .map_err(stringify)?;
 
@@ -2383,6 +2594,8 @@ impl HirdMcp {
             status: task.status,
             lease_expires_at: task.lease_expires_at.unwrap_or_default(),
             note_recorded: args.note.trim().to_string(),
+            // Echoed only when asked for, so a plain check-in reads as before.
+            links: links.filter(|_| asked_to_link),
             ground_shifted,
             advice,
             witness: evidence,
@@ -2436,13 +2649,17 @@ impl HirdMcp {
                 // statements about the tree it is leaving behind, not the one
                 // it found halfway through its own edits.
                 footing::settle(db, self.footing(), args.seq);
-                let task = db.tasks().complete_showing(
-                    args.seq,
-                    &actor,
-                    &args.result,
-                    verdict,
-                    exhibit.as_deref(),
-                )?;
+                let task = db
+                    .tasks()
+                    .gated(self.session.gate.as_deref())
+                    .escalating_after(self.shared.config.max_attempts)
+                    .complete_showing(
+                        args.seq,
+                        &actor,
+                        &args.result,
+                        verdict,
+                        exhibit.as_deref(),
+                    )?;
                 let dispatched = self.dispatched(db, &task);
                 Ok::<_, Error>((task, evidence, dispatched))
             })
@@ -2470,7 +2687,11 @@ impl HirdMcp {
             .with_db(|db| {
                 let evidence = self.witnessed(db, args.seq);
                 footing::settle(db, self.footing(), args.seq);
-                let task = db.tasks().fail(args.seq, &actor, &args.reason)?;
+                let task = db
+                    .tasks()
+                    .gated(self.session.gate.as_deref())
+                    .escalating_after(self.shared.config.max_attempts)
+                    .fail(args.seq, &actor, &args.reason)?;
                 Ok::<_, Error>((task, evidence))
             })
             .map_err(stringify)?;
@@ -2705,6 +2926,179 @@ mod tests {
             .seq
     }
 
+    /// Refuses every claim, so a test can see the twelve tools obey a gate.
+    struct Closed;
+
+    impl crate::gate::Gate for Closed {
+        fn may_claim(&self, _: &rusqlite::Connection, _: &Task, _: &str) -> Result<(), String> {
+            Err("this connection only reviews".into())
+        }
+    }
+
+    fn gated_server() -> HirdMcp {
+        let config = Config::default();
+        let session = Session::new(
+            AgentId::new("codex", "g1"),
+            PROJECT.to_string(),
+            Vec::new(),
+            &config,
+        )
+        .unwrap()
+        .with_role("reviewer")
+        .with_gate(Arc::new(Closed));
+        HirdMcp::connect(
+            Arc::new(Shared::new(Db::open_in_memory().unwrap(), config)),
+            session,
+        )
+    }
+
+    #[tokio::test]
+    async fn the_existing_tools_obey_the_gate_a_session_carries() {
+        let s = gated_server();
+        let seq = seed(&s, "write the parser", "");
+        let err = s.task_claim(Parameters(just(seq))).await.unwrap_err();
+        assert!(err.contains("this connection only reviews"), "{err}");
+
+        let out = parse(
+            s.task_next(Parameters(TaskNextArgs {
+                all_projects: None,
+                avoid_conflicts: None,
+            }))
+            .await,
+        );
+        assert!(out["claimed"].is_null(), "{out}");
+        assert_eq!(out["gated"][0]["seq"], seq);
+        assert!(
+            out["idle"].as_str().unwrap().contains("may not take"),
+            "{out}"
+        );
+
+        // The role it declared is stamped on what it does.
+        s.with_db(|db| db.tasks().create(PROJECT, "x", "", 0, &s.actor()))
+            .unwrap();
+        let trail = s.with_db(|db| db.audit().for_task(2)).unwrap();
+        assert_eq!(trail[0].role, "reviewer");
+    }
+
+    /// Holds every task whose title starts with "held", whoever asks.
+    struct Holding;
+
+    impl crate::gate::Gate for Holding {
+        fn holds(&self, _: &rusqlite::Connection, task: &Task) -> Option<String> {
+            task.title
+                .starts_with("held")
+                .then(|| "it waits on something the queue cannot see".into())
+        }
+    }
+
+    /// The herald consults the session's gate before it summons anyone: a
+    /// task every connection would be refused is not announced, while one the
+    /// same finish released and the gate lets go is.
+    #[tokio::test]
+    async fn the_herald_stays_quiet_about_work_the_gate_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("herald.log");
+        let config = Config {
+            dispatch_hook: format!("echo \"$HIRD_EVENT $HIRD_TASK\" >> {}", log.display()),
+            ..Config::default()
+        };
+        let session = Session::new(
+            AgentId::new("claude-code", "h1"),
+            PROJECT.to_string(),
+            Vec::new(),
+            &config,
+        )
+        .unwrap()
+        .with_gate(Arc::new(Holding));
+        let s = HirdMcp::connect(
+            Arc::new(Shared::new(Db::open_in_memory().unwrap(), config)),
+            session,
+        );
+        let dep = seed(&s, "lay the ground", "");
+        let held = seed(&s, "held on the ground", "");
+        let free = seed(&s, "free on the ground", "");
+        s.with_db(|db| {
+            db.deps().add(held, dep, "cli").unwrap();
+            db.deps().add(free, dep, "cli").unwrap();
+        });
+        s.task_claim(Parameters(just(dep))).await.unwrap();
+        s.task_complete(Parameters(TaskCompleteArgs {
+            seq: dep,
+            result: "laid".into(),
+            verdict: None,
+        }))
+        .await
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let contents = loop {
+            let contents = std::fs::read_to_string(&log).unwrap_or_default();
+            if contents.contains(&format!("unblocked {free}")) {
+                break contents;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the hook never heard the release; log so far:\n{contents}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        // Hooks run detached and in no promised order: give a stray
+        // announcement of the held task time to land before saying it never
+        // did.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let contents = std::fs::read_to_string(&log).unwrap_or(contents);
+        assert!(!contents.contains(&format!(" {held}")), "{contents}");
+        s.with_db(|db| {
+            let reason = db.tasks().held_by(held, &Holding).unwrap().unwrap();
+            assert!(reason.contains("cannot see"), "{reason}");
+            assert!(db.tasks().held_by(free, &Holding).unwrap().is_none());
+        });
+    }
+
+    #[tokio::test]
+    async fn a_claim_hands_over_every_rejected_attempt_and_says_to_read_them() {
+        let s = server();
+        let seq = seed(&s, "write the parser", "");
+        s.with_db(|db| {
+            let ttl = std::time::Duration::from_secs(900);
+            db.tasks().set_review(seq, true, "cli").unwrap();
+            db.scopes()
+                .declare(
+                    seq,
+                    &["src/p.rs".into()],
+                    "cli",
+                    crate::repo::OnConflict::Report,
+                )
+                .unwrap();
+            db.tasks().claim(seq, "codex:b", ttl).unwrap();
+            let review = db.tasks().complete(seq, "codex:b", "built").unwrap();
+            let review = review.review.unwrap();
+            db.tasks().claim(review, "copilot:r", ttl).unwrap();
+            db.tasks()
+                .complete_with(
+                    review,
+                    "copilot:r",
+                    "the lexer drops tabs",
+                    Some(Verdict::SentBack),
+                )
+                .unwrap();
+        });
+        let out = parse(s.task_claim(Parameters(just(seq))).await);
+        assert_eq!(out["attempts"][0]["outcome"], "sent_back");
+        assert_eq!(out["attempts"][0]["output"], "the lexer drops tabs");
+        assert!(
+            out["reminder"]
+                .as_str()
+                .unwrap()
+                .contains("read `attempts`"),
+            "{out}"
+        );
+        // A first claim carries no attempts field at all.
+        let fresh = seed(&s, "another", "");
+        let out = parse(s.task_claim(Parameters(just(fresh))).await);
+        assert!(out.get("attempts").is_none(), "{out}");
+    }
+
     #[tokio::test]
     async fn task_list_reports_scope_and_rows() {
         let s = server();
@@ -2833,6 +3227,7 @@ mod tests {
                 seq,
                 note: "  read the lexer  ".into(),
                 status: Some("in_progress".into()),
+                ..Default::default()
             }))
             .await,
         );
@@ -2852,6 +3247,7 @@ mod tests {
                 seq,
                 note: "n".into(),
                 status: Some("done".into()),
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -2873,6 +3269,7 @@ mod tests {
                 seq,
                 note: "n".into(),
                 status: None,
+                ..Default::default()
             }))
             .await
             .unwrap_err(),
@@ -3061,6 +3458,7 @@ mod tests {
                 seq: dependent,
                 note: "wiring the loader in".into(),
                 status: None,
+                ..Default::default()
             }))
             .await,
         );

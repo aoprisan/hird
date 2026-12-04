@@ -231,6 +231,12 @@ pub enum EventKind {
     /// A finished task this one builds on stopped being finished — sent back
     /// by a review, reopened, cancelled or failed — while this task was held.
     GroundShifted,
+    /// A gate outside the queue — CI — reported on this task's work.
+    Reported,
+    /// The work is in: a merge was recorded, with what proves it.
+    Merged,
+    /// The task's branch, worktree or pull request link was set or cleared.
+    Linked,
 }
 
 impl EventKind {
@@ -257,6 +263,9 @@ impl EventKind {
             EventKind::Reviewed => "reviewed",
             EventKind::Witnessed => "witnessed",
             EventKind::GroundShifted => "ground_shifted",
+            EventKind::Reported => "reported",
+            EventKind::Merged => "merged",
+            EventKind::Linked => "linked",
         }
     }
 }
@@ -293,6 +302,9 @@ impl FromStr for EventKind {
             "reviewed" => Ok(EventKind::Reviewed),
             "witnessed" => Ok(EventKind::Witnessed),
             "ground_shifted" => Ok(EventKind::GroundShifted),
+            "reported" => Ok(EventKind::Reported),
+            "merged" => Ok(EventKind::Merged),
+            "linked" => Ok(EventKind::Linked),
             other => Err(format!("unknown event kind {other:?}")),
         }
     }
@@ -352,6 +364,29 @@ pub struct TaskEvent {
     pub actor: String,
     pub kind: EventKind,
     pub detail: String,
+}
+
+/// Where a task's work lives: the branch it is built on, the worktree it is
+/// built in, the pull request that carries it. Each is absent until someone
+/// sets it; the trail keeps every earlier value as a `linked` event.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskLinks {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+    /// Who last changed them, and when.
+    pub updated_by: String,
+    pub at: String,
+}
+
+impl TaskLinks {
+    /// Whether every link has been cleared.
+    pub fn is_empty(&self) -> bool {
+        self.branch.is_none() && self.worktree.is_none() && self.pr_url.is_none()
+    }
 }
 
 /// One question a holder asked before releasing a task.
@@ -914,6 +949,23 @@ fn short_time(ts: &str) -> String {
     }
 }
 
+/// One rejected attempt at a task: whose work, who rejected it, and what
+/// they said. Handed to the next claimant so it starts where the last one was
+/// stopped, not where the last one started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attempt {
+    pub n: i64,
+    pub holder: String,
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub model: String,
+    /// `sent_back`, `ci_failed`, `failed` or `human_rejected`.
+    pub outcome: String,
+    pub source: String,
+    pub actor: String,
+    pub output: String,
+    pub at: String,
+}
+
 /// A task whose worker is barred from working another one.
 ///
 /// Carries who that is, so a refusal can name them without a second lookup —
@@ -928,9 +980,23 @@ pub struct Recusal {
     /// means the work has not been done yet, so the recusal bars nobody — a
     /// constraint waiting for something to constrain.
     pub worker: Option<String>,
+    /// Everybody else who ever held the task being recused from, oldest
+    /// first. A lease that lapsed or work that was released and finished by
+    /// somebody else still leaves its first author barred: having written
+    /// some of the work is enough to be the wrong reader of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<String>,
 }
 
 impl Recusal {
+    /// Every hand that held the work, latest first.
+    pub fn holders(&self) -> impl Iterator<Item = &str> {
+        self.worker
+            .as_deref()
+            .into_iter()
+            .chain(self.earlier.iter().map(String::as_str))
+    }
+
     /// One sentence, aimed at a model that has to relay it to a human.
     pub fn describe(&self) -> String {
         let what = format!(

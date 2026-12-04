@@ -16,6 +16,21 @@ release:
 test:
     cargo test --workspace --all-targets
 
+# Serve a queue over HTTP from a roster (the factory example by default;
+# replace its REPLACE-ME tokens before exposing it to anyone).
+serve roster="examples/factory-roster.toml" port="7474":
+    cargo run --quiet -p hird-server -- --roster {{roster}} --port {{port}}
+
+# Watch a factory run live: a throwaway hird-server, a crew of builders,
+# reviewers, CI and a human working it, and the floor at /watch.
+floor port="7474": build
+    cargo build --quiet -p hird-server
+    python3 examples/factory-floor.py --port {{port}}
+
+# The factory's own tests: every transition against the table, and the races.
+test-factory:
+    cargo test -p hird-factory
+
 # Just the fast in-process tests, without spawning the binary.
 test-unit:
     cargo test --lib
@@ -68,6 +83,7 @@ examples: build
     ./examples/recess.sh
     ./examples/events.sh
     ./examples/protocol.sh
+    ./examples/links.sh
 
 # Where this machine's database lives.
 db-path:

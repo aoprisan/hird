@@ -842,6 +842,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "hird-factory"
+version = "0.2.2"
+dependencies = [
+ "hird",
+ "rusqlite",
+ "serde",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "hird-server"
 version = "0.2.2"
 dependencies = [
@@ -849,8 +860,12 @@ dependencies = [
  "axum",
  "clap",
  "hird",
+ "hird-factory",
  "rmcp",
+ "schemars",
  "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
  "toml",
  "tower-service",

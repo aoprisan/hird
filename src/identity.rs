@@ -22,6 +22,9 @@ use ulid::Ulid;
 pub const HARNESS_ENV: &str = "HIRD_HARNESS";
 /// Environment variable naming the person a session acts for.
 pub const IDENTITY_ENV: &str = "HIRD_IDENTITY";
+/// Environment variable naming the model a session runs, recorded on its
+/// events. Self-reported: the harness knows, hird can only be told.
+pub const MODEL_ENV: &str = "HIRD_MODEL";
 /// Environment variable overriding project detection.
 pub const PROJECT_ENV: &str = "HIRD_PROJECT";
 /// Environment variable overriding the database path.
@@ -43,6 +46,8 @@ const HARNESS_MAX: usize = 32;
 /// Longest principal recorded in an actor string, on the same reasoning as
 /// [`HARNESS_MAX`]: a name in a column, not a payload.
 const PRINCIPAL_MAX: usize = 32;
+/// Longest model name kept; model ids are long, but not unboundedly so.
+const MODEL_MAX: usize = 96;
 
 /// Separates the principal from the harness in an actor string. Stripped by
 /// [`sanitize`] from every component, so no name can forge a second one.
@@ -70,6 +75,9 @@ pub struct AgentId {
     harness: OnceLock<String>,
     /// Who this session acts for. `None` until somebody says, and no client may.
     principal: Option<String>,
+    /// The model this session runs, when anybody said. Recorded, never parsed
+    /// out of the actor string, so no reader of that string has to change.
+    model: Option<String>,
     session: String,
 }
 
@@ -92,12 +100,14 @@ impl AgentId {
             short_session_id(),
         )
         .acting_for(std::env::var(IDENTITY_ENV).unwrap_or_default())
+        .running(std::env::var(MODEL_ENV).unwrap_or_default())
     }
 
     pub fn new(harness: impl Into<String>, session: impl Into<String>) -> AgentId {
         let id = AgentId {
             harness: OnceLock::new(),
             principal: None,
+            model: None,
             session: sanitize(&session.into()),
         };
         id.name_harness(&harness.into());
@@ -115,6 +125,22 @@ impl AgentId {
     /// Who this session acts for, if anybody said.
     pub fn principal(&self) -> Option<&str> {
         self.principal.as_deref()
+    }
+
+    /// Name the model this session runs. Empty leaves it as it was, so an
+    /// unset variable never erases a name somebody else supplied.
+    pub fn running(mut self, model: impl Into<String>) -> AgentId {
+        let model = model.into();
+        let model = model.trim();
+        if !model.is_empty() {
+            self.model = Some(model.chars().take(MODEL_MAX).collect());
+        }
+        self
+    }
+
+    /// The model this session runs, if anybody said.
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
     }
 
     /// Offer a name a client gave for itself, and say whether it was taken.

@@ -187,3 +187,12 @@ dispatch_hook = ""
 # Answering stays a human act — `hird answer` or the TUI — and the moment you
 # do, the dispatch hook announces the task back to the agents.
 question_hook = ""
+
+# After this many rejected attempts at one task — sent back by a review,
+# failed by CI, rejected by a human, or failed by its own holder — the queue
+# asks a human how to proceed, and nobody can claim the task until `hird
+# answer` replies. Every attempt is kept with what its judge said, and handed
+# to the next claimant. Counted per round: the next escalation comes this
+# many rejections after the last. 0 never escalates. A factory's
+# `[factory] max_attempts` (in the hird-server roster) overrides this.
+max_attempts = 0

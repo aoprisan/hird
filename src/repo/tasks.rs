@@ -6,12 +6,14 @@ use std::time::Duration;
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 
+use super::links::LinkChange;
 use super::scope::OnConflict;
 use super::{deps, new_id, questions, recusal, requirements, scope, ProjectScope};
 use crate::error::{Error, Result};
+use crate::gate::{Finish, Gate};
 use crate::model::{
     fmt_ts, now_ts, Clearance, Conflict, EventKind, Ground, Question, Status, Task, TaskEvent,
-    TaskSummary, Transition,
+    TaskLinks, TaskSummary, Transition,
 };
 
 /// Columns selected for a full [`Task`], in the order [`row_to_task`] expects.
@@ -51,6 +53,10 @@ pub struct Claim {
     /// workable again. Handed over on the claim so continuation never depends
     /// on the next agent knowing to inspect history.
     pub questions: Vec<Question>,
+    /// Every earlier attempt at this work that was rejected, with what the
+    /// judge said. Handed over so the claimant starts where the last attempt
+    /// was stopped.
+    pub attempts: Vec<crate::model::Attempt>,
 }
 
 /// The outcome of asking the queue for whatever should be worked next.
@@ -71,6 +77,9 @@ pub struct Dispatch {
     /// out loud: a queue whose only remaining work is a review of your own
     /// code is not an idle queue, it is a queue waiting for another harness.
     pub recused: Vec<(i64, crate::model::Recusal)>,
+    /// Ready tasks the policy serving this connection would not let it take,
+    /// each with the policy's reason.
+    pub gated: Vec<(i64, String)>,
     /// Ready tasks passed over because this session lacks one or more
     /// capabilities they require.
     pub incompatible: Vec<(i64, Vec<String>)>,
@@ -111,11 +120,37 @@ pub struct Finished {
 /// Repository over `tasks` and `task_events`.
 pub struct Tasks<'a> {
     conn: &'a Connection,
+    gate: Option<&'a dyn Gate>,
+    escalate_after: u32,
 }
 
 impl<'a> Tasks<'a> {
     pub(crate) fn new(conn: &'a Connection) -> Tasks<'a> {
-        Tasks { conn }
+        Tasks {
+            conn,
+            gate: None,
+            escalate_after: 0,
+        }
+    }
+
+    /// The same repository, escalating a task to a human on every `n`-th
+    /// rejection of its work. Zero, the default, never escalates. A gate's
+    /// own setting wins over this one.
+    pub fn escalating_after(mut self, n: u32) -> Tasks<'a> {
+        self.escalate_after = n;
+        self
+    }
+
+    fn escalation(&self) -> u32 {
+        self.gate
+            .and_then(|gate| gate.escalate_after())
+            .unwrap_or(self.escalate_after)
+    }
+
+    /// The same repository, with `gate` consulted on every claim and finish.
+    pub fn gated(mut self, gate: Option<&'a dyn Gate>) -> Tasks<'a> {
+        self.gate = gate;
+        self
     }
 
     fn immediate_tx(&self) -> Result<Transaction<'_>> {
@@ -363,6 +398,13 @@ impl<'a> Tasks<'a> {
         self.get_opt(seq)?.ok_or(Error::TaskNotFound { seq })
     }
 
+    /// Why `gate` holds task `seq` against every claimant, if it does — the
+    /// herald's check before it announces anything.
+    pub fn held_by(&self, seq: i64, gate: &dyn Gate) -> Result<Option<String>> {
+        let task = fetch_task_by_seq(self.conn, seq)?.ok_or(Error::TaskNotFound { seq })?;
+        Ok(gate.holds(self.conn, &task))
+    }
+
     /// Like [`Tasks::get`] but `None` instead of an error when absent.
     pub fn get_opt(&self, seq: i64) -> Result<Option<Task>> {
         self.sweep_leases()?;
@@ -434,12 +476,14 @@ impl<'a> Tasks<'a> {
         let now = now_ts();
         // Cheap read first: the common case is nothing to do, and this avoids
         // taking a write lock on every single read.
-        let due: Vec<(String, i64, Option<String>)> = {
+        let due: Vec<(String, i64, Option<String>, String)> = {
             let mut stmt = self.conn.prepare(
-                "SELECT id, seq, claimed_by FROM tasks
+                "SELECT id, seq, claimed_by, status FROM tasks
                  WHERE status IN ('claimed','in_progress') AND lease_expires_at < ?1",
             )?;
-            let rows = stmt.query_map([&now], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            let rows = stmt.query_map([&now], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         if due.is_empty() {
@@ -448,7 +492,7 @@ impl<'a> Tasks<'a> {
 
         let tx = self.immediate_tx()?;
         let mut expired = Vec::new();
-        for (id, seq, holder) in due {
+        for (id, seq, holder, was) in due {
             // Re-check under the write lock: another process may have swept
             // this row, or the holder may have renewed, since the read above.
             let changed = tx.execute(
@@ -461,13 +505,15 @@ impl<'a> Tasks<'a> {
                 continue;
             }
             let holder = holder.unwrap_or_else(|| "unknown".to_string());
-            insert_event(
+            insert_move(
                 &tx,
                 &id,
                 &now,
                 "hird",
                 EventKind::LeaseExpired,
                 &format!("lease held by {holder} expired; task returned to open"),
+                &was,
+                Status::Open,
             )?;
             expired.push(seq);
         }
@@ -558,6 +604,7 @@ impl<'a> Tasks<'a> {
             on_conflict,
             clearance,
             &capabilities,
+            self.gate,
         )?;
         tx.commit()?;
         Ok(claim)
@@ -679,6 +726,14 @@ impl<'a> Tasks<'a> {
                 dispatch.incompatible.push((seq, missing));
                 continue;
             }
+            // Routed around, like a recusal, for the same reason.
+            if let Some(gate) = self.gate {
+                let task = fetch_task_by_seq(&tx, seq)?.expect("candidate row exists");
+                if let Err(reason) = gate.may_claim(&tx, &task, actor) {
+                    dispatch.gated.push((seq, reason));
+                    continue;
+                }
+            }
             if avoid_conflicts {
                 let patterns = declared_patterns(&tx, &id)?;
                 let conflicts = scope::conflicts_for(&tx, &id, &patterns)?;
@@ -697,6 +752,7 @@ impl<'a> Tasks<'a> {
                 OnConflict::Report,
                 clearance,
                 &capabilities,
+                self.gate,
             )?);
             break;
         }
@@ -731,6 +787,24 @@ impl<'a> Tasks<'a> {
         note: &str,
         lease_ttl: Duration,
     ) -> Result<Task> {
+        self.update_linked(seq, actor, start, note, lease_ttl, &LinkChange::default())
+            .map(|(task, _)| task)
+    }
+
+    /// [`Tasks::update`], also setting or clearing the task's branch,
+    /// worktree and pull request links in the same transaction — so only the
+    /// holder can, and a refused check-in changes no link. Returns the links
+    /// as they stand after the update.
+    pub fn update_linked(
+        &self,
+        seq: i64,
+        actor: &str,
+        start: bool,
+        note: &str,
+        lease_ttl: Duration,
+        links: &LinkChange,
+    ) -> Result<(Task, Option<TaskLinks>)> {
+        let links = links.normalized()?;
         let note = note.trim();
         if note.is_empty() {
             return Err(Error::invalid(
@@ -761,13 +835,15 @@ impl<'a> Tasks<'a> {
             params![next.as_str(), expires, now_s, task.id],
         )?;
         if next != task.status {
-            insert_event(
+            insert_move(
                 &tx,
                 &task.id,
                 &now_s,
                 actor,
                 EventKind::Status,
                 &format!("{} -> {}", task.status, next),
+                task.status.as_str(),
+                next,
             )?;
         }
         insert_event(&tx, &task.id, &now_s, actor, EventKind::Note, note)?;
@@ -779,9 +855,14 @@ impl<'a> Tasks<'a> {
             EventKind::LeaseRenewed,
             &format!("lease until {expires}"),
         )?;
+        let linked = if links.is_empty() {
+            super::links::for_id(&tx, &task.id)?
+        } else {
+            super::links::set_in(&tx, &task.id, actor, &links, &now_s)?
+        };
         let task = fetch_task_by_seq(&tx, seq)?.expect("updated row exists");
         tx.commit()?;
-        Ok(task)
+        Ok((task, linked))
     }
 
     /// Finish a held task successfully.
@@ -861,6 +942,14 @@ impl<'a> Tasks<'a> {
         let now = now_ts();
         let tx = self.immediate_tx()?;
         let task = require_holder(&tx, seq, actor)?;
+        if let Some(gate) = self.gate {
+            let how = match transition {
+                Transition::Complete => Finish::Complete,
+                _ => Finish::Fail,
+            };
+            gate.may_finish(&tx, &task, actor, how)
+                .map_err(|reason| Error::Gated { seq, reason })?;
+        }
         let next = task
             .status
             .apply(transition)
@@ -880,15 +969,45 @@ impl<'a> Tasks<'a> {
             Transition::Complete => EventKind::Completed,
             _ => EventKind::Failed,
         };
-        insert_event(&tx, &task.id, &now, actor, kind, result)?;
+        insert_move(
+            &tx,
+            &task.id,
+            &now,
+            actor,
+            kind,
+            result,
+            task.status.as_str(),
+            next,
+        )?;
         // A completing review delivers its verdict — or is refused for not
         // carrying one — inside this same transaction, so a verdict cannot
         // land without its review going done, nor the reverse. Only on
         // `complete`: failing a review means the reading did not happen, and
         // work nobody has judged stays exactly as it was.
         let verdicts = if transition == Transition::Complete {
-            super::verdict::deliver_in_tx(&tx, &task, verdict, actor, result)?
+            super::verdict::deliver_in_tx(
+                &tx,
+                &task,
+                verdict,
+                actor,
+                result,
+                super::attempts::Outcome::SentBack,
+                self.escalation(),
+            )?
         } else {
+            // Failing your own task is a rejected attempt, by the one who
+            // knows the work best. It never asks a question: a failed task is
+            // already the human's to reopen.
+            super::attempts::record_in(
+                &tx,
+                &task.id,
+                actor,
+                super::attempts::Outcome::Failed,
+                "holder",
+                actor,
+                result,
+                0,
+            )?;
             Vec::new()
         };
         // Work marked for review puts itself in front of somebody else the
@@ -897,7 +1016,8 @@ impl<'a> Tasks<'a> {
         // work has nothing to check, and a review of it would be the human's
         // call, not the queue's.
         let review = if transition == Transition::Complete {
-            recusal::file_review(&tx, &task, actor, result, exhibit)?
+            let forced = self.gate.is_some_and(|gate| gate.requires_review());
+            recusal::file_review(&tx, &task, actor, result, exhibit, forced)?
         } else {
             None
         };
@@ -969,7 +1089,16 @@ impl<'a> Tasks<'a> {
         } else {
             detail.trim().to_string()
         };
-        insert_event(&tx, &task.id, &now, actor, kind, &detail)?;
+        insert_move(
+            &tx,
+            &task.id,
+            &now,
+            actor,
+            kind,
+            &detail,
+            task.status.as_str(),
+            next,
+        )?;
         let task = fetch_task_by_seq(&tx, seq)?.expect("moved row exists");
         tx.commit()?;
         Ok(task)
@@ -1027,13 +1156,15 @@ pub(crate) fn create_in_tx(
          VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6, ?7, ?7)",
         params![id, seq, project, title, body, priority, now],
     )?;
-    insert_event(
+    insert_move(
         tx,
         &id,
         &now,
         actor,
         EventKind::Created,
         &format!("{title:?} in {project}"),
+        "",
+        Status::Open,
     )?;
     Ok(fetch_task_by_seq(tx, seq)?.expect("task inserted in this transaction"))
 }
@@ -1060,7 +1191,16 @@ fn release_in_tx(
          WHERE id = ?3",
         params![next.as_str(), now, task.id],
     )?;
-    insert_event(tx, &task.id, now, actor, EventKind::Released, detail)?;
+    insert_move(
+        tx,
+        &task.id,
+        now,
+        actor,
+        EventKind::Released,
+        detail,
+        task.status.as_str(),
+        next,
+    )?;
     Ok(fetch_task_by_seq(tx, task.seq)?.expect("released row exists"))
 }
 
@@ -1134,6 +1274,7 @@ fn claim_in_tx(
     on_conflict: OnConflict,
     clearance: Clearance,
     capabilities: &[String],
+    gate: Option<&dyn Gate>,
 ) -> Result<Claim> {
     let id = task_id_for_seq(tx, seq)?;
 
@@ -1167,7 +1308,7 @@ fn claim_in_tx(
     if let Some(recusal) = recusal::bars_in(tx, &id, actor)? {
         return Err(Error::Recused {
             seq,
-            recusal,
+            recusal: Box::new(recusal),
             actor: actor.to_string(),
         });
     }
@@ -1179,6 +1320,13 @@ fn claim_in_tx(
             required: missing,
             available: capabilities.to_vec(),
         });
+    }
+    // Last, so every refusal core can give is given first, and in the same
+    // transaction as the compare-and-set below: a gate cannot be raced.
+    if let Some(gate) = gate {
+        let task = fetch_task_by_seq(tx, seq)?.ok_or(Error::TaskNotFound { seq })?;
+        gate.may_claim(tx, &task, actor)
+            .map_err(|reason| Error::Gated { seq, reason })?;
     }
 
     let changed = tx.execute(
@@ -1196,13 +1344,15 @@ fn claim_in_tx(
             lease_expires_at: task.lease_expires_at,
         });
     }
-    insert_event(
+    insert_move(
         tx,
         &id,
         now,
         actor,
         EventKind::Claimed,
         &format!("lease until {expires}"),
+        Status::Open.as_str(),
+        Status::Claimed,
     )?;
 
     // Declared after the claim lands, so the overlap check sees this task as
@@ -1223,6 +1373,7 @@ fn claim_in_tx(
     // one moment it is guaranteed to be listening.
     let ground = deps::ground_for(tx, &id)?;
     let questions = questions::history_for_id(tx, &id)?;
+    let attempts = super::attempts::for_id(tx, &id)?;
 
     let task = fetch_task_by_seq(tx, seq)?.expect("claimed row exists");
     Ok(Claim {
@@ -1232,6 +1383,7 @@ fn claim_in_tx(
         conflicts,
         ground,
         questions,
+        attempts,
     })
 }
 
@@ -1250,12 +1402,28 @@ pub(crate) fn insert_event(
     kind: EventKind,
     detail: &str,
 ) -> Result<()> {
-    tx.execute(
-        "INSERT INTO task_events (id, task_id, at, actor, kind, detail)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![new_id(), task_id, at, actor, kind.as_str(), detail],
-    )?;
-    Ok(())
+    super::audit::append(tx, task_id, at, actor, kind, detail, Default::default())
+}
+
+/// [`insert_event`] for an event that moved the task between statuses, so the
+/// audit can say where from and where to without replaying anything.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_move(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    at: &str,
+    actor: &str,
+    kind: EventKind,
+    detail: &str,
+    from: &str,
+    to: Status,
+) -> Result<()> {
+    let moved = super::audit::Move {
+        from,
+        to: to.as_str(),
+        evidence: "",
+    };
+    super::audit::append(tx, task_id, at, actor, kind, detail, moved)
 }
 
 fn task_id_for_seq(conn: &Connection, seq: i64) -> Result<String> {
@@ -1280,7 +1448,7 @@ fn require_holder(conn: &Connection, seq: i64, actor: &str) -> Result<Task> {
     Ok(task)
 }
 
-fn fetch_task_by_seq(conn: &Connection, seq: i64) -> rusqlite::Result<Option<Task>> {
+pub(crate) fn fetch_task_by_seq(conn: &Connection, seq: i64) -> rusqlite::Result<Option<Task>> {
     conn.query_row(
         &format!("SELECT {TASK_COLUMNS} FROM tasks WHERE seq = ?1"),
         [seq],

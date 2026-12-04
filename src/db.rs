@@ -297,6 +297,106 @@ CREATE TABLE project_recess (
   at      TEXT NOT NULL
 );
 "#,
+    // 13 — the audit: every event says which model and role acted, which
+    //      state it moved the task between and on what evidence; the trail
+    //      becomes append-only by construction rather than by convention; and
+    //      a merge is a fact the queue can hold.
+    r#"
+ALTER TABLE task_events ADD COLUMN model      TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_events ADD COLUMN role       TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_events ADD COLUMN from_state TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_events ADD COLUMN to_state   TEXT NOT NULL DEFAULT '';
+-- JSON when present: whatever the actor offered to justify the move.
+ALTER TABLE task_events ADD COLUMN evidence   TEXT NOT NULL DEFAULT '';
+
+-- What an actor string was running as. Written once per session, the first
+-- time it acts with a model or role to declare; events are stamped from it.
+CREATE TABLE agent_sessions (
+  actor      TEXT PRIMARY KEY,
+  model      TEXT NOT NULL DEFAULT '',
+  role       TEXT NOT NULL DEFAULT '',
+  first_seen TEXT NOT NULL
+);
+
+CREATE TABLE task_merges (
+  id       TEXT PRIMARY KEY,
+  task_id  TEXT NOT NULL REFERENCES tasks(id),
+  actor    TEXT NOT NULL,
+  model    TEXT NOT NULL DEFAULT '',
+  -- A commit SHA or a PR URL: what says the work is in.
+  evidence TEXT NOT NULL,
+  at       TEXT NOT NULL
+);
+
+CREATE INDEX idx_task_merges_task ON task_merges(task_id);
+
+CREATE TRIGGER task_events_no_update BEFORE UPDATE ON task_events
+BEGIN SELECT RAISE(ABORT, 'task_events is append-only'); END;
+CREATE TRIGGER task_events_no_delete BEFORE DELETE ON task_events
+BEGIN SELECT RAISE(ABORT, 'task_events is append-only'); END;
+CREATE TRIGGER task_merges_no_update BEFORE UPDATE ON task_merges
+BEGIN SELECT RAISE(ABORT, 'task_merges is append-only'); END;
+CREATE TRIGGER task_merges_no_delete BEFORE DELETE ON task_merges
+BEGIN SELECT RAISE(ABORT, 'task_merges is append-only'); END;
+CREATE TRIGGER agent_sessions_no_update BEFORE UPDATE ON agent_sessions
+BEGIN SELECT RAISE(ABORT, 'agent_sessions is written once per session'); END;
+"#,
+    // 14 — attempts: every time a task's work was rejected, by whom, and what
+    //      the gate said. Backfilled from the verdicts that sent work back
+    //      before this table existed, so no history is lost to the upgrade.
+    r#"
+CREATE TABLE task_attempts (
+  id       TEXT PRIMARY KEY,
+  task_id  TEXT NOT NULL REFERENCES tasks(id),
+  -- 1-based per task, in the order the rejections landed.
+  n        INTEGER NOT NULL,
+  -- Whose work was rejected, and what it ran.
+  holder   TEXT NOT NULL DEFAULT '',
+  model    TEXT NOT NULL DEFAULT '',
+  outcome  TEXT NOT NULL
+           CHECK (outcome IN ('sent_back','ci_failed','failed','human_rejected')),
+  -- Who rejected it: a review's seq, `CI`, or the holder itself.
+  source   TEXT NOT NULL DEFAULT '',
+  actor    TEXT NOT NULL,
+  -- What the gate said: findings, test output, the failure reason.
+  output   TEXT NOT NULL DEFAULT '',
+  at       TEXT NOT NULL,
+  UNIQUE (task_id, n)
+);
+
+CREATE INDEX idx_task_attempts_task ON task_attempts(task_id, n);
+
+CREATE TRIGGER task_attempts_no_update BEFORE UPDATE ON task_attempts
+BEGIN SELECT RAISE(ABORT, 'task_attempts is append-only'); END;
+CREATE TRIGGER task_attempts_no_delete BEFORE DELETE ON task_attempts
+BEGIN SELECT RAISE(ABORT, 'task_attempts is append-only'); END;
+
+INSERT INTO task_attempts (id, task_id, n, holder, outcome, source, actor, output, at)
+SELECT v.id,
+       v.task_id,
+       ROW_NUMBER() OVER (PARTITION BY v.task_id ORDER BY v.at, v.rowid),
+       v.worker,
+       'sent_back',
+       'review ' || r.seq,
+       v.reviewer,
+       COALESCE(r.result, ''),
+       v.at
+FROM task_verdicts v JOIN tasks r ON r.id = v.review_id
+WHERE v.verdict = 'sent_back';
+"#,
+    // 15 — links: where a task's work lives — its branch, its worktree, its
+    //      pull request. Current state only; every change also lands on the
+    //      append-only trail as a `linked` event, so the history is kept there.
+    r#"
+CREATE TABLE task_links (
+  task_id    TEXT PRIMARY KEY REFERENCES tasks(id),
+  branch     TEXT NOT NULL DEFAULT '',
+  worktree   TEXT NOT NULL DEFAULT '',
+  pr_url     TEXT NOT NULL DEFAULT '',
+  updated_by TEXT NOT NULL,
+  at         TEXT NOT NULL
+);
+"#,
 ];
 
 /// An open connection to the hird database.
@@ -419,6 +519,26 @@ impl Db {
     /// Projects the human has stood down, and the standing down of them.
     pub fn recesses(&self) -> Recesses<'_> {
         Recesses::new(&self.conn)
+    }
+
+    /// Every rejected attempt at a task.
+    pub fn attempts(&self) -> crate::repo::Attempts<'_> {
+        crate::repo::Attempts::new(&self.conn)
+    }
+
+    /// Where each task's work lives: branch, worktree, pull request.
+    pub fn links(&self) -> crate::repo::Links<'_> {
+        crate::repo::Links::new(&self.conn)
+    }
+
+    /// The primitives a policy layer composes its transitions from.
+    pub fn moves(&self) -> crate::repo::moves::Moves<'_> {
+        crate::repo::moves::Moves::new(&self.conn)
+    }
+
+    /// The trail read as a record of transitions, and what sessions run as.
+    pub fn audit(&self) -> crate::repo::Audit<'_> {
+        crate::repo::Audit::new(&self.conn)
     }
 
     /// What reviews concluded, and what the queue did about it.

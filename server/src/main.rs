@@ -24,7 +24,9 @@
 //! on the token, and a request without a known one is refused before any of
 //! the queue is touched.
 
+mod factory;
 mod roster;
+mod watch;
 
 #[cfg(test)]
 mod tests;
@@ -42,14 +44,16 @@ use hird::config::{self, Config};
 use hird::identity::AgentId;
 use hird::mcp::{HirdMcp, Session, Shared};
 use hird::Db;
+use hird_factory::{FactoryGate, Policy};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::StreamableHttpService;
 use tower_service::Service;
 
+use crate::factory::{FactoryMcp, Membership};
 use crate::roster::Roster;
 
 /// One MCP endpoint, already bound to one person.
-type Endpoint = StreamableHttpService<HirdMcp, LocalSessionManager>;
+type Endpoint = StreamableHttpService<FactoryMcp, LocalSessionManager>;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -78,10 +82,25 @@ struct Cli {
     db: Option<PathBuf>,
 }
 
-/// Everything the HTTP layer needs: one endpoint per token.
+/// One roster entry's way in, by lifecycle.
+///
+/// A client that handshakes with `initialize` gets a protocol session, and
+/// each such session is its own agent with its own suffix, as a local `hird
+/// mcp` process is. A 2026-07-28 client has no protocol session: rmcp serves
+/// each of its requests on a fresh service. Minting a fresh suffix per request
+/// would make every call a different agent, unable to update a task it had
+/// just claimed. So stateless requests on one token share one session, whose
+/// suffix is minted once, when the server starts.
+#[derive(Clone)]
+struct Door {
+    sessions: Endpoint,
+    stateless: Endpoint,
+}
+
+/// Everything the HTTP layer needs: one door per token.
 #[derive(Clone)]
 struct Fleet {
-    endpoints: Arc<BTreeMap<String, Endpoint>>,
+    endpoints: Arc<BTreeMap<String, Door>>,
 }
 
 impl Fleet {
@@ -92,32 +111,82 @@ impl Fleet {
     /// the local binary gets from having one process per session.
     fn assemble(roster: &Roster, shared: Arc<Shared>, config: &Config) -> anyhow::Result<Fleet> {
         let mut endpoints = BTreeMap::new();
+        let policy = roster.factory().cloned().map(Arc::new);
         for (token, worker) in roster.entries() {
-            let shared = shared.clone();
-            let config = config.clone();
-            let worker = worker.clone();
-            let service = StreamableHttpService::new(
-                move || {
-                    let agent = AgentId::fresh(worker.harness.clone().unwrap_or_default())
-                        .acting_for(worker.identity.clone());
-                    let session = Session::new(
-                        agent,
-                        worker.project.clone(),
-                        worker.capabilities.clone(),
-                        &config,
-                    )
-                    .map_err(std::io::Error::other)?;
-                    Ok(HirdMcp::connect(shared.clone(), session))
-                },
-                Arc::new(LocalSessionManager::default()),
-                Default::default(),
-            );
-            endpoints.insert(token.clone(), service);
+            let endpoint = |suffix: Option<String>| {
+                let (policy, shared) = (policy.clone(), shared.clone());
+                let (config, worker) = (config.clone(), worker.clone());
+                StreamableHttpService::new(
+                    move || {
+                        connect(
+                            &worker,
+                            policy.clone(),
+                            shared.clone(),
+                            &config,
+                            suffix.as_deref(),
+                        )
+                        .map_err(std::io::Error::other)
+                    },
+                    Arc::new(LocalSessionManager::default()),
+                    Default::default(),
+                )
+            };
+            // One suffix for this token's stateless session, for as long as
+            // this process serves it: the same lifetime a local session has.
+            let suffix = AgentId::fresh("").session().to_string();
+            let door = Door {
+                sessions: endpoint(None),
+                stateless: endpoint(Some(suffix)),
+            };
+            endpoints.insert(token.clone(), door);
         }
         Ok(Fleet {
             endpoints: Arc::new(endpoints),
         })
     }
+}
+
+/// One connection for `worker`: its identity, and — in a factory — its roles,
+/// stamped on everything it does and enforced on every claim and finish.
+/// `suffix` names the session when it outlives a connection (the stateless
+/// one); otherwise each connection mints its own.
+fn connect(
+    worker: &roster::Worker,
+    policy: Option<Arc<Policy>>,
+    shared: Arc<Shared>,
+    config: &Config,
+    suffix: Option<&str>,
+) -> hird::Result<FactoryMcp> {
+    let harness = worker.harness.clone().unwrap_or_default();
+    let agent = match suffix {
+        Some(suffix) => AgentId::new(harness, suffix),
+        None => AgentId::fresh(harness),
+    }
+    .acting_for(worker.identity.clone())
+    .running(worker.model.clone().unwrap_or_default());
+    let session = Session::new(
+        agent,
+        worker.project.clone(),
+        worker.capabilities.clone(),
+        config,
+    )?;
+    let Some(policy) = policy else {
+        return Ok(FactoryMcp::new(HirdMcp::connect(shared, session), None));
+    };
+    // Every worker in a factory gets a gate, roles or none: a token with no
+    // role may read the board and do nothing else.
+    let gate = FactoryGate::new(worker.roles.clone(), (*policy).clone());
+    let session = session
+        .with_role(worker.roles.to_string())
+        .with_gate(Arc::new(gate));
+    let member = Membership {
+        policy,
+        roles: worker.roles.clone(),
+    };
+    Ok(FactoryMcp::new(
+        HirdMcp::connect(shared, session),
+        Some(member),
+    ))
 }
 
 /// The bearer token a request presents, if it presents one properly.
@@ -132,13 +201,29 @@ fn bearer(request: &Request<Body>) -> Option<&str> {
         .filter(|token| !token.is_empty())
 }
 
+/// Whether a request is a 2026-07-28 one, which has no protocol session.
+///
+/// The protocol requires such a request to name its version in the
+/// `MCP-Protocol-Version` header, and versions are dates, so they compare as
+/// strings. A request carrying a session id belongs to a session whatever it
+/// says. Getting this wrong costs nothing unsafe: both endpoints serve both
+/// lifecycles, and they differ only in how long the agent's suffix lasts.
+fn is_stateless(request: &Request<Body>) -> bool {
+    let headers = request.headers();
+    !headers.contains_key("mcp-session-id")
+        && headers
+            .get("mcp-protocol-version")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim() >= "2026-07-28")
+}
+
 /// Route a request to the endpoint its token names.
 ///
 /// A request with no token, or one the roster does not know, is refused here —
 /// before the database is opened, before a session exists, and with the same
 /// answer either way, so the response does not say which tokens are real.
 async fn route(State(fleet): State<Fleet>, request: Request<Body>) -> Response {
-    let Some(endpoint) = bearer(&request).and_then(|token| fleet.endpoints.get(token)) else {
+    let Some(door) = bearer(&request).and_then(|token| fleet.endpoints.get(token)) else {
         return (
             StatusCode::UNAUTHORIZED,
             [(
@@ -149,7 +234,11 @@ async fn route(State(fleet): State<Fleet>, request: Request<Body>) -> Response {
         )
             .into_response();
     };
-    let mut endpoint = endpoint.clone();
+    let mut endpoint = if is_stateless(&request) {
+        door.stateless.clone()
+    } else {
+        door.sessions.clone()
+    };
     match endpoint.call(request).await {
         Ok(response) => response.into_response(),
         Err(never) => match never {},
@@ -163,11 +252,12 @@ async fn main() -> anyhow::Result<()> {
     let config = Config::load_default()?;
     let db_path = config::resolve_db_path(cli.db.as_deref());
     let shared = Arc::new(Shared::new(Db::open(&db_path)?, config.clone()));
-    let fleet = Fleet::assemble(&roster, shared, &config)?;
+    let fleet = Fleet::assemble(&roster, shared.clone(), &config)?;
 
     let app = axum::Router::new()
         .fallback(axum::routing::any(route))
-        .with_state(fleet);
+        .with_state(fleet)
+        .merge(watch::Watch::new(&roster, shared).router());
     let listener = tokio::net::TcpListener::bind((cli.bind.as_str(), cli.port)).await?;
     let addr = listener.local_addr()?;
     println!(
@@ -175,6 +265,13 @@ async fn main() -> anyhow::Result<()> {
         roster.len()
     );
     println!("database: {}", db_path.display());
+    println!("watch:    http://{addr}/watch  (read-only; asks for a roster token)");
+    if let Some(policy) = roster.factory() {
+        println!(
+            "factory: on (max_attempts {}, CI to merge {}, CI before review {})",
+            policy.max_attempts, policy.require_ci_to_merge, policy.require_ci_before_review
+        );
+    }
     if config.witness {
         println!(
             "note: the witness is on, and it reads this host's working tree — \

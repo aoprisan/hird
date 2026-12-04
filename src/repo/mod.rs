@@ -3,11 +3,15 @@
 //! The MCP, CLI and TUI layers call these methods and never write SQL of their
 //! own — see the quality bar in DESIGN.md §11.
 
+pub mod attempts;
+mod audit;
 mod bookmark;
 mod deps;
 mod events;
 pub(crate) mod footing;
+mod links;
 mod memory;
+pub mod moves;
 mod plan;
 mod questions;
 mod recall;
@@ -19,10 +23,13 @@ mod tasks;
 mod verdict;
 mod witness;
 
+pub use attempts::{Attempts, Outcome};
+pub use audit::{Audit, AuditEntry, Move, Stamp, TrailEntry};
 pub use bookmark::Bookmarks;
 pub use deps::{dispatch_waves, Claimable, Deps};
 pub use events::{Events, FeedEvent, FeedFilter, ReplayedTask};
 pub use footing::Footings;
+pub use links::{LinkChange, Links};
 pub use memory::{Memory, MemoryQuery, NewAssertion, Recorded};
 pub use plan::{Applied, Drift, Placed, Plans};
 pub use questions::Questions;
@@ -53,7 +60,7 @@ pub(crate) fn new_id() -> String {
 /// `busy_timeout` instead of deadlocking on a deferred read-to-write upgrade
 /// (which SQLite fails without retrying). One function so that posture is
 /// stated once and no repository can quietly open a weaker one.
-pub(crate) fn immediate_tx(
+pub fn immediate_tx(
     conn: &rusqlite::Connection,
 ) -> crate::error::Result<rusqlite::Transaction<'_>> {
     Ok(rusqlite::Transaction::new_unchecked(
