@@ -27,6 +27,7 @@
 mod factory;
 mod quickstart;
 mod roster;
+mod tour;
 mod watch;
 
 #[cfg(test)]
@@ -67,8 +68,8 @@ type Endpoint = StreamableHttpService<FactoryMcp, LocalSessionManager>;
                   one SQLite file.\n\n\
                   Terminate TLS in front of this: it speaks plain HTTP, and a bearer \
                   token on an unencrypted connection is a token you have given away.\n\n\
-                  New here? `hird-server quickstart` sets up a software factory to try, \
-                  tells you what to do with it, and serves it.",
+                  New here? `hird-server quickstart --tour` sets up a software factory to \
+                  try, walks you through a sample step by step, and serves it.",
     subcommand_negates_reqs = true
 )]
 struct Cli {
@@ -126,8 +127,13 @@ struct QuickstartArgs {
     #[arg(long, default_value_t = 7474)]
     port: u16,
     /// Set up and print the guide, but do not start serving.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "tour")]
     no_serve: bool,
+    /// Before handing over, walk through the sample step by step: task #1
+    /// played from ready to merged by the crew, pausing after each gate to
+    /// say what happened and why. #2 and #3 are left for your own agents.
+    #[arg(long)]
+    tour: bool,
 }
 
 /// One roster entry's way in, by lifecycle.
@@ -311,13 +317,15 @@ async fn main() -> anyhow::Result<()> {
 /// Set a factory up (or find it), say what to do with it, and serve it.
 async fn quickstart(args: QuickstartArgs) -> anyhow::Result<()> {
     let ready = quickstart::prepare(&quickstart::Options {
-        dir: args.dir,
+        dir: args.dir.clone(),
         harnesses: args.harnesses,
         project: args.project,
         bind: args.bind.clone(),
         port: args.port,
     })?;
-    println!("{}", ready.guide);
+    if !args.tour {
+        println!("{}", ready.guide);
+    }
     if args.no_serve {
         let roster = ready.roster.display();
         println!(
@@ -332,8 +340,64 @@ async fn quickstart(args: QuickstartArgs) -> anyhow::Result<()> {
     // The server reads no one's working tree: the agents may be anywhere.
     let mut config = Config::load_default()?;
     config.witness = false;
+    if !args.tour {
+        println!("Serving. Leave this running; Ctrl-C stops it.\n");
+        return serve(&roster, &ready.db, config, &args.bind, args.port).await;
+    }
+
+    let shared = Arc::new(Shared::new(Db::open(&ready.db)?, config.clone()));
+    let app = router(&roster, shared, &config)?;
+    let Some(playground) = ready.playground.clone() else {
+        anyhow::bail!(
+            "the tour plays the sample release, which only a playground has: \
+             drop --project, or pass a --dir of its own"
+        );
+    };
+    // The directory as it was named, so the commands shown are ones to type.
+    let dir = if args.dir.is_relative() && !args.dir.starts_with(".") {
+        PathBuf::from(".").join(&args.dir)
+    } else {
+        args.dir.clone()
+    };
+    let tour = tour::Tour {
+        app: app.clone(),
+        host: format!("{}:{}", args.bind, args.port),
+        crew: &ready.crew,
+        dir: &dir,
+        playground,
+        pause: true,
+    };
+    let fresh = tour.can_start().await?;
+    let listener = listen(&roster, &ready.db, &config, &args.bind, args.port).await?;
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await
+    });
+    if fresh {
+        tokio::select! {
+            played = tour.run() => played?,
+            _ = tokio::signal::ctrl_c() => {
+                // A pause is a blocking read of stdin, which the runtime would
+                // wait for on the way out. Every move is already committed.
+                println!();
+                std::process::exit(0);
+            }
+        }
+    } else {
+        println!(
+            "\nThe tour starts from a fresh sample, and #1 in {} has moved on already. \
+             For the tour again: hird-server quickstart --tour --dir <a new directory>\n\n\
+             What to do with this factory is in {}/GUIDE.md.\n",
+            dir.display(),
+            dir.display()
+        );
+    }
     println!("Serving. Leave this running; Ctrl-C stops it.\n");
-    serve(&roster, &ready.db, config, &args.bind, args.port).await
+    server.await??;
+    Ok(())
 }
 
 async fn serve(
@@ -344,12 +408,33 @@ async fn serve(
     port: u16,
 ) -> anyhow::Result<()> {
     let shared = Arc::new(Shared::new(Db::open(db_path)?, config.clone()));
-    let fleet = Fleet::assemble(roster, shared.clone(), &config)?;
+    let app = router(roster, shared, &config)?;
+    let listener = listen(roster, db_path, &config, bind, port).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    Ok(())
+}
 
-    let app = axum::Router::new()
+/// Every route the server answers: MCP by token, and the floor.
+fn router(roster: &Roster, shared: Arc<Shared>, config: &Config) -> anyhow::Result<axum::Router> {
+    let fleet = Fleet::assemble(roster, shared.clone(), config)?;
+    Ok(axum::Router::new()
         .fallback(axum::routing::any(route))
         .with_state(fleet)
-        .merge(watch::Watch::new(roster, shared).router());
+        .merge(watch::Watch::new(roster, shared).router()))
+}
+
+/// Bind the port and say what is being served there.
+async fn listen(
+    roster: &Roster,
+    db_path: &std::path::Path,
+    config: &Config,
+    bind: &str,
+    port: u16,
+) -> anyhow::Result<tokio::net::TcpListener> {
     let listener = tokio::net::TcpListener::bind((bind, port)).await?;
     let addr = listener.local_addr()?;
     println!(
@@ -370,10 +455,5 @@ async fn serve(
              nobody's checkout. Set `witness = false` for a shared queue."
         );
     }
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
-    Ok(())
+    Ok(listener)
 }

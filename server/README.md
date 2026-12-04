@@ -34,12 +34,15 @@ harness = "claude-code"
 through it:
 
 ```sh
-hird-server quickstart
+hird-server quickstart --tour
 ```
 
 It writes a roster with fresh tokens, a connection snippet per agent harness,
 `ci` and `human` helper scripts, and a playground with a sample release
-already filed, prints a step-by-step guide, and serves.
+already filed. The tour then plays the sample's first task from ready to
+merged, one gate at a time, pausing to say what happened and why, before it
+hands the rest to your own agents and serves. Without `--tour` it prints the
+guide and serves straight away.
 
 Give the workers `roles` and a `[factory]` table and it becomes the backbone
 of a software factory: builders build, reviewers who held none of the work

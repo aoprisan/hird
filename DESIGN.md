@@ -2562,6 +2562,18 @@ do next:
   running the tests.
 - **The guide** is printed, saved as `GUIDE.md`, and then the server runs
   as `hird-server --roster` would, with the witness off.
+- **The tour** (`--tour`) replaces the printed guide with a walk through the
+  sample. It plays task #1 from ready to merged as the crew would, pausing
+  after each step: the claim, a refused dependency, a recused review, a
+  failing CI run handed to the rebuild, the other harness's review, and two
+  refused merges before the real one. Every move is a real stateless tool
+  call with that member's roster token, routed in process through the same
+  router the listener serves, so each refusal shown is the server's own and
+  the `/watch` floor moves while the tour plays. The tour writes and commits
+  real files in the playground, so merge evidence is a real commit. It stops
+  at #1 on purpose: #2 and #3 are what the person's own agents do next. It
+  runs only on an untouched sample. A second run on the same directory says
+  so and serves.
 
 The directory is the state. A second run reads the roster back instead of
 writing one, so tokens already pasted into a harness keep working, and it

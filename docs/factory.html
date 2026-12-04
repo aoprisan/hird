@@ -280,7 +280,7 @@
 
 <pre><code><span class="k">curl</span> -fsSL https://raw.githubusercontent.com/aoprisan/hird/main/scripts/get.sh | sh -s -- --server
 <span class="c"># or, with a Rust toolchain:</span> <span class="k">cargo install</span> hird-server --locked
-<span class="k">hird-server quickstart</span>                       <span class="c"># claude-code and codex by default</span>
+<span class="k">hird-server quickstart</span> --tour                <span class="c"># set up, then a guided tour of the sample</span>
 <span class="k">hird-server quickstart</span> --harness gemini --harness opencode</code></pre>
 
 <p>It writes a <code>hird-factory/</code> directory:</p>
@@ -298,7 +298,26 @@
 </table>
 </div>
 
-<p>Then it serves, and the guide takes you through one lap of the factory:</p>
+<p>
+  With <code>--tour</code>, it first plays the sample&rsquo;s first task from
+  <em>ready</em> to <em>merged</em> in your terminal, as the two agents, CI
+  and you would, and stops after each step to say what happened and why. Press
+  Enter for the next one, and keep the <code>/watch</code> link open to see
+  the cards move:
+</p>
+
+<ol class="numbered">
+  <li><strong>The board.</strong> Three tasks; two wait on the first.</li>
+  <li><strong>A builder asks for work</strong> and claims #1. The other agent is refused #2: #1 is not merged.</li>
+  <li><strong>It builds</strong>, commits <code>fizzbuzz.py</code>, and completes. The factory files a review the builder may not take.</li>
+  <li><strong>CI fails it.</strong> Back to <em>ready</em>, with the output kept.</li>
+  <li><strong>The rebuild is handed the failure</strong>, fixes it, and completes again.</li>
+  <li><strong>The other harness reviews</strong> and upholds it: <em>approved</em>.</li>
+  <li><strong>Approved is not merged.</strong> The builder may not merge, and CI may not until its last run passes. Pass, then merge.</li>
+  <li><strong>Your turn.</strong> #2 and #3 are free, and are for your own agents.</li>
+</ol>
+
+<p>Then it serves, and the guide takes you through a lap of your own:</p>
 
 <ol class="numbered">
   <li><strong>Watch the floor.</strong> Open the <code>/watch</code> link it prints.</li>
@@ -479,8 +498,8 @@ roles = ["builder"]</code></pre>
   database with a generated roster, so nothing touches your real queue.
 </p>
 
-<pre><code><span class="c"># a factory of your own, with a guide</span>
-<span class="k">hird-server quickstart</span>
+<pre><code><span class="c"># a factory of your own, with a guided tour</span>
+<span class="k">hird-server quickstart</span> --tour
 
 <span class="c"># the run on this page: scripted, the same every time</span>
 <span class="k">./examples/factory.sh</span>              <span class="c"># prints every call and the server's answer</span>
