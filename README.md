@@ -82,11 +82,13 @@ a checkout:
 
 ```sh
 ./scripts/install.sh --install-skill
+./scripts/install.sh --server --install-skill   # hird-server too
 ```
 
 builds the release binary, copies that standalone snapshot to
-`~/.local/bin/hird`, then removes the release build artifacts. Re-run the
-script after upgrading the source.
+`~/.local/bin/hird`, then removes the release build artifacts. With
+`--server` it also builds `hird-server` and installs it beside `hird`. Re-run
+the script after upgrading the source.
 
 Whichever way it arrived, `--install-skill` installs the bundled,
 agent-portable skill for Codex and OpenCode (`~/.agents/skills/hird`), Claude
