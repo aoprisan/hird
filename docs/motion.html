@@ -110,7 +110,8 @@
     box-shadow: 0 2px 0 color-mix(in srgb, var(--h) 25%, transparent);
   }
   .agent .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--h); flex: none; }
-  .agent small { margin-left: auto; color: var(--ink-faint); font-size: 10.5px; }
+  .agent b { flex: none; }
+  .agent small { margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--ink-faint); font-size: 10.5px; }
   .agent.big { font-size: 14px; padding: 10px 12px; justify-content: center; }
   .agent.dead { border-style: dashed; filter: grayscale(1); opacity: 0.6; }
   .agent.dead .dot { background: transparent; border: 1.5px solid var(--ink-faint); }
@@ -831,7 +832,7 @@
 
   // The swarm: an endless board with four agents pulling from it.
   SCRIPTS.hero = async function ($) {
-    var B = $.board(["open", "claimed", "in_progress", "done"], { x: 16, y: 14, w: 590, h: 392, step: 60 });
+    var B = $.board(["open", "claimed", "in_progress", "done"], { x: 16, y: 14, w: 580, h: 392, step: 60 });
     var titles = ["Port the config loader", "Write the loader tests", "Design the storage schema",
       "Add the migrations", "Wire the export command", "Fix the renderer flicker", "Document the CLI",
       "Split the repo layer", "Audit error messages", "Bench the claim path", "Add --json to ls",
@@ -850,7 +851,7 @@
       $.ev("#" + seq, "filed", "you", c.querySelector(".t").textContent.replace(/^#\d+ /, ""));
     };
     var agents = [["claude-code:af31", "claude"], ["codex:9f2c", "codex"], ["copilot:7b10", "copilot"], ["gemini:c41e", "gemini"]];
-    var els = agents.map(function (a, i) { return $.agent(a[0], a[1], 624, 36 + i * 94, "idle", 162); });
+    var els = agents.map(function (a, i) { return $.agent(a[0], a[1], 604, 36 + i * 94, "idle", 190); });
     $.say("Four agents in four harnesses share one queue. Each one asks for work and gets the next task it can actually do.");
     for (var i = 0; i < 5; i++) { file(); await $.sleep(180); }
 
@@ -1313,9 +1314,9 @@
 
   // A question stops the churn.
   SCRIPTS.question = async function ($) {
-    var A = $.agent("codex:9f2c", "codex", 20, 40, "#42", 170);
-    var Bq = $.agent("claude-code:af31", "claude", 20, 170, "", 170);
-    var C = $.agent("copilot:7b10", "copilot", 20, 300, "asleep", 170);
+    var A = $.agent("codex:9f2c", "codex", 20, 40, "#42", 186);
+    var Bq = $.agent("claude-code:af31", "claude", 20, 170, "", 186);
+    var C = $.agent("copilot:7b10", "copilot", 20, 300, "asleep", 186);
     $.cls(C, "sleep");
     var you = $.agent("you", "human", 620, 300, "the human", 160);
     var hook = $.add("box", '<h5>dispatch_hook</h5><div class="code">./wake-an-agent.sh</div>', 600, 40, { w: 180 });
