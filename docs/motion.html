@@ -1,0 +1,1751 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>hird — in motion</title>
+<meta name="description" content="Animated walkthroughs of hird: the local queue, the software factory and hird-server, one process at a time — claims, leases, collisions, recall, reviews, gates, tokens and races.">
+<link rel="stylesheet" href="style.css">
+<style>
+  :root {
+    --claude: #c4643f; --codex: #2f6fd1; --copilot: #7b4fd0; --gemini: #178a6c;
+    --human: #a33f6b; --ci: #5b6470;
+  }
+  :root[data-theme="dark"] {
+    --claude: #e7895f; --codex: #6fa3ef; --copilot: #a98af0; --gemini: #4cc29f;
+    --human: #e083ab; --ci: #a4adb8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --claude: #e7895f; --codex: #6fa3ef; --copilot: #a98af0; --gemini: #4cc29f;
+      --human: #e083ab; --ci: #a4adb8;
+    }
+  }
+
+  /* -------------------------------------------------------------- toolbar */
+  .toolbar {
+    position: sticky; top: 0; z-index: 5;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.9rem;
+    padding: 0.55rem 0.8rem; margin: 1.5rem 0 0;
+    background: var(--bg-raised); border: 1px solid var(--rule); border-radius: 10px;
+    font-size: 0.875rem; color: var(--ink-soft);
+  }
+  .toolbar .spacer { flex: 1 1 auto; }
+  .toolbar button, .scene header button {
+    font: inherit; font-size: 0.8125rem; color: var(--ink);
+    background: var(--bg-raised); border: 1px solid var(--rule); border-radius: 6px;
+    padding: 0.18rem 0.6rem; cursor: pointer;
+  }
+  .toolbar button:hover, .scene header button:hover { border-color: var(--accent); }
+  .toolbar button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--bg-raised); }
+  .legend { display: inline-flex; flex-wrap: wrap; gap: 0.35rem 0.7rem; font-family: var(--mono); font-size: 0.72rem; }
+  .legend span::before { content: ""; display: inline-block; width: 0.6rem; height: 0.6rem; border-radius: 50%; margin-right: 0.3rem; background: var(--h); vertical-align: -0.05rem; }
+
+  /* --------------------------------------------------------------- scenes */
+  .scene {
+    margin: 1.75rem 0 2.25rem; background: var(--bg-raised);
+    border: 1px solid var(--rule); border-radius: 12px; overflow: hidden;
+  }
+  .scene > header {
+    display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap;
+    padding: 0.55rem 0.8rem; background: var(--bg-sunken); border-bottom: 1px solid var(--rule);
+  }
+  .scene > header h3 { margin: 0; font-size: 1rem; }
+  .scene > header .spacer { flex: 1 1 auto; }
+  .tag {
+    font: 600 0.65rem/1 var(--mono); text-transform: uppercase; letter-spacing: 0.08em;
+    padding: 0.3rem 0.5rem; border-radius: 999px; color: var(--bg-raised); background: var(--accent);
+  }
+  .tag.factory { background: var(--green); }
+  .tag.server { background: var(--codex); }
+  .stage {
+    position: relative; aspect-ratio: 800 / 420; overflow: hidden;
+    background-color: var(--bg);
+    background-image: radial-gradient(var(--rule) 1px, transparent 1px);
+    background-size: 22px 22px;
+  }
+  .stage .play-over {
+    position: absolute; inset: 0; z-index: 50; display: flex; align-items: center; justify-content: center;
+    background: color-mix(in srgb, var(--bg) 55%, transparent); border: 0; cursor: pointer;
+    font: 600 1rem var(--sans); color: var(--ink);
+  }
+  .stage .play-over[hidden] { display: none; }
+  .stage .play-over span { background: var(--accent); color: var(--bg-raised); padding: 0.55rem 1.1rem; border-radius: 999px; }
+  .scene .cap {
+    margin: 0; padding: 0.7rem 0.95rem 0.3rem; min-height: 3.6em;
+    font-size: 0.95rem; line-height: 1.5; color: var(--ink);
+    border-top: 1px solid var(--rule);
+  }
+  .scene .trail {
+    margin: 0 0.95rem 0.7rem; padding: 0.4rem 0.6rem; height: 7.4em; overflow: hidden;
+    font: 0.72rem/1.55 var(--mono); color: var(--ink-faint);
+    background: var(--bg-sunken); border: 1px solid var(--rule); border-radius: 6px;
+    white-space: pre;
+  }
+  .scene .trail div:last-child { color: var(--ink); }
+  .scene .trail .k { color: var(--accent); }
+  .scene figcaption.blurb { padding: 0 0.95rem 0.85rem; font-size: 0.9rem; color: var(--ink-soft); }
+  .scene figcaption.blurb p:last-child { margin-bottom: 0; }
+
+  /* ---------------------------------------------------------------- world */
+  .world {
+    position: absolute; left: 0; top: 0; width: 800px; height: 420px;
+    transform-origin: 0 0; font-size: 13px; line-height: 1.3; color: var(--ink);
+  }
+  .world svg.wires { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
+  .wires .w { fill: none; stroke: var(--rule); stroke-width: 2; }
+  .wires .w.flow { stroke: var(--ink-faint); stroke-dasharray: 5 6; animation: flow 1.2s linear infinite; opacity: 0.6; }
+  .wires .w.hot { stroke: var(--red); stroke-width: 2.5; }
+  @keyframes flow { to { stroke-dashoffset: -22; } }
+  .o { position: absolute; left: 0; top: 0; transform-origin: center; }
+
+  .h-claude { --h: var(--claude); } .h-codex { --h: var(--codex); } .h-copilot { --h: var(--copilot); }
+  .h-gemini { --h: var(--gemini); } .h-human { --h: var(--human); } .h-ci { --h: var(--ci); }
+  .h-none { --h: var(--ink-faint); }
+
+  .agent {
+    display: flex; align-items: center; gap: 7px; padding: 7px 10px;
+    background: var(--bg-raised); border: 1.5px solid var(--h, var(--rule)); border-radius: 9px;
+    font-family: var(--mono); font-size: 12px; white-space: nowrap;
+    box-shadow: 0 2px 0 color-mix(in srgb, var(--h) 25%, transparent);
+  }
+  .agent .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--h); flex: none; }
+  .agent small { margin-left: auto; color: var(--ink-faint); font-size: 10.5px; }
+  .agent.big { font-size: 14px; padding: 10px 12px; justify-content: center; }
+  .agent.dead { border-style: dashed; filter: grayscale(1); opacity: 0.6; }
+  .agent.dead .dot { background: transparent; border: 1.5px solid var(--ink-faint); }
+  .agent.sleep small::after { content: " zz"; }
+
+  .card {
+    background: var(--bg-raised); border: 1px solid var(--rule); border-left: 4px solid var(--sc, var(--ink-faint));
+    border-radius: 6px; padding: 5px 8px; font-size: 11.5px; min-height: 44px;
+    box-shadow: 0 1px 2px rgba(0,0,0,0.06);
+  }
+  .card .t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .card .t b { font-family: var(--mono); color: var(--ink-soft); }
+  .card .m { display: flex; align-items: center; gap: 6px; margin-top: 3px; font-family: var(--mono); font-size: 10px; }
+  .card .st { font-style: normal; color: var(--sc, var(--ink-faint)); font-weight: 600; }
+  .card .who { color: var(--h, var(--ink-faint)); margin-left: auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .card .who:empty { display: none; }
+  .card .nt { font-size: 10px; color: var(--ink-soft); font-family: var(--mono); }
+  .card .nt:empty { display: none; }
+  .card .nt .warn { color: var(--yellow); } .card .nt .bad { color: var(--red); } .card .nt .ok { color: var(--green); }
+  .card.s-open { --sc: var(--ink-faint); }
+  .card.s-claimed, .card.s-built { --sc: var(--yellow); }
+  .card.s-in_progress, .card.s-in_review { --sc: var(--accent); }
+  .card.s-done, .card.s-merged, .card.s-approved { --sc: var(--green); }
+  .card.s-failed, .card.s-escalated { --sc: var(--red); }
+  .card.s-ready { --sc: var(--ink-faint); }
+  .card.blocked { border-style: dashed; border-left-style: solid; opacity: 0.62; }
+  .card.review { background: color-mix(in srgb, var(--accent) 7%, var(--bg-raised)); }
+  .card.big { font-size: 13px; padding: 8px 10px; }
+  .card.big .m { font-size: 11px; }
+  .card.big .nt { font-size: 11px; margin-top: 3px; }
+
+  .col {
+    border: 1px dashed var(--rule); border-radius: 9px; background: color-mix(in srgb, var(--bg-sunken) 60%, transparent);
+  }
+  .col > span {
+    display: block; padding: 6px 9px; font: 600 10.5px/1.2 var(--mono); text-transform: uppercase;
+    letter-spacing: 0.06em; color: var(--ink-faint);
+  }
+  .col.red { border-color: var(--red); } .col.red > span { color: var(--red); }
+
+  .box {
+    background: var(--bg-raised); border: 1.5px solid var(--rule); border-radius: 9px; padding: 8px 10px;
+    font-size: 12px;
+  }
+  .box h5 { margin: 0 0 4px; font: 600 10.5px/1.2 var(--mono); text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-faint); }
+  .box .code { font: 11px/1.45 var(--mono); color: var(--ink-soft); overflow-wrap: anywhere; }
+  .box .code b { color: var(--ink); }
+  .box.live { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 9%, var(--bg-raised)); }
+  .box.pass { border-color: var(--green); }
+  .box.stop { border-color: var(--red); background: color-mix(in srgb, var(--red) 9%, var(--bg-raised)); }
+  .box.dim { opacity: 0.45; }
+  .proc { font: 600 12px var(--mono); text-align: center; padding: 6px 0; border: 1.5px solid var(--ink-faint); border-radius: 7px; background: var(--bg-raised); }
+  .label { font: 11px/1.3 var(--mono); color: var(--ink-faint); white-space: nowrap; }
+  .label.big { font-size: 13px; color: var(--ink-soft); }
+  .ok { color: var(--green); } .bad { color: var(--red); } .warn { color: var(--yellow); }
+
+  .db svg { display: block; overflow: visible; }
+  .db .body { fill: var(--bg-raised); stroke: var(--ink-soft); stroke-width: 1.5; }
+  .db .top { fill: var(--bg-sunken); stroke: var(--ink-soft); stroke-width: 1.5; }
+  .db text { fill: var(--ink); font: 600 14px var(--mono); text-anchor: middle; }
+  .db text.sm { fill: var(--ink-faint); font-size: 11px; font-weight: 400; }
+
+  .pkt {
+    font: 600 10.5px/1 var(--mono); padding: 4px 8px; border-radius: 999px; white-space: nowrap;
+    color: #fff; background: var(--h, var(--accent)); box-shadow: 0 2px 6px rgba(0,0,0,0.18); z-index: 20;
+  }
+  .pkt.bad { background: var(--red); } .pkt.good { background: var(--green); }
+  .pkt.ghost { background: var(--bg-raised); color: var(--ink); border: 1px solid var(--rule); }
+
+  .bubble {
+    max-width: 260px; padding: 6px 9px; border-radius: 9px; z-index: 30;
+    background: var(--ink); color: var(--bg); font: 11px/1.4 var(--mono);
+    box-shadow: 0 4px 12px rgba(0,0,0,0.18);
+  }
+  .bubble.bad { background: var(--red); color: #fff; }
+  .bubble.good { background: var(--green); color: #fff; }
+  .bubble.soft { background: var(--bg-raised); color: var(--ink); border: 1px solid var(--rule); }
+  .bubble b { font-weight: 700; }
+
+  .stamp { z-index: 40; pointer-events: none; }
+  .stamp span {
+    display: block; transform: rotate(-8deg); padding: 4px 12px; border: 3px solid currentColor; border-radius: 6px;
+    font: 800 18px/1.1 var(--mono); letter-spacing: 0.06em; text-transform: uppercase; white-space: nowrap;
+    background: color-mix(in srgb, var(--bg-raised) 88%, transparent);
+  }
+  .stamp.bad { color: var(--red); } .stamp.good { color: var(--green); } .stamp.warn { color: var(--yellow); }
+
+  .lease { height: 10px; border-radius: 99px; background: var(--bg-sunken); border: 1px solid var(--rule); overflow: hidden; }
+  .lease i { display: block; height: 100%; width: 100%; background: var(--yellow); border-radius: 99px; }
+  .lease.low i { background: var(--red); }
+
+  .tree { font: 12px/1.9 var(--mono); }
+  .tree .f { display: flex; align-items: center; gap: 6px; padding: 0 8px; border-radius: 5px; position: relative; }
+  .tree .f.dir { color: var(--ink-faint); }
+  .tree .f i { width: 8px; height: 8px; border-radius: 50%; display: inline-block; opacity: 0; }
+  .tree .f i.on { opacity: 1; }
+  .tree .f i.a { background: var(--codex); } .tree .f i.b { background: var(--claude); }
+  .tree .f .tagr { margin-left: auto; font-size: 10px; }
+  .tree .f.hit { background: color-mix(in srgb, var(--red) 14%, transparent); }
+
+  .fact {
+    width: 230px; padding: 7px 9px; border-radius: 6px; font-size: 11.5px;
+    background: color-mix(in srgb, var(--yellow) 16%, var(--bg-raised)); border: 1px solid color-mix(in srgb, var(--yellow) 45%, var(--rule));
+  }
+  .fact .src { margin-top: 3px; font: 10px var(--mono); color: var(--ink-soft); }
+  .badge2 { font: 600 10px var(--mono); padding: 1px 6px; border-radius: 99px; border: 1px solid currentColor; }
+
+  .mini { font: 10.5px/1.6 var(--mono); }
+  .mini .r { display: flex; gap: 6px; white-space: nowrap; overflow: hidden; }
+  .mini .r .s { width: 74px; flex: none; }
+
+  .strike { text-decoration: line-through; text-decoration-color: var(--red); text-decoration-thickness: 2px; color: var(--ink-faint); }
+</style>
+</head>
+<body>
+
+<button id="theme" type="button" aria-label="Toggle colour theme">theme</button>
+
+<div class="shell">
+<nav class="toc" aria-label="Contents">
+  <a class="brand" href="#top">hird</a>
+  <p class="tagline">Every process in hird, animated. Scroll and watch the queue work.</p>
+  <details class="nav-body" open>
+  <summary>Contents</summary>
+  <ol>
+    <li><a href="#swarm">The swarm, live</a></li>
+    <li><a href="#local">hird — the local queue</a></li>
+    <li class="sub"><a href="#s-one-file">Every harness, one file</a></li>
+    <li class="sub"><a href="#s-queue">Nobody assigns anything</a></li>
+    <li class="sub"><a href="#s-race">The claim is atomic</a></li>
+    <li class="sub"><a href="#s-lease">Leases, not locks</a></li>
+    <li class="sub"><a href="#s-scope">Two agents, one file</a></li>
+    <li class="sub"><a href="#s-recall">Memory that knows its footing</a></li>
+    <li class="sub"><a href="#s-review">No agent reviews its own work</a></li>
+    <li class="sub"><a href="#s-question">A question stops the churn</a></li>
+    <li><a href="#factory">The software factory</a></li>
+    <li class="sub"><a href="#s-line">Ready to merged</a></li>
+    <li class="sub"><a href="#s-escalate">It asks, it never retries</a></li>
+    <li class="sub"><a href="#s-gate">The gate</a></li>
+    <li><a href="#server">hird-server</a></li>
+    <li class="sub"><a href="#s-request">A token becomes a person</a></li>
+    <li class="sub"><a href="#s-identity">A client may not name the person</a></li>
+    <li class="sub"><a href="#s-wire-race">Two machines, one winner</a></li>
+    <li><a href="#try">Run the real thing</a></li>
+  </ol>
+  <div class="away">
+    <a href="index.html">The usage guide &rarr;</a>
+    <a href="server.html">How the central queue works &rarr;</a>
+    <a href="factory.html">The software factory &rarr;</a>
+    <a href="swarm.html">How a swarm collaborates &rarr;</a>
+    <a href="https://github.com/aoprisan/hird">Source on GitHub &rarr;</a>
+  </div>
+  </details>
+</nav>
+
+<main id="top">
+
+<header class="hero">
+  <div class="badges">
+    <span class="badge">15 animated scenes</span>
+    <span class="badge">the local queue</span>
+    <span class="badge">the factory</span>
+    <span class="badge">hird-server</span>
+  </div>
+  <h1>hird, in motion</h1>
+  <p class="lede">
+    <code>hird</code> is one shared work queue and one shared memory for every
+    coding agent you run, whatever harness it is in. This page shows how it works
+    in short animations, one process each. Every scene follows the real
+    rules, so a card does what the queue would do with it and every refusal
+    is one the queue really makes.
+  </p>
+  <div class="cta">
+    <a class="primary" href="#swarm">Watch the swarm</a>
+    <a href="#factory">The factory</a>
+    <a href="#server">The server</a>
+    <a href="index.html">Read the guide</a>
+  </div>
+</header>
+
+<div class="toolbar" role="group" aria-label="Animation controls">
+  <span>speed</span>
+  <button type="button" data-speed="0.5">0.5×</button>
+  <button type="button" data-speed="1" aria-pressed="true">1×</button>
+  <button type="button" data-speed="2">2×</button>
+  <button type="button" id="pause-all">pause all</button>
+  <span class="spacer"></span>
+  <span class="legend">
+    <span class="h-claude">claude-code</span>
+    <span class="h-codex">codex</span>
+    <span class="h-copilot">copilot</span>
+    <span class="h-gemini">gemini</span>
+    <span class="h-ci">ci</span>
+    <span class="h-human">human</span>
+  </span>
+</div>
+
+<section id="swarm">
+<h2>The swarm, live</h2>
+<p>
+  Four agents in four harnesses, one queue, and nobody assigning anything.
+  A human keeps filing work, sometimes work that waits on other work.
+  Each agent asks <code>task_next</code>, gets handed something it can actually
+  do, and works it. This one never ends, and no two runs are the same.
+</p>
+<figure class="scene" id="s-hero" data-scene="hero" data-tag="local" data-title="Four harnesses, one board">
+  <figcaption class="blurb"><p>Dashed cards wait on unfinished work, and nobody is handed one until what it waits on is done.</p></figcaption>
+</figure>
+</section>
+
+<section id="local">
+<h2>hird — the local queue</h2>
+<p>
+  One binary, one SQLite file, no daemon. Each harness session runs its own
+  <code>hird mcp</code> process over stdio. The queue is the file, and all of
+  the guarantees below come from transactions against it.
+</p>
+
+<figure class="scene" id="s-one-file" data-scene="oneFile" data-tag="local" data-title="Every harness, one file">
+  <figcaption class="blurb"><p>The picture from the README, running: <code>hird register &lt;harness&gt;</code> writes each session's MCP entry, and <code>HIRD_HARNESS</code> is how they tell each other apart.</p></figcaption>
+</figure>
+
+<figure class="scene" id="s-queue" data-scene="queue" data-tag="local" data-title="Nobody assigns anything">
+  <figcaption class="blurb"><p>File a plan and say <em>work the queue</em> to every agent. Dependencies are enforced, not annotated, so <code>task_next</code> only hands out work that can be done now.</p></figcaption>
+</figure>
+
+<figure class="scene" id="s-race" data-scene="race" data-tag="local" data-title="The claim is atomic">
+  <figcaption class="blurb"><p>A claim is one compare-and-set. If two agents reach for the same task at the same moment, exactly one wins, and the loser gets a sentence it can repeat to you word for word.</p></figcaption>
+</figure>
+
+<figure class="scene" id="s-lease" data-scene="lease" data-tag="local" data-title="Leases, not locks">
+  <figcaption class="blurb"><p>A claim lasts 15 minutes by default, and every <code>task_update</code> renews it. If the agent disappears, the lease lapses and the task goes back to <code>open</code>, with no stuck tasks and nothing running in the background. The clock is sped up here.</p></figcaption>
+</figure>
+
+<figure class="scene" id="s-scope" data-scene="scope" data-tag="local" data-title="Two agents, one file">
+  <figcaption class="blurb"><p>Declared scopes are globs, and two globs overlap if any path matches both. The witness watches the working tree, so an overlap that both agents actually edit gets flagged as soon as it happens, not at merge time.</p></figcaption>
+</figure>
+
+<figure class="scene" id="s-recall" data-scene="recall" data-tag="local" data-title="Memory that knows its footing">
+  <figcaption class="blurb"><p>A claim arrives with what earlier agents learned on the same files. A fact also records the content hash of each file it came from. If a file has changed since, the fact arrives marked <em>shaky</em>, which means unverified, not false.</p></figcaption>
+</figure>
+
+<figure class="scene" id="s-review" data-scene="review" data-tag="local" data-title="No agent reviews its own work">
+  <figcaption class="blurb"><p>Completing work marked for review files a review that the same harness may not take. A <code>sent_back</code> verdict reopens the work with the findings added to its brief. The loop repeats until a review is <code>upheld</code>.</p></figcaption>
+</figure>
+
+<figure class="scene" id="s-question" data-scene="question" data-tag="local" data-title="A question stops the churn">
+  <figcaption class="blurb"><p>An agent that needs your decision releases the task with a <code>question</code>. Nobody can claim it until you answer. Your answer then fires the dispatch hook, and the next claim carries both the question and the answer.</p></figcaption>
+</figure>
+</section>
+
+<section id="factory">
+<h2>The software factory</h2>
+<p>
+  Give the workers in a <code>hird-server</code> roster roles and the queue
+  becomes a factory: <strong>builders</strong> build, <strong>reviewers</strong>
+  who held none of the work review it, <strong>ci</strong> gates it, and a
+  <strong>human</strong> decides. A stage is never stored. It is worked out from
+  what the queue already records, so it can't disagree with it. Work is finished
+  when it is merged.
+</p>
+
+<figure class="scene" id="s-line" data-scene="line" data-tag="factory" data-title="One release, ready to merged">
+  <figcaption class="blurb"><p>This follows <code>hird-server quickstart --tour</code>: a failed CI run, a rebuild, a review by the other harness, and two refused merges before the real one. Merging #1 is what releases #2 and #3.</p></figcaption>
+</figure>
+
+<figure class="scene" id="s-escalate" data-scene="escalate" data-tag="factory" data-title="The queue asks, it never retries">
+  <figcaption class="blurb"><p>With <code>max_attempts = 3</code>, the third rejection is not a fourth try. It becomes a question for a human. Until it is answered nobody can claim the work, and the answer is handed to the next claim.</p></figcaption>
+</figure>
+
+<figure class="scene" id="s-gate" data-scene="gate" data-tag="factory" data-title="The gate">
+  <figcaption class="blurb"><p>The gate runs inside the same transaction that claims or finishes work. Roles come only from the roster. It keeps builders off reviews, keeps any harness that held the work from reviewing it, and holds dependents until what they wait on is merged.</p></figcaption>
+</figure>
+</section>
+
+<section id="server">
+<h2>hird-server</h2>
+<p>
+  The same queue, served over MCP's streamable HTTP transport to agents on
+  more than one machine. Who a caller is comes from a roster of bearer
+  tokens, never from anything the client says about itself. Underneath, it is
+  still one SQLite file.
+</p>
+
+<figure class="scene" id="s-request" data-scene="request" data-tag="server" data-title="A token becomes a person">
+  <figcaption class="blurb"><p>Every request goes through the same five stages. A missing token and an unknown token both get the same 401, so the response never reveals which tokens are real.</p></figcaption>
+</figure>
+
+<figure class="scene" id="s-identity" data-scene="identity" data-tag="server" data-title="A client may not name the person">
+  <figcaption class="blurb"><p>A client may say <em>what</em> it is, the harness, unless the roster pins one. It may never say <em>who</em> it is. The actor string on every claim and event is built from the roster.</p></figcaption>
+</figure>
+
+<figure class="scene" id="s-wire-race" data-scene="wireRace" data-tag="server" data-title="Two machines, one winner">
+  <figcaption class="blurb"><p>Going over HTTP doesn't change the claim. Both requests reach the same compare-and-set on the same file. With two replicated copies instead, both machines would see <code>open</code> and both would win.</p></figcaption>
+</figure>
+</section>
+
+<section id="try">
+<h2>Run the real thing</h2>
+<p>Every scene above is something the binaries do. To watch it on your own machine:</p>
+<pre><code><span class="c"># the local queue, with a seeded board in the TUI</span>
+<span class="k">curl</span> -fsSL https://raw.githubusercontent.com/aoprisan/hird/main/scripts/get.sh | sh
+<span class="k">hird</span> add <span class="s">"Port the config loader to serde"</span>
+<span class="k">hird</span> register claude-code     <span class="c"># or codex, copilot, gemini, opencode</span>
+<span class="k">hird</span> tui
+
+<span class="c"># the factory and the server, with a guided tour and a live /watch floor</span>
+<span class="k">curl</span> -fsSL https://raw.githubusercontent.com/aoprisan/hird/main/scripts/get.sh | sh -s -- --server
+<span class="k">hird-server</span> quickstart --tour</code></pre>
+<div class="cols">
+  <div class="card"><h4><a href="index.html">The usage guide</a></h4><p>Install, registering harnesses, file scope, recall, the TUI, every configuration key.</p></div>
+  <div class="card"><h4><a href="server.html">The central queue, simulated</a></h4><p>Send your own requests to a simulated server, and race two agents yourself.</p></div>
+  <div class="card"><h4><a href="factory.html">The factory, step by step</a></h4><p><code>examples/factory.sh</code> played back, one tool call at a time, with the server's own words.</p></div>
+  <div class="card"><h4><a href="swarm.html">How a swarm collaborates</a></h4><p>Dispatch, waves and the board as a swarm moves through a plan.</p></div>
+</div>
+</section>
+
+</main>
+</div>
+
+<footer class="page">
+  <span>hird — one work queue and one memory, shared by every agent you run.</span>
+  <span><a href="index.html">Usage guide</a></span>
+  <span><a href="https://github.com/aoprisan/hird">github.com/aoprisan/hird</a></span>
+</footer>
+
+<script>
+// ---------------------------------------------------------------- chrome
+(function () {
+  var root = document.documentElement;
+  var saved = null;
+  try { saved = localStorage.getItem("hird-theme"); } catch (e) {}
+  if (saved) root.setAttribute("data-theme", saved);
+  document.getElementById("theme").addEventListener("click", function () {
+    var dark = root.getAttribute("data-theme") === "dark" ||
+      (!root.getAttribute("data-theme") && window.matchMedia("(prefers-color-scheme: dark)").matches);
+    var next = dark ? "light" : "dark";
+    root.setAttribute("data-theme", next);
+    try { localStorage.setItem("hird-theme", next); } catch (e) {}
+  });
+  var nav = document.querySelector("nav.toc .nav-body");
+  var narrow = window.matchMedia("(max-width: 62rem)");
+  if (narrow.matches) nav.removeAttribute("open");
+  nav.addEventListener("click", function (event) {
+    if (narrow.matches && event.target.closest("a")) nav.removeAttribute("open");
+  });
+})();
+
+// ------------------------------------------------------------- the engine
+//
+// Each scene is an async script over a private clock. The clock only runs
+// while the scene is on screen and not paused, and every movement is a Web
+// Animation that is paused and resumed with it, so a scene scrolled away
+// picks up exactly where it stopped. Replaying bumps a generation and drops
+// every pending wait, which strands the old script without having to cancel it.
+(function () {
+  "use strict";
+  var W = 800, H = 420;
+  var EASE = "cubic-bezier(.45,0,.2,1)";
+  var BOUNCE = "cubic-bezier(.3,1.45,.55,1)";
+  var REDUCED = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  var SPEED = 1;
+  var ALL = [];
+  var TAGS = { local: "hird", factory: "factory", server: "hird-server" };
+  var SCRIPTS = {};
+
+  function cssVar(name) {
+    return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || "#888";
+  }
+  function rnd(a, b) { return a + Math.random() * (b - a); }
+
+  function Scene(fig, script) {
+    var self = this;
+    this.fig = fig; this.script = script;
+    this.t = 0; this.waits = []; this.gen = 0; this.loops = 0;
+    this.visible = false; this.paused = REDUCED; this.started = false;
+
+    var head = document.createElement("header");
+    head.innerHTML = '<span class="tag ' + fig.dataset.tag + '">' + TAGS[fig.dataset.tag] + "</span><h3>" +
+      fig.dataset.title + '</h3><span class="spacer"></span>' +
+      '<button type="button" data-act="play"></button><button type="button" data-act="replay">↺ replay</button>';
+    this.stage = document.createElement("div");
+    this.stage.className = "stage";
+    this.stage.setAttribute("role", "img");
+    this.stage.setAttribute("aria-label", "Animation: " + fig.dataset.title);
+    this.world = document.createElement("div");
+    this.world.className = "world";
+    this.stage.appendChild(this.world);
+    this.cap = document.createElement("p");
+    this.cap.className = "cap";
+    this.cap.setAttribute("aria-live", "polite");
+    this.trail = document.createElement("div");
+    this.trail.className = "trail";
+    this.trail.setAttribute("aria-hidden", "true");
+    var blurb = fig.querySelector("figcaption");
+    fig.insertBefore(head, blurb);
+    fig.insertBefore(this.stage, blurb);
+    fig.insertBefore(this.cap, blurb);
+    fig.insertBefore(this.trail, blurb);
+    this.btn = head.querySelector('[data-act="play"]');
+    this.btn.addEventListener("click", function () { self.setPaused(!self.paused); });
+    head.querySelector('[data-act="replay"]').addEventListener("click", function () {
+      self.setPaused(false); self.reset();
+    });
+    this.over = document.createElement("button");
+    this.over.type = "button";
+    this.over.className = "play-over";
+    this.over.innerHTML = "<span>▶ play</span>";
+    this.over.addEventListener("click", function () { self.setPaused(false); });
+    this.stage.appendChild(this.over);
+
+    var scale = function () { self.world.style.transform = "scale(" + self.stage.clientWidth / W + ")"; };
+    if (window.ResizeObserver) new ResizeObserver(scale).observe(this.stage);
+    window.addEventListener("resize", scale);
+    scale();
+    this.paint();
+  }
+
+  Scene.prototype.running = function () { return this.visible && !this.paused && !document.hidden; };
+  Scene.prototype.paint = function () {
+    this.btn.textContent = this.paused ? "▶ play" : "❚❚ pause";
+    this.over.hidden = !(this.paused && !this.started);
+  };
+  Scene.prototype.setPaused = function (p) {
+    this.paused = p;
+    if (!p && !this.started && this.visible) this.reset();
+    this.sync();
+  };
+  Scene.prototype.sync = function () {
+    var r = this.running();
+    if (r && !this.started) { this.reset(); return; }
+    this.world.getAnimations({ subtree: true }).forEach(function (a) {
+      a.playbackRate = SPEED;
+      if (r) { if (a.playState === "paused") a.play(); }
+      else if (a.playState === "running") a.pause();
+    });
+    this.paint();
+  };
+  Scene.prototype.tick = function (dt) {
+    if (!this.started || !this.running()) return;
+    this.t += dt * SPEED;
+    var now = this.t;
+    var due = this.waits.filter(function (w) { return w.at <= now; });
+    if (!due.length) return;
+    this.waits = this.waits.filter(function (w) { return w.at > now; });
+    due.sort(function (a, b) { return a.at - b.at; }).forEach(function (w) { w.res(); });
+  };
+  Scene.prototype.reset = function () {
+    var self = this;
+    this.started = true;
+    this.gen++; this.waits = []; this.t = 0; this.loops++;
+    this.world.getAnimations({ subtree: true }).forEach(function (a) { a.cancel(); });
+    this.world.innerHTML = '<svg class="wires" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + " " + H + '"></svg>';
+    this.cap.innerHTML = ""; this.trail.innerHTML = "";
+    var gen = this.gen;
+    var $ = api(this);
+    this.paint();
+    Promise.resolve().then(function () { return self.script($, self.loops); })
+      .then(function () { return $.sleep(2600); })
+      .then(function () { if (gen === self.gen) self.reset(); })
+      .catch(function (e) { console.error(e); });
+  };
+
+  // ------------------------------------------------------------- the API
+  function api(sc) {
+    var world = sc.world;
+    var svg = world.querySelector("svg.wires");
+    var $ = {};
+    var clock = 14 * 3600 + 31 * 60 + 52;
+
+    $.sleep = function (ms) {
+      return new Promise(function (res) { sc.waits.push({ at: sc.t + ms, res: res }); });
+    };
+    $.anim = function (el, kf, d, opts) {
+      var o = { duration: d, easing: EASE };
+      for (var k in opts) o[k] = opts[k];
+      var a = el.animate(kf, o);
+      a.playbackRate = SPEED;
+      if (!sc.running()) a.pause();
+      return a;
+    };
+    function tf(s) { return "translate(" + s.x + "px," + s.y + "px) scale(" + s.s + ")"; }
+    function apply(el) { el.style.transform = tf(el._s); el.style.opacity = el._s.o; }
+
+    $.el = function (cls, html, x, y, o) {
+      o = o || {};
+      var e = document.createElement("div");
+      e.className = "o " + cls;
+      e.innerHTML = html;
+      if (o.w) e.style.width = o.w + "px";
+      if (o.h) e.style.height = o.h + "px";
+      if (o.z) e.style.zIndex = o.z;
+      e._s = { x: x, y: y, s: o.s == null ? 1 : o.s, o: o.op == null ? 1 : o.op };
+      world.appendChild(e);
+      if (o.c) { e._s.x -= e.offsetWidth / 2; e._s.y -= e.offsetHeight / 2; }
+      apply(e);
+      return e;
+    };
+    $.to = function (el, p, d, ease) {
+      d = d == null ? 600 : d;
+      var cs = getComputedStyle(el);
+      var fromT = cs.transform === "none" ? tf(el._s) : cs.transform;
+      var fromO = cs.opacity;
+      el.getAnimations().forEach(function (a) { if (a._move) a.cancel(); });
+      for (var k in p) el._s[k] = p[k];
+      apply(el);
+      var a = $.anim(el, [{ transform: fromT, opacity: fromO }, { transform: tf(el._s), opacity: el._s.o }], d, { easing: ease || EASE });
+      a._move = true;
+      return $.sleep(d);
+    };
+    $.pop = function (el, d) {
+      d = d || 420;
+      el._s.o = 1; apply(el);
+      var from = { x: el._s.x, y: el._s.y, s: el._s.s * 0.6 };
+      var a = $.anim(el, [{ transform: tf(from), opacity: 0 }, { transform: tf(el._s), opacity: 1 }], d, { easing: BOUNCE });
+      a._move = true;
+      return $.sleep(d);
+    };
+    $.add = function (cls, html, x, y, o) {
+      var e = $.el(cls, html, x, y, o);
+      $.pop(e);
+      return e;
+    };
+    $.out = function (el, d) {
+      d = d || 320;
+      $.to(el, { o: 0, s: el._s.s * 0.9 }, d);
+      return $.sleep(d).then(function () { el.remove(); });
+    };
+    $.flash = function (el, color) {
+      var c = cssVar(color || "--accent");
+      $.anim(el, [{ boxShadow: "0 0 0 0 " + c }, { boxShadow: "0 0 0 10px transparent" }], 750, { easing: "ease-out" });
+    };
+    $.wh = function (el) { return [el.offsetWidth, el.offsetHeight]; };
+    $.ctr = function (el, dx, dy) {
+      var w = $.wh(el);
+      return [el._s.x + w[0] / 2 + (dx || 0), el._s.y + w[1] / 2 + (dy || 0)];
+    };
+    // Where an element sits in world coordinates, for nested pieces too.
+    $.box = function (el) {
+      if (el._s) { var w = $.wh(el); return [el._s.x, el._s.y, w[0], w[1]]; }
+      var wr = world.getBoundingClientRect(), r = el.getBoundingClientRect(), k = wr.width / W || 1;
+      return [(r.left - wr.left) / k, (r.top - wr.top) / k, r.width / k, r.height / k];
+    };
+    $.side = function (el, s, off) {
+      var b = $.box(el), x = b[0], y = b[1], w = [b[2], b[3]]; off = off || 0;
+      if (s === "l") return [x - off, y + w[1] / 2];
+      if (s === "r") return [x + w[0] + off, y + w[1] / 2];
+      if (s === "t") return [x + w[0] / 2, y - off];
+      return [x + w[0] / 2, y + w[1] + off];
+    };
+    $.at = function (el, c, d) {
+      var w = $.wh(el);
+      return $.to(el, { x: c[0] - w[0] / 2, y: c[1] - w[1] / 2 }, d);
+    };
+    // A labelled packet travelling a polyline, removed on arrival.
+    $.packet = function (pts, label, cls, d) {
+      d = d || 800;
+      var p = $.el("pkt " + (cls || ""), label, 0, 0, { z: 20 });
+      var w = $.wh(p);
+      var len = [0];
+      for (var i = 1; i < pts.length; i++) {
+        len.push(len[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
+      }
+      var total = len[len.length - 1] || 1;
+      var kf = pts.map(function (q, i) {
+        return { transform: "translate(" + (q[0] - w[0] / 2) + "px," + (q[1] - w[1] / 2) + "px)", offset: len[i] / total };
+      });
+      kf[0].opacity = 0; kf[kf.length - 1].opacity = 1;
+      if (kf.length > 1) kf[1].opacity = 1;
+      p.style.opacity = 1;
+      var last = pts[pts.length - 1];
+      p.style.transform = "translate(" + (last[0] - w[0] / 2) + "px," + (last[1] - w[1] / 2) + "px)";
+      var opening = Math.min(0.12, 120 / d);
+      kf.splice(1, 0, { opacity: 1, offset: opening });
+      // offsets must be sorted; the inserted frame takes its transform from interpolation
+      kf.sort(function (a, b) { return a.offset - b.offset; });
+      $.anim(p, kf, d, { easing: "cubic-bezier(.5,0,.3,1)" });
+      return $.sleep(d).then(function () {
+        $.anim(p, [{ opacity: 1 }, { opacity: 0 }], 200, {});
+        return $.sleep(180).then(function () { p.remove(); });
+      });
+    };
+    $.wire = function (pts, cls) {
+      var path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      path.setAttribute("d", pts.map(function (p, i) { return (i ? "L" : "M") + p[0] + " " + p[1]; }).join(" "));
+      path.setAttribute("class", "w " + (cls || ""));
+      svg.appendChild(path);
+      var L = path.getTotalLength ? path.getTotalLength() : 200;
+      if (!/flow/.test(cls || "")) {
+        $.anim(path, [{ strokeDasharray: L + " " + L, strokeDashoffset: L }, { strokeDasharray: L + " " + L, strokeDashoffset: 0 }], 500, {});
+      }
+      return path;
+    };
+    $.say = function (html) {
+      sc.cap.innerHTML = html;
+      sc.cap.animate([{ opacity: 0, transform: "translateY(4px)" }, { opacity: 1, transform: "none" }], { duration: 350, easing: "ease-out" });
+    };
+    $.ev = function () {
+      var t = clock + Math.floor(sc.t / 1000 * 4);
+      var hh = String(Math.floor(t / 3600) % 24).padStart(2, "0");
+      var mm = String(Math.floor(t / 60) % 60).padStart(2, "0");
+      var ss = String(t % 60).padStart(2, "0");
+      var cols = Array.prototype.slice.call(arguments);
+      var line = document.createElement("div");
+      var widths = [6, 14, 20];
+      var txt = cols.map(function (c, i) { return i < widths.length ? String(c).padEnd(widths[i]) : c; }).join(" ");
+      line.textContent = hh + ":" + mm + ":" + ss + "  " + txt;
+      sc.trail.appendChild(line);
+      while (sc.trail.children.length > 4) sc.trail.removeChild(sc.trail.firstChild);
+    };
+    $.bubble = function (x, y, html, cls, d) {
+      var b = $.el("bubble " + (cls || ""), html, x, y, { z: 30 });
+      $.pop(b, 300);
+      if (d !== 0) $.sleep(d || 2600).then(function () { $.out(b); });
+      return b;
+    };
+    $.stamp = function (c, text, cls, d) {
+      var s = $.el("stamp " + (cls || "bad"), "<span>" + text + "</span>", c[0], c[1], { c: true, z: 40 });
+      s._s.s = 1; s.style.opacity = 1;
+      var a = $.anim(s, [{ transform: tf({ x: s._s.x, y: s._s.y, s: 2.2 }), opacity: 0 }, { transform: tf(s._s), opacity: 1 }], 280, { easing: "cubic-bezier(.2,.9,.3,1.2)" });
+      a._move = true;
+      if (d !== 0) $.sleep(d || 1700).then(function () { $.out(s); });
+      return s;
+    };
+    $.bar = function (fill, pct, d, ease) {
+      var from = fill._w == null ? 100 : fill._w;
+      fill._w = pct;
+      fill.style.width = pct + "%";
+      $.anim(fill, [{ width: from + "%" }, { width: pct + "%" }], d, { easing: ease || "linear" });
+      return $.sleep(d);
+    };
+    $.html = function (el, sel, html) {
+      var t = html == null ? el : el.querySelector(sel);
+      t.innerHTML = html == null ? sel : html;
+    };
+    $.cls = function (el, c, on) { el.classList.toggle(c, on !== false); };
+
+    // Domain pieces --------------------------------------------------
+    $.agent = function (name, h, x, y, sub, w) {
+      return $.add("agent h-" + h, '<span class="dot"></span><b>' + name + "</b><small>" + (sub || "") + "</small>", x, y, { w: w || 170 });
+    };
+    $.sub = function (agent, text) { agent.querySelector("small").textContent = text; };
+    $.card = function (seq, title, x, y, o) {
+      o = o || {};
+      var c = $.el("card s-" + (o.status || "open") + (o.cls ? " " + o.cls : ""),
+        '<div class="t"><b>#' + seq + "</b> " + title + '</div><div class="m"><i class="st">' +
+        (o.label || o.status || "open") + '</i><span class="who"></span></div><div class="nt"></div>',
+        x, y, { w: o.w || 160, op: 0 });
+      c._seq = seq;
+      if (o.show !== false) $.pop(c);
+      return c;
+    };
+    $.st = function (card, st, label) {
+      card.className = card.className.replace(/\bs-\S+/, "s-" + st);
+      card.querySelector(".st").textContent = label || st;
+      $.flash(card, st === "done" || st === "merged" || st === "approved" ? "--green" :
+        st === "failed" || st === "escalated" ? "--red" : "--accent");
+    };
+    $.who = function (card, actor, h) {
+      var w = card.querySelector(".who");
+      w.className = "who" + (h ? " h-" + h : "");
+      w.textContent = actor || "";
+    };
+    $.note = function (card, html) { card.querySelector(".nt").innerHTML = html || ""; };
+    $.block = function (card, on, html) { $.cls(card, "blocked", on); $.note(card, on ? html : ""); if (!on) $.flash(card, "--green"); };
+    $.db = function (x, y, title, sub, w) {
+      w = w || 140;
+      var h = 92;
+      return $.add("db", '<svg width="' + w + '" height="' + h + '" viewBox="0 0 ' + w + " " + h + '">' +
+        '<path class="body" d="M2 13 v62 a' + (w / 2 - 2) + " 13 0 0 0 " + (w - 4) + ' 0 v-62"/>' +
+        '<ellipse class="top" cx="' + w / 2 + '" cy="13" rx="' + (w / 2 - 2) + '" ry="12"/>' +
+        '<text x="' + w / 2 + '" y="52">' + title + '</text><text class="sm" x="' + w / 2 + '" y="70">' + (sub || "") + "</text></svg>",
+        x, y, { w: w, h: h });
+    };
+    $.board = function (names, o) {
+      var gap = o.gap == null ? 10 : o.gap, pad = o.pad == null ? 8 : o.pad, step = o.step || 52;
+      var cw = (o.w - (names.length - 1) * gap) / names.length;
+      var lists = names.map(function () { return []; });
+      var cols = names.map(function (n, i) {
+        return $.add("col" + (o.red && o.red.indexOf(i) >= 0 ? " red" : ""), "<span>" + n + "</span>", o.x + i * (cw + gap), o.y, { w: cw, h: o.h });
+      });
+      var B = {
+        cols: cols, lists: lists, cw: cw, cardW: cw - 2 * pad,
+        pos: function (ci, i) { return [o.x + ci * (cw + gap) + pad, o.y + 30 + i * step]; },
+        place: function (card, ci) {
+          lists[ci].push(card);
+          var p = B.pos(ci, lists[ci].length - 1);
+          card._s.x = p[0]; card._s.y = p[1];
+          card.style.transform = "translate(" + p[0] + "px," + p[1] + "px)";
+          return card;
+        },
+        take: function (card) {
+          lists.forEach(function (l) { var k = l.indexOf(card); if (k >= 0) l.splice(k, 1); });
+        },
+        put: function (card, ci, d) {
+          d = d == null ? 650 : d;
+          B.take(card);
+          lists[ci].push(card);
+          B.layout(d);
+          return $.sleep(d);
+        },
+        drop: function (card) { B.take(card); B.layout(400); return $.out(card); },
+        layout: function (d) {
+          lists.forEach(function (l, ci) {
+            l.forEach(function (c, i) {
+              var p = B.pos(ci, i);
+              if (c._s.x !== p[0] || c._s.y !== p[1]) $.to(c, { x: p[0], y: p[1] }, d);
+            });
+          });
+        },
+        colTop: function (ci) { return [o.x + ci * (cw + gap) + cw / 2, o.y + 14]; },
+      };
+      return B;
+    };
+    return $;
+  }
+
+  // ============================================================ the scenes
+
+  // The swarm: an endless board with four agents pulling from it.
+  SCRIPTS.hero = async function ($) {
+    var B = $.board(["open", "claimed", "in_progress", "done"], { x: 16, y: 14, w: 590, h: 392, step: 60 });
+    var titles = ["Port the config loader", "Write the loader tests", "Design the storage schema",
+      "Add the migrations", "Wire the export command", "Fix the renderer flicker", "Document the CLI",
+      "Split the repo layer", "Audit error messages", "Bench the claim path", "Add --json to ls",
+      "Tidy the TUI keymap", "Cache the graph snapshot", "Retry the HTTP probe"];
+    var seq = 0;
+    var file = function () {
+      seq++;
+      var c = $.card(seq, titles[seq % titles.length], 0, 0, { w: B.cardW, show: false });
+      var live = B.lists[0].concat(B.lists[1], B.lists[2]).filter(function (k) { return !k._done; });
+      if (live.length && Math.random() < 0.35) {
+        c._dep = live[Math.floor(Math.random() * live.length)];
+        $.block(c, true, "waits on #" + c._dep._seq);
+      }
+      B.place(c, 0);
+      $.pop(c);
+      $.ev("#" + seq, "filed", "you", c.querySelector(".t").textContent.replace(/^#\d+ /, ""));
+    };
+    var agents = [["claude-code:af31", "claude"], ["codex:9f2c", "codex"], ["copilot:7b10", "copilot"], ["gemini:c41e", "gemini"]];
+    var els = agents.map(function (a, i) { return $.agent(a[0], a[1], 624, 36 + i * 94, "idle", 162); });
+    $.say("Four agents in four harnesses share one queue. Each one asks for work and gets the next task it can actually do.");
+    for (var i = 0; i < 5; i++) { file(); await $.sleep(180); }
+
+    var worker = async function (k) {
+      var a = els[k], name = agents[k][0], h = agents[k][1];
+      await $.sleep(700 + k * 900);
+      for (;;) {
+        var pick = B.lists[0].find(function (c) { return !c._taken && !c._dep; });
+        if (!pick) {
+          $.sub(a, "idle");
+          await $.packet([$.side(a, "l"), B.colTop(0)], "task_next", "h-" + h, 650);
+          $.bubble(a._s.x - 10, a._s.y - 30, "idle: everything open waits on something", "soft", 1400);
+          await $.sleep(1800);
+          continue;
+        }
+        pick._taken = true;
+        await $.packet([$.side(a, "l"), $.ctr(pick)], "task_next", "h-" + h, 700);
+        $.who(pick, name.split(":")[0], h);
+        $.st(pick, "claimed");
+        $.sub(a, "#" + pick._seq);
+        $.ev("#" + pick._seq, "claimed", name);
+        await B.put(pick, 1, 650);
+        await $.sleep(rnd(500, 1200));
+        $.st(pick, "in_progress");
+        $.ev("#" + pick._seq, "started", name);
+        await B.put(pick, 2, 650);
+        await $.sleep(rnd(1800, 4200));
+        await $.packet([$.side(a, "l"), $.ctr(pick)], "task_complete", "h-" + h, 600);
+        pick._done = true;
+        $.st(pick, "done");
+        $.ev("#" + pick._seq, "completed", name);
+        await B.put(pick, 3, 650);
+        B.lists[0].forEach(function (c) { if (c._dep === pick) { c._dep = null; $.block(c, false); } });
+        if (B.lists[3].length > 6) B.drop(B.lists[3][0]);
+        $.sub(a, "idle");
+        await $.sleep(rnd(200, 700));
+      }
+    };
+    var filer = async function () {
+      for (;;) {
+        await $.sleep(rnd(900, 1900));
+        if (B.lists[0].length < 5) file();
+      }
+    };
+    await Promise.all([worker(0), worker(1), worker(2), worker(3), filer()]);
+  };
+
+  // Every harness, one file.
+  SCRIPTS.oneFile = async function ($) {
+    var hs = [["Claude Code", "claude", 50, "claude-code:af31"], ["Codex CLI", "codex", 320, "codex:9f2c"], ["Copilot", "copilot", 590, "copilot:7b10"]];
+    $.say("Three harnesses in three terminals. None of them can see what the others are doing, and nothing they learn outlasts the session.");
+    var H = [];
+    for (var i = 0; i < 3; i++) { H.push($.add("agent big h-" + hs[i][1], '<span class="dot"></span><b>' + hs[i][0] + "</b>", hs[i][2], 18, { w: 160 })); await $.sleep(260); }
+    await $.sleep(1500);
+    $.say("Each session starts its own <code>hird mcp</code> process and talks to it over stdio MCP. <code>HIRD_HARNESS</code> tells them apart.");
+    var M = [];
+    for (i = 0; i < 3; i++) {
+      var x = hs[i][2] + 80;
+      $.wire([[x, 62], [x, 122]], "flow");
+      $.add("label", "stdio MCP", x + 8, 84);
+      M.push($.add("proc", "hird mcp", x - 60, 122, { w: 120 }));
+      await $.sleep(320);
+    }
+    await $.sleep(1300);
+    $.say("All three open <strong>one SQLite file</strong> in WAL mode. There is no daemon, no account and no network port.");
+    var db = $.db(330, 250, "SQLite", "WAL · one file");
+    for (i = 0; i < 3; i++) $.wire([[hs[i][2] + 80, 156], [hs[i][2] + 80, 200], [400, 200], [400, 252]]);
+    var tui = $.add("box", '<h5>hird tui</h5><div class="mini"></div>', 586, 246, { w: 196, h: 160 });
+    var cli = $.add("box", '<h5>hird CLI</h5><div class="code">$ hird add …</div>', 22, 280, { w: 190 });
+    $.wire([[586, 300], [470, 300]]);
+    $.wire([[212, 300], [330, 300]]);
+    await $.sleep(1300);
+
+    var rows = [];
+    var draw = function () {
+      tui.querySelector(".mini").innerHTML = rows.map(function (r) {
+        return '<div class="r"><span>#' + r[0] + '</span><span class="s ' + (r[1] === "done" ? "ok" : r[1] === "open" ? "" : "warn") + '">' + r[1] + "</span><span>" + r[2] + "</span></div>";
+      }).join("");
+      $.flash(tui);
+    };
+    var hop = function (i, label) {
+      var x = hs[i][2] + 80;
+      return $.packet([[x, 62], [x, 140], [x, 200], [400, 200], [400, 262]], label, "h-" + hs[i][1], 1300);
+    };
+    var read = function () { return $.packet([[470, 300], [586, 300]], "poll", "ghost", 450); };
+
+    $.say("You file work from the CLI. It writes to the same file, and the TUI, which polls it, shows the new card half a second later.");
+    await $.packet([[212, 300], [330, 300]], 'hird add "Port the loader"', "ghost", 800);
+    $.flash(db); rows.push([1, "open", "Port the config loader"]); $.ev("#1", "filed", "you", "Port the config loader");
+    await read(); draw();
+    await $.packet([[212, 300], [330, 300]], 'hird add "Loader tests"', "ghost", 800);
+    $.flash(db); rows.push([2, "open", "Write the loader tests"]); $.ev("#2", "filed", "you", "Write the loader tests");
+    await read(); draw();
+    await $.sleep(500);
+
+    $.say("You tell Claude Code <em>“pick up task 1”</em>. It calls <code>task_claim</code>, the row changes, and the board shows it.");
+    await hop(0, "task_claim {seq:1}");
+    $.flash(db); rows[0][1] = "claimed"; rows[0][2] = "claude-code:af31"; $.ev("#1", "claimed", "claude-code:af31", "Port the config loader");
+    await read(); draw();
+    $.say("Codex takes the other one, through its own process, against the same file.");
+    await hop(1, "task_claim {seq:2}");
+    $.flash(db); rows[1][1] = "claimed"; rows[1][2] = "codex:9f2c"; $.ev("#2", "claimed", "codex:9f2c", "Write the loader tests");
+    await read(); draw();
+    $.say("Claude Code records what it learned with <code>mem_store</code> and finishes. That fact now belongs to the next agent that works these files.");
+    await hop(0, "mem_store");
+    $.flash(db);
+    $.ev("#1", "asserted", "claude-code:af31", "the loader reads HIRD_DB first");
+    await hop(0, "task_complete");
+    $.flash(db); rows[0][1] = "done"; $.ev("#1", "completed", "claude-code:af31", "ported; env still wins");
+    await read(); draw();
+    $.say("Copilot asks for work. Nothing is left that it can take, so the queue says <em>idle</em> rather than handing out work that is already claimed.");
+    await hop(2, "task_next");
+    $.flash(db);
+    await $.packet([[400, 262], [400, 200], [670, 200], [670, 140], [670, 62]], "idle", "ghost", 1100);
+    $.bubble(560, 64, "idle: 1 task in progress, nothing claimable", "soft", 2200);
+    await $.sleep(2200);
+    $.say("Three harnesses with one queue and one memory, all in one file. That is the whole architecture.");
+    await $.sleep(1500);
+  };
+
+  // Nobody assigns anything.
+  SCRIPTS.queue = async function ($) {
+    var B = $.board(["open", "claimed", "in_progress", "done"], { x: 14, y: 12, w: 570, h: 340, step: 60 });
+    $.say("You file a plan: five tasks, some of which wait on others. Nobody is assigned anything.");
+    var plan = [[1, "Design the schema"], [2, "Port the repo layer", 1], [3, "Write migrations", 1], [4, "Wire the CLI", "2, #3"], [5, "Update the README"]];
+    var C = {};
+    for (var i = 0; i < plan.length; i++) {
+      var c = $.card(plan[i][0], plan[i][1], 0, 0, { w: B.cardW, show: false });
+      if (plan[i][2]) $.block(c, true, "waits on #" + plan[i][2]);
+      B.place(c, 0); $.pop(c);
+      C[plan[i][0]] = c;
+      $.ev("#" + plan[i][0], "filed", "you", plan[i][1]);
+      await $.sleep(300);
+    }
+    await $.sleep(900);
+    var A = [["claude-code", "claude"], ["codex", "codex"], ["copilot", "copilot"]].map(function (a, i) {
+      return $.agent(a[0], a[1], 612, 40 + i * 100, "", 170);
+    });
+    $.say("You give every agent the same three words: <em>“work the queue”</em>.");
+    A.forEach(function (a) { $.bubble(a._s.x + 20, a._s.y + 40, "work the queue", "soft", 1500); });
+    await $.sleep(1900);
+
+    var ask = function (k, card) {
+      return $.packet([$.side(A[k], "l"), card ? $.ctr(card) : B.colTop(0)], "task_next", "h-" + ["claude", "codex", "copilot"][k], 750);
+    };
+    var hold = function (k, card, actor) {
+      $.who(card, actor, ["claude", "codex", "copilot"][k]);
+      $.st(card, "claimed"); $.sub(A[k], "#" + card._seq);
+      $.ev("#" + card._seq, "claimed", actor);
+      return B.put(card, 1);
+    };
+    $.say("<code>task_next</code> only hands out work whose dependencies are done. Claude Code gets #1 and Codex gets #5.");
+    await ask(0, C[1]); hold(0, C[1], "claude-code:af31");
+    await ask(1, C[5]); await hold(1, C[5], "codex:9f2c");
+    $.say("Copilot asks too. Everything still open waits on #1, so it gets a reason instead of a task.");
+    await ask(2, null);
+    $.bubble(470, 290, "idle: 3 open tasks wait on unfinished work (#1)", "soft", 2400);
+    await $.sleep(2000);
+    $.st(C[1], "in_progress"); B.put(C[1], 2); $.st(C[5], "in_progress"); await B.put(C[5], 2);
+    await $.sleep(1500);
+    $.say("#1 is done. #2 and #3 are released in the same transaction that finished it.");
+    $.st(C[1], "done"); $.ev("#1", "completed", "claude-code:af31"); await B.put(C[1], 3);
+    $.sub(A[0], "");
+    $.block(C[2], false); $.block(C[3], false);
+    await $.sleep(1000);
+    await ask(2, C[2]); hold(2, C[2], "copilot:7b10");
+    await ask(0, C[3]); await hold(0, C[3], "claude-code:af31");
+    $.st(C[5], "done"); $.ev("#5", "completed", "codex:9f2c"); await B.put(C[5], 3); $.sub(A[1], "");
+    $.st(C[2], "in_progress"); B.put(C[2], 2); $.st(C[3], "in_progress"); await B.put(C[3], 2);
+    $.say("Codex is free, but #4 waits on two tasks that are still in progress, so it waits too.");
+    await ask(1, null);
+    $.bubble(470, 290, "idle: #4 waits on #2, #3", "soft", 2000);
+    await $.sleep(2200);
+    $.st(C[2], "done"); $.ev("#2", "completed", "copilot:7b10"); B.put(C[2], 3); $.sub(A[2], "");
+    await $.sleep(700);
+    $.st(C[3], "done"); $.ev("#3", "completed", "claude-code:af31"); await B.put(C[3], 3); $.sub(A[0], "");
+    $.block(C[4], false);
+    $.say("When the last thing #4 waits on is done, #4 becomes claimable, and the next agent to ask gets it.");
+    await ask(1, C[4]); await hold(1, C[4], "codex:9f2c");
+    $.st(C[4], "in_progress"); await B.put(C[4], 2);
+    await $.sleep(1300);
+    $.st(C[4], "done"); $.ev("#4", "completed", "codex:9f2c"); await B.put(C[4], 3); $.sub(A[1], "");
+    $.say("Five tasks done by three agents in three harnesses, and nobody assigned any of them.");
+    $.stamp([300, 200], "plan done", "good");
+    await $.sleep(1500);
+  };
+
+  // The claim is atomic.
+  SCRIPTS.race = async function ($, loop) {
+    var flip = loop % 2 === 0;
+    var L = $.agent("claude-code:af31", "claude", 24, 150, "", 180);
+    var R = $.agent("codex:9f2c", "codex", 596, 150, "", 180);
+    var card = $.card(42, "Port the config loader", 300, 30, { w: 200, cls: "big" });
+    var db = $.db(330, 200, "SQLite", "one file");
+    var sql = $.add("box", '<div class="code">UPDATE tasks SET status=\'claimed\', holder=?<br>WHERE seq=42 AND <b>status=\'open\'</b></div>', 225, 312, { w: 350 });
+    $.say("Two agents in two harnesses reach for <b>#42</b> at the same moment.");
+    await $.sleep(1500);
+    $.packet([$.side(L, "r"), [330, 240]], "task_claim 42", "h-claude", 1100);
+    await $.packet([$.side(R, "l"), [470, 240]], "task_claim 42", "h-codex", 1100);
+    $.flash(db); $.flash(sql);
+    $.say("Both statements run against one file. A claim is a single compare-and-set, so whichever runs first changes one row. The second finds <code>status</code> no longer <code>open</code> and changes nothing.");
+    await $.sleep(1500);
+    var win = flip ? L : R, lose = flip ? R : L;
+    var wn = flip ? "claude-code:af31" : "codex:9f2c", ln = flip ? "codex:9f2c" : "claude-code:af31";
+    var wh = flip ? "claude" : "codex";
+    $.add("label big", '<span class="ok">rows changed: 1</span>', win._s.x + 20, 205);
+    $.add("label big", '<span class="bad">rows changed: 0</span>', lose._s.x + 20, 205);
+    $.packet([[400, 240], $.side(win, flip ? "r" : "l")], "claimed", "good", 800);
+    $.packet([[400, 240], $.side(lose, flip ? "l" : "r")], "refused", "bad", 800);
+    await $.sleep(800);
+    $.st(card, "claimed"); $.who(card, wn, wh);
+    $.ev("#42", "claimed", wn, "Port the config loader");
+    await $.to(card, { x: flip ? 90 : 510 }, 700);
+    $.say("The loser gets a sentence it can repeat to you word for word. It doesn't retry and it doesn't wait. It asks again.");
+    $.bubble(lose._s.x - (flip ? 90 : 0), 60, "task 42 is claimed by " + wn + " until 14:47:00Z", "bad", 3000);
+    await $.sleep(2600);
+    var next = $.card(43, "Write the loader tests", 300, 30, { w: 200, cls: "big" });
+    await $.sleep(500);
+    await $.packet([$.side(lose, flip ? "l" : "r"), [400, 240]], "task_next", "h-" + (flip ? "codex" : "claude"), 900);
+    await $.packet([[400, 240], $.ctr(next)], "#43", "good", 600);
+    $.st(next, "claimed"); $.who(next, ln, flip ? "codex" : "claude");
+    $.ev("#43", "claimed", ln, "Write the loader tests");
+    await $.to(next, { x: flip ? 510 : 90, y: 30 }, 700);
+    $.say("Two agents hold two different tasks. Exactly one winner every time, with no lock server and no coordinator.");
+    await $.sleep(1500);
+  };
+
+  // Leases, not locks.
+  SCRIPTS.lease = async function ($) {
+    var A = $.agent("codex:9f2c", "codex", 30, 70, "", 170);
+    var card = $.card(7, "Wire the export command", 300, 60, { w: 220, cls: "big" });
+    var bar = $.add("lease", "<i></i>", 300, 135, { w: 220 });
+    var fill = bar.querySelector("i");
+    var lbl = $.add("label big", "lease 15:00", 300, 152);
+    var mins = 15 * 60;
+    var setL = function (s) {
+      lbl.textContent = "lease " + String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(Math.floor(s % 60)).padStart(2, "0");
+      $.cls(bar, "low", s < 180);
+    };
+    var drain = async function (to, ms) {
+      var from = mins, steps = Math.max(1, Math.round(ms / 120));
+      $.bar(fill, to / 900 * 100, ms);
+      for (var i = 1; i <= steps; i++) { await $.sleep(ms / steps); mins = from + (to - from) * i / steps; setL(mins); }
+    };
+    $.say("Codex claims #7. A claim is a <strong>lease</strong>, not a lock. It lasts fifteen minutes.");
+    await $.packet([$.side(A, "r"), $.side(card, "l")], "task_claim 7", "h-codex", 800);
+    $.st(card, "claimed"); $.who(card, "codex:9f2c", "codex");
+    $.ev("#7", "claimed", "codex:9f2c", "lease 15m");
+    await $.sleep(600);
+    await drain(560, 1600);
+    $.say("Every <code>task_update</code> renews it, so an agent that is working never loses its task.");
+    await $.packet([$.side(A, "r"), $.side(card, "l")], "task_update in_progress", "h-codex", 800);
+    $.st(card, "in_progress"); $.flash(bar, "--green"); $.bar(fill, 100, 300); mins = 900; setL(mins);
+    $.ev("#7", "started", "codex:9f2c", "lease renewed");
+    await $.sleep(500);
+    await drain(600, 1500);
+    await $.packet([$.side(A, "r"), $.side(card, "l")], "task_update", "h-codex", 700);
+    $.flash(bar, "--green"); $.bar(fill, 100, 300); mins = 900; setL(mins);
+    $.ev("#7", "checked in", "codex:9f2c");
+    await $.sleep(800);
+    $.say("Then the session dies: a crash, a closed laptop, a context that ran out. Nothing tells the queue.");
+    $.cls(A, "dead"); $.sub(A, "gone");
+    $.stamp($.ctr(A, 0, -40), "✕ session closed", "bad", 1500);
+    await $.sleep(1200);
+    $.say("No heartbeat and no background process. The lease just keeps running down while nobody renews it…");
+    await drain(0, 3600);
+    $.say("…and the next read of the table, here the TUI's poll, finds it expired. #7 goes back to <code>open</code> by itself.");
+    $.st(card, "open"); $.who(card, "");
+    $.note(card, '<span class="warn">previously: codex:9f2c went quiet until the lease expired</span>');
+    $.ev("#7", "lease_expired", "codex:9f2c");
+    $.flash(card, "--yellow");
+    await $.to(bar, { o: 0 }, 300); await $.to(lbl, { o: 0 }, 200);
+    await $.sleep(1100);
+    var B2 = $.agent("claude-code:af31", "claude", 30, 260, "", 170);
+    await $.sleep(500);
+    $.say("Another agent claims it, and the claim tells it who held the task before and which files moved while they did.");
+    await $.packet([$.side(B2, "r"), $.side(card, "l")], "task_next", "h-claude", 900);
+    $.st(card, "claimed"); $.who(card, "claude-code:af31", "claude");
+    $.ev("#7", "claimed", "claude-code:af31", "round 2");
+    $.bubble(250, 240, 'previously: "codex:9f2c went quiet until the lease expired, and these files moved: src/export.rs"', "soft", 3200);
+    await $.to(card, { y: 250 }, 700);
+    await $.sleep(2400);
+  };
+
+  // Two agents, one file.
+  SCRIPTS.scope = async function ($) {
+    var A = $.agent("codex:9f2c", "codex", 20, 40, "", 172);
+    var Bq = $.agent("claude-code:af31", "claude", 608, 40, "", 172);
+    var tree = $.add("box tree", [
+      '<div class="f dir">src/</div>',
+      '<div class="f" data-f="src/config.rs"><i class="a"></i><i class="b"></i> config.rs<span class="tagr"></span></div>',
+      '<div class="f" data-f="src/lib.rs"><i class="a"></i><i class="b"></i> lib.rs<span class="tagr"></span></div>',
+      '<div class="f dir">tests/</div>',
+      '<div class="f" data-f="tests/config.rs"><i class="a"></i><i class="b"></i> config.rs<span class="tagr"></span></div>',
+      '<div class="f" data-f="tests/cli.rs"><i class="a"></i><i class="b"></i> cli.rs<span class="tagr"></span></div>',
+      '<div class="f dir">docs/</div>',
+      '<div class="f" data-f="docs/guide.md"><i class="a"></i><i class="b"></i> guide.md<span class="tagr"></span></div>'
+    ].join(""), 290, 30, { w: 220 });
+    var f = function (p) { return tree.querySelector('[data-f="' + p + '"]'); };
+    var mark = function (p, who) { f(p).querySelector("i." + who).classList.add("on"); };
+    var cA = $.card(4, "Port the config loader", 20, 100, { w: 172, status: "claimed" });
+    $.who(cA, "codex", "codex");
+    await $.sleep(400);
+    $.say("Codex holds #4 and declares the files it expects to touch: <code>src/config.rs</code> and <code>tests/config.rs</code>.");
+    await $.packet([$.side(cA, "r"), [300, 130]], 'paths: ["src/config.rs", "tests/config.rs"]', "h-codex", 1000);
+    mark("src/config.rs", "a"); mark("tests/config.rs", "a");
+    $.ev("#4", "scoped", "codex:9f2c", "src/config.rs, tests/config.rs");
+    await $.sleep(1100);
+    var cB = $.card(7, "Rewrite the loader tests", 608, 100, { w: 172, status: "claimed" });
+    $.who(cB, "claude-code", "claude");
+    await $.sleep(400);
+    $.say("Claude Code claims #7 and declares the glob <code>tests/**</code>. Nothing has been written yet, but the globs already overlap.");
+    await $.packet([$.side(cB, "l"), [500, 210]], 'paths: ["tests/**"]', "h-claude", 1000);
+    mark("tests/config.rs", "b"); mark("tests/cli.rs", "b");
+    $.cls(f("tests/config.rs"), "hit");
+    f("tests/config.rs").querySelector(".tagr").innerHTML = '<span class="bad">overlap</span>';
+    $.flash(tree, "--red");
+    $.ev("#7", "scoped", "claude-code:af31", "tests/** ∩ tests/config.rs");
+    $.bubble(520, 150, '"overlaps": ["tests/** overlaps tests/config.rs on task 4, held by codex:9f2c"]<br><b>advice:</b> tell the human before editing those files', "bad", 4200);
+    await $.sleep(1200);
+    var agents = $.add("box", '<h5>$ hird agents</h5><div class="code">codex:9f2c        #4 in_progress  src/config.rs, tests/config.rs<br>claude-code:af31  #7 claimed      tests/**<br><span class="warn">    !!  tests/** also claimed by codex:9f2c on #4</span></div>', 120, 300, { w: 560 });
+    await $.sleep(3000);
+    $.say("Then both agents decide their part is small, and both edit the file. The witness watches the working tree and sees it move under both tasks.");
+    await $.packet([$.side(cA, "r"), $.side(f("tests/config.rs"), "l")], "edit", "h-codex", 700);
+    f("tests/config.rs").querySelector(".tagr").innerHTML = '<span class="bad">modified ×1</span>';
+    $.ev("#4", "witnessed", "codex:9f2c", "tests/config.rs (modified)");
+    await $.packet([$.side(cB, "l"), $.side(f("tests/config.rs"), "r")], "edit", "h-claude", 700);
+    f("tests/config.rs").querySelector(".tagr").innerHTML = '<span class="bad">modified ×2</span>';
+    $.ev("#7", "contended", "claude-code:af31", "tests/config.rs moved under #4 and #7");
+    $.html(agents, ".code", 'codex:9f2c        #4 in_progress  src/config.rs, tests/config.rs<br>claude-code:af31  #7 in_progress  tests/**<br><span class="bad">    !!  tests/config.rs CHANGED under both — contended</span>');
+    $.flash(agents, "--red");
+    $.stamp([400, 180], "contended", "bad", 1800);
+    $.say("The overlap is no longer hypothetical. Both agents are told while there is still time to re-read the file, not at merge time.");
+    await $.sleep(2600);
+    $.say("And by default <code>task_next</code> doesn't hand out work that would collide, so a third agent asking for work gets the task in <code>docs/</code>.");
+    var C = $.agent("copilot:7b10", "copilot", 20, 200, "", 172);
+    await $.sleep(500);
+    await $.packet([$.side(C, "r"), [300, 250]], "task_next", "h-copilot", 800);
+    mark("docs/guide.md", "a");
+    f("docs/guide.md").querySelector("i.a").style.background = "var(--copilot)";
+    f("docs/guide.md").querySelector(".tagr").innerHTML = '<span class="ok">#9 · free</span>';
+    $.ev("#9", "claimed", "copilot:7b10", "docs/** — no overlap");
+    await $.sleep(1800);
+  };
+
+  // Memory that knows its footing.
+  SCRIPTS.recall = async function ($) {
+    var file = $.add("box", '<h5>src/config.rs</h5><div class="code">sha <b class="hash">a1b2c3</b></div>', 300, 30, { w: 200 });
+    var shelf = $.add("col", "<span>memory · assertions</span>", 540, 140, { w: 246, h: 150 });
+    var A = $.agent("codex:9f2c", "codex", 20, 30, "#4", 170);
+    $.say("Codex is working #4 on <code>src/config.rs</code>. It finds something worth keeping and calls <code>mem_store</code>.");
+    await $.sleep(1200);
+    var fact = $.el("fact", 'the loader reads HIRD_DB before the config file<div class="src">src/config.rs @ a1b2c3 · <span class="badge2 ok">firm</span></div>', 20, 90, { op: 0 });
+    await $.pop(fact);
+    await $.packet([$.side(A, "r"), [540, 160]], "mem_store", "h-codex", 900);
+    await $.to(fact, { x: 548, y: 172 }, 800);
+    $.wire([[500, 60], [520, 60], [520, 200], [548, 200]], "flow");
+    $.ev("#4", "asserted", "codex:9f2c", "anchored to src/config.rs @ a1b2c3");
+    $.say("The fact is anchored to the file it was read from, including the file's content hash at that moment.");
+    await $.sleep(2000);
+    var Bq = $.agent("claude-code:af31", "claude", 20, 160, "", 170);
+    await $.sleep(400);
+    $.say("Later, Claude Code claims #7, <em>Audit the loader</em>, and declares <code>src/*.rs</code>. Nobody searched, and neither task mentions the other.");
+    await $.packet([$.side(Bq, "r"), [540, 200]], 'task_claim 7 · paths ["src/*.rs"]', "h-claude", 1000);
+    var copy = $.el("fact", fact.innerHTML, 548, 172, { op: 1, z: 25 });
+    await $.to(copy, { x: 20, y: 214, s: 0.92 }, 900);
+    $.ev("#7", "claimed", "claude-code:af31", "recalled 1 fact");
+    $.bubble(230, 214, '<b>recalled</b> · why: learned on task 4 (Port the config loader), working src/config.rs', "soft", 3000);
+    $.say("The claim comes back with that fact attached. <code>src/*.rs</code> covers <code>src/config.rs</code>, and the same intersection the collision detector uses decides it.");
+    await $.sleep(3200);
+    await $.out(copy);
+    $.say("Days pass and someone rewrites <code>src/config.rs</code>. Nobody tells hird.");
+    $.flash(file, "--yellow");
+    $.html(file, ".hash", '<span class="warn">7e0c41</span>');
+    $.ev("—", "witnessed", "—", "src/config.rs (modified)");
+    await $.sleep(900);
+    $.html(fact, '.src', 'src/config.rs @ a1b2c3 · <span class="badge2 warn">shaky</span>');
+    $.flash(fact, "--yellow");
+    $.say("The fact remembers what the file said, and the file no longer says it. So it is now <strong>shaky</strong>. That doesn't mean false, it means unverified.");
+    await $.sleep(2400);
+    var C = $.agent("copilot:7b10", "copilot", 20, 300, "", 170);
+    await $.sleep(400);
+    await $.packet([$.side(C, "r"), [540, 240]], "task_claim 9 · src/config.rs", "h-copilot", 1000);
+    var c2 = $.el("fact", fact.innerHTML, 548, 172, { op: 1, z: 25 });
+    await $.to(c2, { x: 210, y: 300, s: 0.92 }, 900);
+    $.bubble(210, 250, '<b>caution:</b> src/config.rs has changed since this was recorded — re-read before relying on it', "bad", 2800);
+    $.say("It still arrives, but with a caution attached. Those are exactly the facts where opening the file is worth it.");
+    await $.sleep(3000);
+    $.say("Copilot re-reads the file, finds the fact still holds, and stores it again. Saying it again is how an agent says it checked.");
+    await $.packet([$.side(C, "r"), [540, 240]], "mem_store (same fact)", "h-copilot", 900);
+    await $.out(c2);
+    $.html(fact, '.src', 'src/config.rs @ 7e0c41 · <span class="badge2 ok">firm</span>');
+    $.flash(fact, "--green");
+    $.ev("#9", "asserted", "copilot:7b10", "re-anchored @ 7e0c41");
+    await $.sleep(1800);
+  };
+
+  // No agent reviews its own work.
+  SCRIPTS.review = async function ($) {
+    var X = $.agent("codex:43em", "codex", 20, 40, "", 170);
+    var Y = $.agent("claude-code:af31", "claude", 610, 40, "", 170);
+    var work = $.card(1, "Port the config loader", 300, 24, { w: 200, cls: "big" });
+    $.note(work, "⟲ review = true");
+    $.say("#1 was filed with <code>--review</code>. That's the whole opt-in. It says nothing about who reviews or when.");
+    await $.sleep(1300);
+    await $.packet([$.side(X, "r"), $.side(work, "l")], "task_claim 1", "h-codex", 800);
+    $.st(work, "in_progress"); $.who(work, "codex", "codex");
+    $.ev("#1", "claimed", "codex:43em", "Port the config loader");
+    await $.sleep(1200);
+    $.say("Codex finishes. The completion files review <b>#2</b>, scoped to the files the witness saw move and carrying the diff.");
+    await $.packet([$.side(X, "r"), $.side(work, "l")], "task_complete", "h-codex", 800);
+    $.st(work, "done"); $.ev("#1", "completed", "codex:43em", "review_filed: 2");
+    var rv = $.card(2, "Review: Port the config loader", 300, 190, { w: 200, cls: "big review" });
+    $.note(rv, "diff · src/config.rs +18 −6");
+    $.wire([[400, 92], [400, 190]], "flow");
+    await $.sleep(1500);
+    $.say("Codex asks for more work. It's told the queue isn't idle, there's a review waiting, but this harness may not take it.");
+    await $.packet([$.side(X, "r"), $.side(rv, "l")], "task_next", "h-codex", 800);
+    $.stamp($.side(rv, "l", -20), "recused", "bad", 1800);
+    $.bubble(20, 100, 'recused #2: "not whoever worked task 1 — that was codex:43em, so this needs another harness"', "bad", 3000);
+    await $.sleep(3000);
+    $.say("Claude Code takes the review, reads the diff, and finds a bug.");
+    await $.packet([$.side(Y, "l"), $.side(rv, "r")], "task_claim 2", "h-claude", 800);
+    $.st(rv, "in_progress"); $.who(rv, "claude-code", "claude");
+    $.ev("#2", "claimed", "claude-code:af31", "review");
+    var diff = $.add("box", '<div class="code"><span class="ok">+ let path = file.or(env);</span><br><span class="bad">− let path = env.or(file);</span></div>', 560, 120, { w: 220 });
+    await $.sleep(1800);
+    await $.packet([$.side(Y, "l"), $.side(rv, "r")], 'verdict: "sent_back"', "bad", 800);
+    $.out(diff);
+    $.st(rv, "done"); $.stamp($.ctr(rv), "sent back", "bad", 1500);
+    $.ev("#2", "completed", "claude-code:af31", "verdict sent_back");
+    await $.sleep(600);
+    $.say("In the same transaction, #1 reopens with the findings added to its brief. The next agent to claim it gets exactly what must change.");
+    $.st(work, "open"); $.who(work, "");
+    $.note(work, '<span class="bad">+ findings: invert the precedence in load()</span>');
+    $.ev("#1", "reopened", "claude-code:af31", "findings appended");
+    await $.sleep(1300);
+    await $.out(rv);
+    await $.packet([$.side(X, "r"), $.side(work, "l")], "task_claim 1", "h-codex", 800);
+    $.st(work, "in_progress"); $.who(work, "codex", "codex");
+    $.say("The author is free to take it back. It fixes the bug and completes, which files a fresh review, recused the same way.");
+    await $.sleep(1300);
+    await $.packet([$.side(X, "r"), $.side(work, "l")], "task_complete", "h-codex", 800);
+    $.st(work, "done");
+    var rv2 = $.card(3, "Review: Port the config loader", 300, 190, { w: 200, cls: "big review" });
+    $.note(rv2, "round 2 · diff +2 −2");
+    $.ev("#1", "completed", "codex:43em", "review_filed: 3");
+    await $.sleep(1000);
+    await $.packet([$.side(Y, "l"), $.side(rv2, "r")], "task_claim 3", "h-claude", 800);
+    $.st(rv2, "in_progress"); $.who(rv2, "claude-code", "claude");
+    await $.sleep(1200);
+    await $.packet([$.side(Y, "l"), $.side(rv2, "r")], 'verdict: "upheld"', "good", 800);
+    $.st(rv2, "done"); $.stamp($.ctr(rv2), "upheld", "good", 1600);
+    $.ev("#3", "completed", "claude-code:af31", "verdict upheld");
+    $.note(work, '<span class="ok">✓ done, and seen to be done by claude-code</span>');
+    $.flash(work, "--green");
+    $.say("Upheld. The card now reads <strong>done, and seen to be done</strong>, by a harness that provably didn't do the work.");
+    await $.sleep(2600);
+  };
+
+  // A question stops the churn.
+  SCRIPTS.question = async function ($) {
+    var A = $.agent("codex:9f2c", "codex", 20, 40, "#42", 170);
+    var Bq = $.agent("claude-code:af31", "claude", 20, 170, "", 170);
+    var C = $.agent("copilot:7b10", "copilot", 20, 300, "asleep", 170);
+    $.cls(C, "sleep");
+    var you = $.agent("you", "human", 620, 300, "the human", 160);
+    var hook = $.add("box", '<h5>dispatch_hook</h5><div class="code">./wake-an-agent.sh</div>', 600, 40, { w: 180 });
+    var card = $.card(42, "Drop the legacy config format", 300, 40, { w: 210, cls: "big", status: "in_progress" });
+    $.who(card, "codex", "codex");
+    var other = $.card(43, "Add --json to ls", 300, 180, { w: 210, cls: "big" });
+    $.say("Codex is working #42 and reaches a decision only you can make. It hands the task back and attaches a <code>question</code>.");
+    await $.sleep(1500);
+    await $.packet([$.side(A, "r"), $.side(card, "l")], "task_release + question", "h-codex", 900);
+    $.st(card, "open", "awaits answer"); $.who(card, "");
+    $.cls(card, "blocked");
+    $.note(card, '<span class="warn">? Must the old config format remain readable?</span>');
+    $.sub(A, "");
+    $.ev("#42", "released", "codex:9f2c", "question asked");
+    await $.sleep(1500);
+    $.say("The task is <code>open</code> but not claimable. <code>task_next</code> skips it, so it doesn't get passed from agent to agent with nobody able to finish it.");
+    await $.packet([$.side(Bq, "r"), $.side(card, "l")], "task_next", "h-claude", 800);
+    $.stamp($.ctr(card), "skipped", "warn", 1000);
+    await $.sleep(500);
+    await $.packet([$.side(card, "b"), $.side(other, "t")], "→ #43", "ghost", 500);
+    $.st(other, "claimed"); $.who(other, "claude-code", "claude"); $.sub(Bq, "#43");
+    $.ev("#43", "claimed", "claude-code:af31");
+    await $.sleep(1500);
+    $.say("A question is the one stall no agent can clear, so it waits for you. <code>hird ls</code>, <code>hird show</code> and the TUI status bar all mark it.");
+    $.bubble(560, 250, "· 1 awaiting you", "soft", 2200);
+    await $.sleep(2400);
+    $.say('You answer: <code>hird answer 42 "Yes; keep it for one release"</code>.');
+    await $.packet([$.side(you, "t"), $.side(card, "r")], "hird answer 42", "h-human", 1000);
+    $.cls(card, "blocked", false);
+    $.st(card, "open");
+    $.note(card, '<span class="ok">A: Yes; keep it for one release</span>');
+    $.ev("#42", "answered", "you");
+    await $.sleep(700);
+    $.say("The answer makes #42 claimable and wakes the dispatch hook with <code>HIRD_EVENT=answered</code>. The hook wakes whoever it wakes. hird never assigns.");
+    $.flash(hook);
+    $.html(hook, ".code", "./wake-an-agent.sh<br><b>HIRD_EVENT=answered</b> HIRD_TASK=42");
+    await $.packet([$.side(hook, "b"), [690, 200], [200, 200], $.side(C, "t")], "wake", "ghost", 1300);
+    $.cls(C, "sleep", false); $.sub(C, "awake");
+    await $.sleep(500);
+    await $.packet([$.side(C, "r"), $.side(card, "l")], "task_next", "h-copilot", 900);
+    $.st(card, "claimed"); $.who(card, "copilot", "copilot"); $.sub(C, "#42");
+    $.ev("#42", "claimed", "copilot:7b10", "with the answer");
+    $.bubble(250, 115, "<b>Q</b> Must the old config format remain readable?<br><b>A</b> Yes; keep it for one release", "good", 3000);
+    $.say("The answer rides in the claim, next to the question, so the next agent can't miss the decision that unblocked the work.");
+    await $.sleep(3000);
+  };
+
+  // ------------------------------------------------------- factory pieces
+  var LANES = ["ready", "claimed", "built", "in_review", "approved", "merged"];
+  function crew($) {
+    return {
+      ana: $.agent("ana · builder", "claude", 14, 334, "claude-code", 182),
+      ben: $.agent("ben · reviewer", "codex", 210, 334, "codex", 182),
+      ci: $.agent("ci", "ci", 406, 334, "ci", 182),
+      dee: $.agent("dee · human", "human", 602, 334, "human", 182),
+    };
+  }
+  function lanes($, h) {
+    return $.board(LANES, { x: 10, y: 10, w: 780, h: h || 220, gap: 6, pad: 6, step: 62 });
+  }
+  var LANE = {}; LANES.forEach(function (n, i) { LANE[n] = i; });
+
+  SCRIPTS.line = async function ($) {
+    var B = lanes($);
+    var P = crew($);
+    var mv = function (c, st, label) { $.st(c, st, label); return B.put(c, LANE[st]); };
+    var call = function (who, c, label, cls) {
+      return $.packet([$.side(P[who], "t"), $.ctr(c)], label, cls || ("h-" + ({ ana: "claude", ben: "codex", ci: "ci", dee: "human" })[who]), 850);
+    };
+    $.say("A human files a release: three tasks. #2 and #3 wait on #1, and in a factory that means until #1 is <em>merged</em>, not just done.");
+    var c1 = B.place($.card(1, "Write fizzbuzz", 0, 0, { w: B.cardW, status: "ready", show: false }), 0); $.pop(c1);
+    await $.sleep(300);
+    var c2 = B.place($.card(2, "Test it", 0, 0, { w: B.cardW, status: "ready", show: false }), 0); $.pop(c2);
+    $.block(c2, true, "waits: #1 merged");
+    await $.sleep(300);
+    var c3 = B.place($.card(3, "Document it", 0, 0, { w: B.cardW, status: "ready", show: false }), 0); $.pop(c3);
+    $.block(c3, true, "waits: #1 merged");
+    await $.sleep(1500);
+    $.say("A builder asks for work and claims #1. The other agent asks for #2 by name and is refused, because #1 is not merged.");
+    await call("ana", c1, "task_next");
+    $.who(c1, "ana", "claude"); await mv(c1, "claimed");
+    $.ev("#1", "claimed", "ana/claude-code");
+    await call("ben", c2, "task_claim 2");
+    $.stamp($.ctr(c2), "#1 not merged", "bad", 1500);
+    await $.sleep(1500);
+    $.say("It builds, commits <code>fizzbuzz.py</code> and completes. The factory files a review, which the builder may not take.");
+    await call("ana", c1, "task_complete");
+    $.note(c1, "review filed"); await mv(c1, "built");
+    $.ev("#1", "completed", "ana/claude-code", "→ built");
+    await $.sleep(1200);
+    $.say("CI runs the tests and they fail. #1 goes back to <code>ready</code> with the output kept and an attempt counted.");
+    await call("ci", c1, 'factory_gate fail');
+    $.who(c1, ""); $.note(c1, '<span class="bad">attempt 1 · output kept</span>');
+    await mv(c1, "ready");
+    $.ev("#1", "gate fail", "ci", "test_parse_empty … FAILED");
+    await $.sleep(1000);
+    $.say("The rebuild is handed the failure, fixes it and completes again.");
+    await call("ana", c1, "task_next");
+    $.who(c1, "ana", "claude"); await mv(c1, "claimed");
+    await $.sleep(600);
+    await call("ana", c1, "task_complete");
+    $.note(c1, "review filed"); await mv(c1, "built");
+    $.ev("#1", "completed", "ana/claude-code", "attempt 2");
+    await $.sleep(600);
+    $.say("The other harness reviews it. Ben held none of the work, so the gate lets him in. He upholds it.");
+    await call("ben", c1, "task_claim review");
+    $.who(c1, "ben", "codex"); await mv(c1, "in_review");
+    await $.sleep(900);
+    await call("ben", c1, 'verdict: "upheld"');
+    $.note(c1, '<span class="ok">upheld</span>'); await mv(c1, "approved");
+    $.ev("#1", "upheld", "ben/codex", "→ approved");
+    await $.sleep(900);
+    $.say("<strong>Approved is not merged.</strong> The builder may not record a merge…");
+    await call("ana", c1, "factory_merge");
+    $.stamp($.ctr(c1, 0, 30), "needs ci or human", "bad", 1500);
+    $.ev("#1", "refused", "ana/claude-code", "merge needs ci|human; this connection is builder");
+    await $.sleep(1600);
+    $.say("…and CI may not either, while its latest report on #1 is a fail.");
+    await call("ci", c1, "factory_merge");
+    $.stamp($.ctr(c1, 0, 30), "last CI: fail", "bad", 1500);
+    $.ev("#1", "refused", "ci", "latest CI report is not a pass");
+    await $.sleep(1600);
+    $.say("CI passes the current head, then merges with evidence: a commit SHA. #1 is <strong>in</strong>.");
+    await call("ci", c1, "factory_gate pass");
+    $.flash(c1, "--green");
+    await call("ci", c1, "factory_merge 4f2a9c1");
+    $.who(c1, ""); $.note(c1, "4f2a9c1"); await mv(c1, "merged");
+    $.ev("#1", "merged", "ci", "4f2a9c1");
+    await $.sleep(500);
+    $.say("Merging is what releases the work that was waiting. #2 and #3 are free now.");
+    $.block(c2, false); $.block(c3, false);
+    $.stamp([400, 150], "released #2 #3", "good", 1600);
+    await $.sleep(2000);
+  };
+
+  SCRIPTS.escalate = async function ($) {
+    var B = lanes($, 200);
+    var esc = $.add("col red", "<span>escalated</span>", 10, 216, { w: 254, h: 100 });
+    var P = crew($);
+    var H = { ana: "claude", ben: "codex", ci: "ci", dee: "human" };
+    var call = function (who, c, label) { return $.packet([$.side(P[who], "t"), $.ctr(c)], label, "h-" + H[who], 750); };
+    var c = B.place($.card(3, "Fix the flaky clock test", 0, 0, { w: B.cardW, status: "ready", show: false }), 0);
+    $.pop(c);
+    $.say("#3 is a flaky test that won't go quietly. The factory runs with <code>max_attempts = 3</code>.");
+    await $.sleep(1500);
+    for (var i = 1; i <= 3; i++) {
+      await call("ana", c, "task_next");
+      $.who(c, "ana", "claude"); $.st(c, "claimed"); await B.put(c, LANE.claimed, 500);
+      await call("ana", c, "task_complete");
+      $.st(c, "built"); await B.put(c, LANE.built, 500);
+      await call("ci", c, "factory_gate fail");
+      $.ev("#3", "gate fail", "ci", "attempt " + i + " of 3");
+      if (i < 3) {
+        $.say("CI fails it: attempt " + i + " of 3. Back to ready, with the output kept for the next try.");
+        $.who(c, ""); $.note(c, '<span class="bad">attempt ' + i + "/3</span>"); $.st(c, "ready");
+        await B.put(c, LANE.ready, 500);
+        await $.sleep(700);
+      }
+    }
+    $.say("The third rejection isn't a fourth try. The queue <strong>asks a human</strong> instead, and until the question is answered nobody can claim the work.");
+    B.take(c); $.who(c, ""); $.st(c, "escalated"); $.note(c, '<span class="bad">3/3 · asks a human</span>');
+    await $.to(c, { x: 80, y: 252 }, 700);
+    $.ev("#3", "escalated", "—", "max_attempts reached");
+    $.bubble(280, 236, "Rejected 3 times. The test fails on CI only, at 23:59. What should it do?", "soft", 3000);
+    await $.sleep(1200);
+    await call("ana", c, "task_next");
+    $.stamp($.ctr(c), "not claimable", "bad", 1300);
+    await $.sleep(1800);
+    $.say('Dee, the human, answers: <code>factory_decide answer "Use a fake clock in the test."</code>');
+    await call("dee", c, "factory_decide answer");
+    $.st(c, "ready"); $.note(c, '<span class="ok">A: use a fake clock</span>');
+    $.ev("#3", "answered", "dee/human", "Use a fake clock in the test.");
+    B.lists[0].push(c); B.layout(700);
+    await $.sleep(900);
+    $.say("The answer rides in the next claim, along with every attempt before it. This time it goes through.");
+    await call("ana", c, "task_next");
+    $.who(c, "ana", "claude"); $.st(c, "claimed"); await B.put(c, LANE.claimed, 500);
+    $.bubble(c._s.x - 20, c._s.y + 52, "brief + 3 attempts + answer: use a fake clock", "soft", 1800);
+    await $.sleep(900);
+    await call("ana", c, "task_complete"); $.st(c, "built"); await B.put(c, LANE.built, 500);
+    await call("ci", c, "factory_gate pass"); $.flash(c, "--green");
+    await call("ben", c, "review: upheld"); $.who(c, "ben", "codex"); $.st(c, "approved"); await B.put(c, LANE.approved, 500);
+    await call("dee", c, "factory_merge …/pull/3"); $.who(c, ""); $.st(c, "merged"); $.note(c, "…/pull/3"); await B.put(c, LANE.merged, 600);
+    $.ev("#3", "merged", "dee/human", "…/pull/3");
+    $.say("Merged, by the human this time, with a PR URL as evidence. A question that only a human can answer goes to a human.");
+    await $.sleep(2000);
+  };
+
+  SCRIPTS.gate = async function ($) {
+    var gate = $.add("box", '<h5>the gate</h5><div class="code">inside the claim\'s own transaction</div><div class="code rule" style="margin-top:10px;min-height:5.5em"></div>', 300, 90, { w: 200, h: 170 });
+    var ok = $.add("col", "<span>✓ allowed</span>", 540, 14, { w: 250, h: 190 });
+    var no = $.add("col red", "<span>✕ refused</span>", 540, 214, { w: 250, h: 196 });
+    var roster = $.add("box", '<h5>roster</h5><div class="code">ana  builder+reviewer  claude-code<br>ben  builder+reviewer  codex<br>cy   reviewer          codex<br>ci   ci<br>dee  human</div>', 14, 14, { w: 262 });
+    $.say("Every request passes through the gate, and roles come only from the roster. Ben builds #2.");
+    var okL = [], noL = [];
+    var reqs = [
+      ["ben", "codex", "task_claim #2", true, "builder · work task · deps merged"],
+      ["ben", "codex", "claim review of #2", false, "no one reviews their own work"],
+      ["cy", "codex", "claim review of #2", false, "codex held #2 · reviewer_harness_differs"],
+      ["ana", "claude", "claim review of #2", true, "reviewer · claude-code never held #2"],
+      ["ci", "ci", "task_claim #3", false, "ci may not claim anything"],
+      ["ana", "claude", "task_claim #5", false, "#5 waits on #2, which is approved but not merged"],
+      ["ana", "claude", "factory_merge #2", false, "recording a merge needs ci or human; this is builder"],
+      ["ci", "ci", "factory_merge #2 4f2a9c1", true, "ci · approved · latest CI report: pass"],
+    ];
+    var says = [
+      "Ben builds #2. He is a builder, it is a work task, and its dependencies are merged.",
+      "Ben asks to review his own work. Refused.",
+      "Cy is a reviewer who never touched #2, but cy runs codex, like ben. Under <code>reviewer_harness_differs</code> that is the same harness reading its own homework.",
+      "Ana runs a different harness and never held #2. The review is hers.",
+      "CI reports and merges. It never claims.",
+      "Nothing builds on unmerged work. Approved can still fail CI.",
+      "Approved is not merged, and a builder can't record a merge.",
+      "CI merges approved work whose latest run passed, with evidence.",
+    ];
+    for (var i = 0; i < reqs.length; i++) {
+      var r = reqs[i];
+      $.say(says[i]);
+      var pill = $.el("pkt h-" + r[1], r[0] + " → " + r[2], 20, 0, { op: 0 });
+      pill._s.y = 230 + (i % 2) * 10; pill.style.transform = "translate(20px," + pill._s.y + "px)";
+      await $.pop(pill);
+      await $.at(pill, [400, 120], 800);
+      $.html(gate, ".rule", "checking…");
+      $.flash(gate);
+      await $.sleep(600);
+      $.html(gate, ".rule", '<span class="' + (r[3] ? "ok" : "bad") + '">' + (r[3] ? "✓ " : "✕ ") + r[4] + "</span>");
+      $.cls(gate, r[3] ? "pass" : "stop", true);
+      await $.sleep(1000);
+      var list = r[3] ? okL : noL, base = r[3] ? 46 : 246;
+      if (list.length >= 4) { var old = list.shift(); $.out(old); list.forEach(function (p, k) { $.to(p, { y: base + k * 38 }, 300); }); }
+      $.cls(pill, "bad", !r[3]); $.cls(pill, "good", r[3]);
+      await $.to(pill, { x: 552, y: base + list.length * 38 }, 700);
+      list.push(pill);
+      $.ev(r[0], r[3] ? "allowed" : "refused", r[2], r[3] ? "" : r[4]);
+      $.cls(gate, "pass", false); $.cls(gate, "stop", false);
+      $.html(gate, ".rule", "");
+      await $.sleep(500);
+    }
+    $.say("Eight requests, four refused. Each refusal happens inside the same transaction as the claim, so there is no race to win.");
+    await $.sleep(1500);
+  };
+
+  // ------------------------------------------------------------- server
+  SCRIPTS.request = async function ($) {
+    var callers = {
+      ana: $.agent("ana · laptop", "claude", 10, 40, "claude-code", 158),
+      ben: $.agent("ben · cloud", "codex", 10, 120, "codex", 158),
+      x: $.agent("a stranger", "none", 10, 200, "?", 158),
+    };
+    var names = ["1 · the wire", "2 · bearer()", "3 · roster lookup", "4 · the endpoint", "5 · the queue"];
+    var S = names.map(function (n, i) { return $.add("box", "<h5>" + n + '</h5><div class="code">waiting…</div>', 188 + i * 122, 60, { w: 114, h: 150 }); });
+    var resp = $.add("box", '<h5>what came back</h5><div class="code">—</div>', 188, 240, { w: 602 });
+    $.add("label", "each stage is what hird-server really does to a request", 188, 222);
+    var clear = function () { S.forEach(function (s) { $.cls(s, "live", false); $.cls(s, "pass", false); $.cls(s, "stop", false); $.cls(s, "dim", false); $.html(s, ".code", "…"); }); $.html(resp, ".code", "—"); };
+    var run = async function (who, label, h, steps, stopAt, answer, okAnswer) {
+      clear();
+      var start = $.side(callers[who], "r");
+      var pts = [start];
+      var end = stopAt == null ? 5 : stopAt + 1;
+      for (var i = 0; i < end; i++) {
+        pts = [i === 0 ? start : [S[i - 1]._s.x + 57, 136]];
+        pts.push([S[i]._s.x + 57, 136]);
+        await $.packet(pts, label, h, i === 0 ? 700 : 450);
+        $.cls(S[i], "live");
+        $.html(S[i], ".code", steps[i]);
+        await $.sleep(650);
+        $.cls(S[i], "live", false);
+        $.cls(S[i], i === stopAt ? "stop" : "pass");
+        if (i === stopAt) { for (var k = i + 1; k < 5; k++) { $.cls(S[k], "dim"); $.html(S[k], ".code", "never reached"); } break; }
+      }
+      var from = [S[end - 1]._s.x + 57, 136];
+      await $.packet([from, [from[0], 228], [start[0] + 30, 228], start], okAnswer ? "200" : "401", okAnswer ? "good" : "bad", 900);
+      $.html(resp, ".code", answer);
+      $.flash(resp, okAnswer ? "--green" : "--red");
+    };
+    $.say("Ana's harness sends <code>task_next</code> with the bearer token the roster gave her.");
+    await run("ana", "task_next", "h-claude", [
+      "POST /<br>Bearer <b>3f9c…7b21</b>", '<span class="ok">token = 3f9c…</span>', '<span class="ok">→ ana</span><br>project /srv/acme', "<b>ana/claude-code:z55d</b><br>built at startup", "claim seq 12<br>1 row changed"
+    ], null, '<span class="ok">200</span> · {"claimed": 12, "title": "Port the config loader", …}', true);
+    $.ev("#12", "claimed", "ana/claude-code:z55d", "via HTTP");
+    await $.sleep(2200);
+    $.say("A stranger sends the same call with no Authorization header. It is refused before the database is touched.");
+    await run("x", "task_next", "h-none", ["POST /<br>(no header)", '<span class="bad">no Bearer</span>'], 1,
+      '<span class="bad">401</span> · WWW-Authenticate: Bearer realm="hird" · this queue is not open to unnamed callers', false);
+    $.ev("—", "401", "unnamed", "no token");
+    await $.sleep(2200);
+    $.say("This time the stranger invents a token. It gets the <strong>same</strong> answer, so the response doesn't reveal which tokens are real.");
+    await run("x", "task_claim 12", "h-none", ["POST /<br>Bearer <b>0000…beef</b>", '<span class="ok">token = 0000…</span>', '<span class="bad">endpoints.get → None</span>'], 2,
+      '<span class="bad">401</span> · WWW-Authenticate: Bearer realm="hird" · this queue is not open to unnamed callers', false);
+    $.ev("—", "401", "unnamed", "unknown token");
+    await $.sleep(2200);
+    $.say("Ben is in the roster, but he asks for #12, which Ana already holds. That is a normal answer from the queue, not an error.");
+    await run("ben", "task_claim 12", "h-codex", [
+      "POST /<br>Bearer <b>a70b…44de</b>", '<span class="ok">token = a70b…</span>', '<span class="ok">→ ben</span><br>harness pinned: codex', "<b>ben/codex:k2p8</b>", '<span class="warn">0 rows changed</span>'
+    ], null, '<span class="ok">200</span> · task 12 is claimed by ana/claude-code:z55d until 14:47:00Z', true);
+    $.ev("#12", "contended", "ben/codex:k2p8");
+    await $.sleep(2400);
+  };
+
+  SCRIPTS.identity = async function ($) {
+    var server = $.add("box", '<h5>hird-server</h5><div class="code">roster entry for this token:</div><div class="code ent" style="margin-top:6px;min-height:3em">—</div>', 300, 40, { w: 200, h: 170 });
+    var built = $.add("box", '<h5>the session it built</h5><div class="code actor" style="font-size:15px;margin-top:6px">—</div>', 560, 80, { w: 226 });
+    $.add("label", "this actor string goes on every claim, event and assertion", 470, 150);
+    var round = async function (client, fields, ent, actor, say1, say2, say3) {
+      $.say(say1);
+      var box = $.add("box", "<h5>what the client sent</h5>" + fields.map(function (f, i) { return '<div class="code f' + i + '">' + f[0] + "</div>"; }).join(""), 14, 40, { w: 250 });
+      var tok = $.add("pkt " + client.h, client.tok, 30, 220);
+      await $.sleep(1600);
+      await $.at(tok, [400, 120], 900);
+      $.html(server, ".ent", ent);
+      $.flash(server);
+      await $.out(tok);
+      $.say(say2);
+      for (var i = 0; i < fields.length; i++) {
+        var el = box.querySelector(".f" + i);
+        await $.sleep(500);
+        if (fields[i][1]) { el.classList.add("ok"); el.innerHTML += " ✓"; }
+        else { el.classList.add("strike"); }
+      }
+      await $.sleep(900);
+      $.say(say3);
+      $.html(built, ".actor", actor);
+      $.flash(built, "--green");
+      await $.sleep(3200);
+      await $.out(box);
+      $.html(built, ".actor", "—"); $.html(server, ".ent", "—");
+    };
+    await round({ h: "h-claude", tok: "Bearer 3f9c… (ana)" },
+      [['clientInfo.name: "copilot"', true], ['user: "root"', false], ['X-Hird-Identity: "ben"', false]],
+      "identity <b>ana</b><br>harness: <i>unpinned</i>",
+      "<b>ana/copilot:z55d</b>",
+      "Ana's token, but the client calls itself <code>copilot</code> and also claims to be <code>root</code>, and <code>ben</code>.",
+      "The token resolves to Ana. Her harness is unpinned, so the client may say <em>what</em> it is. It may never say <em>who</em> it is.",
+      "The person comes from the roster, the harness from the client because nothing pinned it, and the session suffix is new for each connection.");
+    await round({ h: "h-codex", tok: "Bearer a70b… (ben)" },
+      [['clientInfo.name: "claude-code"', false], ['user: "ana"', false]],
+      "identity <b>ben</b><br>harness: <b>codex</b> (pinned)",
+      "<b>ben/codex:k2p8</b>",
+      "Ben's token. This client claims to be Claude Code, run by Ana.",
+      "Ben's roster entry pins his harness to <code>codex</code>, so this time even the <em>what</em> is ignored.",
+      "No connection can reach a name it wasn't given. Being wrong about the harness costs a badge, and the person is never up to the client.");
+  };
+
+  SCRIPTS.wireRace = async function ($) {
+    var ana = $.agent("ana · laptop", "claude", 14, 60, "claude-code", 160);
+    var ben = $.agent("ben · cloud", "codex", 14, 300, "codex", 160);
+    var net = $.add("box", '<h5>the internet</h5><div class="code">TLS → MCP / HTTP</div>', 200, 180, { w: 130 });
+    var srv = $.add("col", "<span>hird-server</span>", 360, 30, { w: 210, h: 360 });
+    var ea = $.add("box", '<h5>endpoint</h5><div class="code">ana/claude-code:z55d</div>', 375, 70, { w: 180 });
+    var eb = $.add("box", '<h5>endpoint</h5><div class="code">ben/codex:k2p8</div>', 375, 290, { w: 180 });
+    var mx = $.add("box", '<h5>Shared { Mutex&lt;Db&gt; }</h5><div class="code">one connection at a time</div>', 375, 180, { w: 180 });
+    var db = $.db(620, 166, "SQLite", "one file", 150);
+    $.wire([$.side(ana, "r"), [265, 180]]);
+    $.wire([$.side(ben, "r"), [265, 230]]);
+    $.wire([[330, 205], [360, 205]]);
+    $.wire([[555, 215], [620, 215]]);
+    $.say("Ana on her laptop and Ben in a cloud container both reach for <b>#42</b> at the same moment.");
+    await $.sleep(1500);
+    $.packet([$.side(ana, "r"), [265, 200], $.side(ea, "l")], "task_claim 42", "h-claude", 1300);
+    await $.packet([$.side(ben, "r"), [265, 210], $.side(eb, "l")], "task_claim 42", "h-codex", 1300);
+    $.flash(ea); $.flash(eb);
+    $.say("Different tokens, different endpoints, different sessions. The only thing the two requests share is the file.");
+    await $.sleep(1600);
+    $.packet([$.side(ea, "b"), $.side(mx, "t")], "UPDATE … WHERE status='open'", "h-claude", 600);
+    await $.packet([$.side(eb, "t"), $.side(mx, "b")], "UPDATE … WHERE status='open'", "h-codex", 900);
+    $.flash(mx);
+    await $.packet([$.side(mx, "r"), [640, 215]], "ana: 1 row", "good", 600);
+    $.flash(db, "--green");
+    await $.packet([$.side(mx, "r"), [640, 215]], "ben: 0 rows", "bad", 600);
+    $.ev("#42", "claimed", "ana/claude-code:z55d", "over HTTP");
+    $.say("Same compare-and-set as on a laptop: one statement changes one row, the other changes none. Exactly one winner.");
+    $.packet([$.side(ea, "l"), [265, 200], $.side(ana, "r")], "claimed #42", "good", 1100);
+    await $.packet([$.side(eb, "l"), [265, 210], $.side(ben, "r")], "claimed by ana…", "bad", 1100);
+    await $.sleep(1800);
+    $.say("Why not sync two copies instead? Fade out the server and give each machine its own replica…");
+    [net, srv, ea, eb, mx, db].forEach(function (e) { $.to(e, { o: 0.12 }, 500); });
+    var dA = $.db(240, 30, "replica A", "status: open", 140);
+    var dB = $.db(240, 290, "replica B", "status: open", 140);
+    await $.sleep(1200);
+    $.packet([$.side(ana, "r"), [240, 76]], "claim 42", "h-claude", 700);
+    await $.packet([$.side(ben, "r"), [240, 336]], "claim 42", "h-codex", 700);
+    $.stamp([310, 76], "won ✓", "good", 0);
+    $.stamp([310, 336], "won ✓", "good", 0);
+    await $.sleep(900);
+    $.wire([[380, 76], [520, 200], [380, 336]], "hot");
+    $.stamp([600, 205], "two winners", "bad", 0);
+    $.say("…and both see <code>open</code>, both win, and the trails merge into two agents on one task. An append-only trail merges without coordination, but a claim needs one source of truth. One server in front of one file is that.");
+    await $.sleep(3500);
+  };
+
+  // ------------------------------------------------------------- wiring
+  document.querySelectorAll("figure.scene").forEach(function (fig) {
+    var s = new Scene(fig, SCRIPTS[fig.dataset.scene]);
+    ALL.push(s);
+  });
+  var io = new IntersectionObserver(function (entries) {
+    entries.forEach(function (e) {
+      var s = ALL.find(function (x) { return x.fig === e.target; });
+      s.visible = e.isIntersecting;
+      s.sync();
+    });
+  }, { threshold: 0.2 });
+  ALL.forEach(function (s) { io.observe(s.fig); });
+  document.addEventListener("visibilitychange", function () { ALL.forEach(function (s) { s.sync(); }); });
+
+  var last = performance.now();
+  function frame(now) {
+    var dt = Math.min(now - last, 100);
+    last = now;
+    for (var i = 0; i < ALL.length; i++) ALL[i].tick(dt);
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+
+  document.querySelectorAll("[data-speed]").forEach(function (b) {
+    b.addEventListener("click", function () {
+      SPEED = parseFloat(b.dataset.speed);
+      document.querySelectorAll("[data-speed]").forEach(function (x) { x.setAttribute("aria-pressed", String(x === b)); });
+      ALL.forEach(function (s) { s.sync(); });
+    });
+  });
+  var pa = document.getElementById("pause-all");
+  pa.addEventListener("click", function () {
+    var anyRunning = ALL.some(function (s) { return !s.paused; });
+    ALL.forEach(function (s) { s.setPaused(anyRunning); });
+    pa.textContent = anyRunning ? "play all" : "pause all";
+  });
+  if (REDUCED) pa.textContent = "play all";
+})();
+</script>
+</body>
+</html>
