@@ -114,7 +114,6 @@
   .agent.big { font-size: 14px; padding: 10px 12px; justify-content: center; }
   .agent.dead { border-style: dashed; filter: grayscale(1); opacity: 0.6; }
   .agent.dead .dot { background: transparent; border: 1.5px solid var(--ink-faint); }
-  .agent.sleep small::after { content: " zz"; }
 
   .card {
     background: var(--bg-raised); border: 1px solid var(--rule); border-left: 4px solid var(--sc, var(--ink-faint));
@@ -1368,10 +1367,10 @@
   var LANES = ["ready", "claimed", "built", "in_review", "approved", "merged"];
   function crew($) {
     return {
-      ana: $.agent("ana · builder", "claude", 14, 334, "claude-code", 182),
-      ben: $.agent("ben · reviewer", "codex", 210, 334, "codex", 182),
+      ana: $.agent("ana", "claude", 14, 334, "builder", 182),
+      ben: $.agent("ben", "codex", 210, 334, "reviewer", 182),
       ci: $.agent("ci", "ci", 406, 334, "ci", 182),
-      dee: $.agent("dee · human", "human", 602, 334, "human", 182),
+      dee: $.agent("dee", "human", 602, 334, "human", 182),
     };
   }
   function lanes($, h) {
@@ -1390,10 +1389,10 @@
     var c1 = B.place($.card(1, "Write fizzbuzz", 0, 0, { w: B.cardW, status: "ready", show: false }), 0); $.pop(c1);
     await $.sleep(300);
     var c2 = B.place($.card(2, "Test it", 0, 0, { w: B.cardW, status: "ready", show: false }), 0); $.pop(c2);
-    $.block(c2, true, "waits: #1 merged");
+    $.block(c2, true, "⏳ #1 merged");
     await $.sleep(300);
     var c3 = B.place($.card(3, "Document it", 0, 0, { w: B.cardW, status: "ready", show: false }), 0); $.pop(c3);
-    $.block(c3, true, "waits: #1 merged");
+    $.block(c3, true, "⏳ #1 merged");
     await $.sleep(1500);
     $.say("A builder asks for work and claims #1. The other agent asks for #2 by name and is refused, because #1 is not merged.");
     await call("ana", c1, "task_next");
@@ -1509,7 +1508,7 @@
     var gate = $.add("box", '<h5>the gate</h5><div class="code">inside the claim\'s own transaction</div><div class="code rule" style="margin-top:10px;min-height:5.5em"></div>', 300, 90, { w: 200, h: 170 });
     var ok = $.add("col", "<span>✓ allowed</span>", 540, 14, { w: 250, h: 190 });
     var no = $.add("col red", "<span>✕ refused</span>", 540, 214, { w: 250, h: 196 });
-    var roster = $.add("box", '<h5>roster</h5><div class="code">ana  builder+reviewer  claude-code<br>ben  builder+reviewer  codex<br>cy   reviewer          codex<br>ci   ci<br>dee  human</div>', 14, 14, { w: 262 });
+    var roster = $.add("box", '<h5>roster</h5><div class="code" style="white-space:pre">ana  builder+reviewer  claude-code<br>ben  builder+reviewer  codex<br>cy   reviewer          codex<br>ci   ci<br>dee  human</div>', 14, 14, { w: 262 });
     $.say("Every request passes through the gate, and roles come only from the roster. Ben builds #2.");
     var okL = [], noL = [];
     var reqs = [
@@ -1538,7 +1537,7 @@
       var pill = $.el("pkt h-" + r[1], r[0] + " → " + r[2], 20, 0, { op: 0 });
       pill._s.y = 230 + (i % 2) * 10; pill.style.transform = "translate(20px," + pill._s.y + "px)";
       await $.pop(pill);
-      await $.at(pill, [400, 120], 800);
+      await $.at(pill, [400, 72], 800);
       $.html(gate, ".rule", "checking…");
       $.flash(gate);
       await $.sleep(600);
@@ -1562,8 +1561,8 @@
   // ------------------------------------------------------------- server
   SCRIPTS.request = async function ($) {
     var callers = {
-      ana: $.agent("ana · laptop", "claude", 10, 40, "claude-code", 158),
-      ben: $.agent("ben · cloud", "codex", 10, 120, "codex", 158),
+      ana: $.agent("ana · laptop", "claude", 10, 40, "", 158),
+      ben: $.agent("ben · cloud", "codex", 10, 120, "", 158),
       x: $.agent("a stranger", "none", 10, 200, "?", 158),
     };
     var names = ["1 · the wire", "2 · bearer()", "3 · roster lookup", "4 · the endpoint", "5 · the queue"];
@@ -1619,7 +1618,7 @@
   SCRIPTS.identity = async function ($) {
     var server = $.add("box", '<h5>hird-server</h5><div class="code">roster entry for this token:</div><div class="code ent" style="margin-top:6px;min-height:3em">—</div>', 300, 40, { w: 200, h: 170 });
     var built = $.add("box", '<h5>the session it built</h5><div class="code actor" style="font-size:15px;margin-top:6px">—</div>', 560, 80, { w: 226 });
-    $.add("label", "this actor string goes on every claim, event and assertion", 470, 150);
+    $.add("label", "this actor string goes on every<br>claim, event and assertion", 560, 160);
     var round = async function (client, fields, ent, actor, say1, say2, say3) {
       $.say(say1);
       var box = $.add("box", "<h5>what the client sent</h5>" + fields.map(function (f, i) { return '<div class="code f' + i + '">' + f[0] + "</div>"; }).join(""), 14, 40, { w: 250 });
@@ -1661,8 +1660,8 @@
   };
 
   SCRIPTS.wireRace = async function ($) {
-    var ana = $.agent("ana · laptop", "claude", 14, 60, "claude-code", 160);
-    var ben = $.agent("ben · cloud", "codex", 14, 300, "codex", 160);
+    var ana = $.agent("ana · laptop", "claude", 14, 60, "", 160);
+    var ben = $.agent("ben · cloud", "codex", 14, 300, "", 160);
     var net = $.add("box", '<h5>the internet</h5><div class="code">TLS → MCP / HTTP</div>', 200, 180, { w: 130 });
     var srv = $.add("col", "<span>hird-server</span>", 360, 30, { w: 210, h: 360 });
     var ea = $.add("box", '<h5>endpoint</h5><div class="code">ana/claude-code:z55d</div>', 375, 70, { w: 180 });
