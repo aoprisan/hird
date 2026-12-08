@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::db::Db;
-use crate::graph::{event_json, Snapshot};
+use crate::graph::{event_json, Lens, Snapshot};
 use crate::herald::{sweep_announcing, Herald};
 use crate::identity::{self, ACTOR_WEB};
 use crate::repo::{FeedFilter, ProjectScope};
@@ -216,16 +216,25 @@ fn handle(mut stream: TcpStream, state: &State) -> std::io::Result<()> {
         ),
         "/api/graph" => {
             let db = state.db.lock().unwrap_or_else(PoisonError::into_inner);
-            let plan = param("plan").filter(|p| !p.is_empty());
+            let lens = Lens {
+                plan: param("plan").filter(|p| !p.is_empty()),
+                group: param("group").filter(|g| !g.is_empty()),
+                clearance: state.config.clearance(),
+            };
             let snapshot = match param("at").filter(|at| !at.is_empty()) {
                 Some(when) => match crate::cli::parse_when(when, chrono::Utc::now()) {
-                    Ok(cutoff) => Snapshot::at(&db, &scope, &cutoff, plan),
+                    Ok(cutoff) => Snapshot::at(&db, &scope, &cutoff, &lens),
                     Err(e) => return json_error(&mut stream, 400, &e.to_string()),
                 },
-                None => Snapshot::live(&db, &scope, plan),
+                None => Snapshot::live(&db, &scope, &lens),
             };
             match snapshot {
                 Ok(snapshot) => json(&mut stream, 200, &serde_json::to_value(&snapshot)?),
+                // A group or plan the page asked for that is not there is the
+                // request's mistake, not the server's.
+                Err(e @ crate::error::Error::Invalid(_)) => {
+                    json_error(&mut stream, 400, &e.to_string())
+                }
                 Err(e) => json_error(&mut stream, 500, &e.to_string()),
             }
         }

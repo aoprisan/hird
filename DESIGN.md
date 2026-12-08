@@ -2780,4 +2780,54 @@ event for it, because there was never anything to update.
 - `group_list` over MCP returns the same rollups as JSON.
 
 The TUI board and the web viewer drawn by group, and `graph --json` cut to a
-group, are step 3 in HIERARCHY.md and not built yet.
+group, are step 3; §36 builds them.
+
+## 36. (v3.7) The pictures — the board drawn by group
+
+§35 made a group readable as text. This section draws it, in the three
+places the board is already drawn, from the same snapshot and the same
+rollup. Nothing here stores anything: a picture of a group is a reading.
+
+### One lens for every snapshot
+
+`Snapshot::live` and `Snapshot::at` took a plan and a clearance as loose
+arguments. They now take a `Lens { plan, group, clearance }`. The group cut
+is applied after the plan cut and keeps the tasks in the subtree and the
+edges between them; work the subtree waits for outside itself stays named
+in `waits_for`, as it does for a plan. A group needs one project: asking for
+one over every project is an error, as `hird ls --group` already was.
+
+Every node carries its `group`. A live snapshot of one project also carries
+`groups` (path, title, depth: the whole tree, so a picture can offer it) and
+`rollups` (§35's rollups, every group in the project). A replay
+(`Snapshot::at`) carries neither: membership and rollups are present-day
+facts, and drawing them over a past board would say something that was not
+true then. `hird graph --json --group <path>` prints the cut snapshot;
+`--group` and `--plan` cannot be combined.
+
+### The web viewer
+
+The header gets a group selector beside the plan selector, indented by
+depth, and the two clear each other. `?group=` selects it in the URL, so a
+release has a link. Under the header a strip of chips shows the top-level
+groups, or the selected group and its children, each with its state and
+`done/of`. A chip selects its group; the selected one steps up a level. A
+node's tooltip names its group. The API answers `?group=` with 400 for a
+path that is malformed or names no group.
+
+### The TUI
+
+A fifth screen, **Groups**, after Graph: the tree on the left, one row per
+group with its state, a progress bar and `done/of`; the selected group's
+rollup on the right, with the same sections as `hird show <group>`.
+
+`Enter` there *focuses* the board: Queue, Swarm and Graph all narrow to
+the group's subtree, the status bar says `in <path> (Esc: all)`, and `Esc`
+on any screen lets go. Focus is a view setting, like the project filter,
+and not a filter on a single screen, because "how is v1.2 going" is a
+question about the whole board. Showing every project (`p`) clears the
+focus, since groups belong to one project, and a focused group removed
+elsewhere is let go on the next poll.
+
+The help overlay folded `?` and `q` into one row so the Groups keys fit
+the short terminal the help box is tested against.

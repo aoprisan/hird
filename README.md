@@ -678,7 +678,9 @@ v1.2     ready            0/3 done (0%)  2 waves to go  — Release 1.2
 progress, how many rounds of work are left, its feature groups one line
 each, and which tasks need attention, are being worked, are ready, or are
 blocked. Use `./v1.2` to show a file with that name instead. `hird graph
---group v1.2` draws the subtree's waves.
+--group v1.2` draws the subtree's waves, and `--json` with it gives the cut
+board as one object. The TUI has a Groups screen that focuses the whole board
+on one group, and `hird web` has a group selector with the rollup as chips.
 
 Agents see the same tree. Every task they list, read or claim carries its
 `group`, and `task_list` takes `group` to list one subtree. The `group_*`
@@ -1293,7 +1295,7 @@ hird dep rm  <seq> --needs <seq>,…
 hird plan apply <file> [--dry-run] [--project <path>]
 hird plan lint <file> [--project <path>]
 hird plan export [--plan <name>] [--name <name>] [--all] [--project <path>]
-hird graph [--all-projects] [--plan <name>] [--dot | --mermaid | --json]
+hird graph [--all-projects] [--plan <name> | --group <path>] [--dot | --mermaid | --json]
 hird scope <seq> [--path <glob>]… [--clear]
 hird require <seq> [--capability <name>]… [--clear]
 hird agents [--record [--by harness|person]] [--all-projects]
@@ -1326,7 +1328,7 @@ declared — and say plainly when the answer is "nothing".
 hird tui
 ```
 
-Four screens, `Tab` between them (`Shift-Tab` goes back). The board polls every
+Five screens, `Tab` between them (`Shift-Tab` goes back). The board polls every
 500 ms, so claims from other harnesses appear as they happen.
 
 The **Swarm** screen is the one to watch while several agents are running: every
@@ -1373,6 +1375,18 @@ moving under them.
 | `j` `k` | move within a wave |
 | `h` `l` | previous / next wave |
 | `Enter` | open the selected task |
+
+| Key | Groups |
+|---|---|
+| `j` `k` | move through the tree |
+| `Enter` | focus the whole board on that group |
+| `Esc` | let go of the focus (on any screen) |
+
+The **Groups** screen is the tree of [groups](#features-and-releases-groups):
+each with its state, a progress bar and how many tasks are done, and on the
+right the selected group's rollup, as `hird show <group>` prints it. `Enter`
+focuses the board on that group: the queue, swarm and graph screens show
+only its subtree until `Esc`.
 
 The **Graph** screen is the plan laid out the way the queue will run it: one
 column per dispatch wave, with the finished work live tasks still build on in
@@ -1500,7 +1514,8 @@ ground on the left, and on each node its holder, lease countdown, what it
 waits for and what it requires. Nodes light up as harnesses claim them, and
 the trail streams underneath as it lands. Click a node and the panel beside
 the graph answers `hird show` and `hird show --why` for it. Narrow the picture to
-one plan from the header, and drag the **replay** slider to see the board as
+one plan or one group from the header (a group also shows its progress and
+its child groups as chips), and drag the **replay** slider to see the board as
 it stood at any moment since the trail began — the same fold `hird ls --at`
 prints, drawn.
 
@@ -1520,6 +1535,7 @@ The picture is drawn from data you can have as well:
 ```sh
 hird graph --json            # nodes, edges, waves, holders, plan names — one object
 hird graph --plan serde-migration --mermaid
+hird graph --group v1.2 --json  # one release, with its rollup
 ```
 
 `--json` is what the page is served, and what anything else that wants to
@@ -1527,7 +1543,9 @@ draw the board should read: every unfinished task with its wave, every
 finished one that live work still builds on, `waits_for` and `feeds` on each,
 the plan and node name it was filed under, and the recess if one stands.
 `--plan <name>` narrows any rendering — waves, DOT, Mermaid or JSON — to the
-tasks one plan filed and the dependencies between them.
+tasks one plan filed and the dependencies between them. `--group <path>`
+does the same for a group's subtree. A live snapshot of one project also
+carries the group tree and every group's rollup.
 
 ## Two people, one queue
 

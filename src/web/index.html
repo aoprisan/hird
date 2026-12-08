@@ -42,6 +42,18 @@
   #live.lost .dot { background: #c0392b; }
   #recess { display: none; width: 100%; padding: 6px 10px; border-radius: 6px; background: var(--claimed); color: var(--open-ink); font-size: 13px; }
   #recess.on { display: block; }
+  #rollups { display: none; width: 100%; gap: 8px; flex-wrap: wrap; }
+  #rollups.on { display: flex; }
+  .chip { display: inline-flex; flex-direction: column; gap: 3px; min-width: 150px; padding: 5px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--ink); font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
+  .chip:hover { border-color: var(--select); }
+  .chip.current { border-color: var(--select); border-width: 2px; }
+  .chip .top { display: flex; gap: 8px; justify-content: space-between; }
+  .chip .path { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 600; }
+  .chip .state { color: var(--muted); }
+  .chip.needs_attention .state { color: var(--failed); font-weight: 600; }
+  .chip .bar { height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
+  .chip .bar i { display: block; height: 100%; background: var(--done); }
+  .chip .detail { color: var(--muted); }
   #scrub { display: flex; gap: 12px; align-items: center; padding: 6px 14px; border-bottom: 1px solid var(--line); background: var(--panel); font-size: 13px; color: var(--muted); }
   #scrub input[type=range] { flex: 1; accent-color: var(--accent); }
   #scrub button { font: inherit; font-size: 12px; padding: 2px 10px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); color: var(--ink); cursor: pointer; }
@@ -103,6 +115,7 @@
   <span class="project" id="project"></span>
   <span id="live" title="the page follows the trail as it lands"><span class="dot"></span><span id="livetext">live</span></span>
   <span class="counts" id="counts"></span>
+  <label id="grouplabel">group <select id="group"><option value="">all tasks</option></select></label>
   <label>plan <select id="plan"><option value="">all tasks</option></select></label>
   <label>finished <select id="finished"><option value="related">the ground</option><option value="all">all</option><option value="none">none</option></select></label>
   <span class="legend">
@@ -113,6 +126,7 @@
     <span><i style="background:var(--failed)"></i>failed</span>
   </span>
   <div id="recess"></div>
+  <div id="rollups"></div>
 </header>
 <div id="scrub">
   <span>replay</span>
@@ -142,7 +156,7 @@
 
   const state = {
     snap: null, selected: null, hover: null,
-    live: true, at: null, plan: params.get('plan') || '', finished: 'related',
+    live: true, at: null, plan: params.get('plan') || '', group: params.get('group') || '', finished: 'related',
     cursor: 0, feed: [], source: null, loadTimer: null,
   };
 
@@ -152,6 +166,7 @@
     const q = new URLSearchParams();
     if (ALL) q.set('all', '1');
     if (state.plan) q.set('plan', state.plan);
+    if (state.group) q.set('group', state.group);
     if (!state.live && state.at) q.set('at', state.at);
     return '/api/graph?' + q.toString();
   }
@@ -311,6 +326,7 @@
     $('project').title = snap.project || '';
     renderCounts(snap);
     renderPlans(snap);
+    renderGroups(snap);
     renderRecess(snap);
     renderScrub(snap);
     $('livetext').textContent = snap.live ? 'live' : 'as of ' + snap.as_of;
@@ -372,7 +388,7 @@
       const g = el('g', { class: cls, transform: `translate(${n.x},${n.y})`, 'data-seq': t.seq }, nodeLayer);
       el('rect', { width: NODE_W, height: NODE_H, rx: 8 }, g);
       const title = el('title', {}, g);
-      title.textContent = `#${t.seq} ${t.title}\n${t.status}${t.holder ? ' · ' + t.holder : ''}`;
+      title.textContent = `#${t.seq} ${t.title}\n${t.status}${t.holder ? ' · ' + t.holder : ''}${t.group ? '\ngroup ' + t.group : ''}`;
       const line1 = text(g, 12, 21, '', '');
       const seq = document.createElementNS(svgNS, 'tspan'); seq.setAttribute('class', 'seq'); seq.textContent = `#${t.seq} `;
       const ttl = document.createElementNS(svgNS, 'tspan'); ttl.textContent = clip(t.title, 30);
@@ -437,6 +453,62 @@
       const o = document.createElement('option'); o.value = p; o.textContent = p; sel.appendChild(o);
     }
     sel.value = state.plan;
+  }
+
+  // Groups: the selector lists the tree; the strip rolls up the level the
+  // reader is looking at — the top level, or the chosen group and the groups
+  // directly under it. Each chip narrows the graph to its group.
+  function renderGroups(snap) {
+    const groups = snap.groups || [];
+    const sel = $('group');
+    while (sel.options.length > 1) sel.remove(1);
+    for (const g of groups) {
+      const o = document.createElement('option');
+      o.value = g.path;
+      o.textContent = '\u00a0\u00a0'.repeat(g.depth) + (g.depth ? g.path.slice(g.path.lastIndexOf('/') + 1) : g.path);
+      if (g.title) o.title = g.title;
+      sel.appendChild(o);
+    }
+    sel.value = state.group;
+    $('grouplabel').style.display = groups.length || state.group ? '' : 'none';
+
+    const strip = $('rollups');
+    while (strip.firstChild) strip.removeChild(strip.firstChild);
+    const rollups = snap.rollups || [];
+    const level = state.group ? state.group.split('/').length : 0;
+    const shown = rollups.filter(r => state.group
+      ? r.path === state.group || (r.path.startsWith(state.group + '/') && r.depth === level)
+      : r.depth === 0);
+    strip.className = shown.length ? 'on' : '';
+    for (const r of shown) {
+      const chip = document.createElement('button');
+      chip.className = 'chip ' + r.state + (r.path === state.group ? ' current' : '');
+      chip.title = (r.title ? r.title + '\n' : '') + (r.body ? 'done when ' + r.body : '');
+      const top = document.createElement('span'); top.className = 'top';
+      const path = document.createElement('span'); path.className = 'path'; path.textContent = r.path;
+      const st = document.createElement('span'); st.className = 'state'; st.textContent = r.state.replace('_', ' ');
+      top.appendChild(path); top.appendChild(st); chip.appendChild(top);
+      const bar = document.createElement('span'); bar.className = 'bar';
+      const fill = document.createElement('i'); fill.style.width = (r.percent || 0) + '%';
+      bar.appendChild(fill); chip.appendChild(bar);
+      const bits = [r.of ? `${r.done}/${r.of} done` : 'nothing in scope'];
+      if (r.waves_to_go) bits.push(`${r.waves_to_go} wave${r.waves_to_go === 1 ? '' : 's'} to go`);
+      if (r.active && r.active.length) bits.push(`${r.active.length} active`);
+      if (r.attention && r.attention.length) bits.push(`${r.attention.length} need${r.attention.length === 1 ? 's' : ''} attention`);
+      const detail = document.createElement('span'); detail.className = 'detail'; detail.textContent = bits.join(' · ');
+      chip.appendChild(detail);
+      chip.addEventListener('click', () => {
+        // Clicking the group already shown steps back up a level.
+        if (r.path === state.group) {
+          const i = r.path.lastIndexOf('/');
+          state.group = i < 0 ? '' : r.path.slice(0, i);
+        } else {
+          state.group = r.path;
+        }
+        load();
+      });
+      strip.appendChild(chip);
+    }
   }
 
   function renderRecess(snap) {
@@ -539,7 +611,8 @@
     for (const span of document.querySelectorAll('.lease')) span.textContent = ' · ' + remaining(span.getAttribute('data-expires'));
   }, 1000);
 
-  $('plan').addEventListener('change', () => { state.plan = $('plan').value; load(); });
+  $('plan').addEventListener('change', () => { state.plan = $('plan').value; if (state.plan) state.group = ''; load(); });
+  $('group').addEventListener('change', () => { state.group = $('group').value; if (state.group) state.plan = ''; load(); });
   $('finished').addEventListener('change', () => { state.finished = $('finished').value; render(); });
 
   loadFeed().then(follow).catch(follow);

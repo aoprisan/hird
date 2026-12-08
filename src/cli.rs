@@ -686,7 +686,7 @@ pub struct GraphArgs {
     #[arg(long, value_name = "NAME")]
     pub plan: Option<String>,
     /// Only the tasks in this group or any group under it, e.g. v1.2.
-    #[arg(long, value_name = "PATH", conflicts_with_all = ["json", "plan"])]
+    #[arg(long, value_name = "PATH", conflicts_with = "plan")]
     pub group: Option<String>,
 }
 
@@ -993,7 +993,12 @@ pub fn run(cli: &Cli, out: &mut impl Write) -> anyhow::Result<()> {
             let scope = scope_of(&project, &config, args.scope.all_projects);
             let plan = args.plan.as_deref();
             if args.json {
-                let snapshot = crate::graph::Snapshot::live(&db, &scope, plan)?;
+                let lens = crate::graph::Lens {
+                    plan,
+                    group: args.group.as_deref(),
+                    clearance: config.clearance(),
+                };
+                let snapshot = crate::graph::Snapshot::live(&db, &scope, &lens)?;
                 writeln!(out, "{}", serde_json::to_string_pretty(&snapshot)?)?;
                 Ok(())
             } else {

@@ -16,6 +16,7 @@ use crate::model::{
     TaskSummary, Verdict,
 };
 use crate::repo::{dispatch_waves, MemoryQuery, ProjectScope, Recalled};
+use crate::rollup::Rollup;
 
 /// How often the database is re-read.
 pub const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
@@ -31,7 +32,7 @@ pub const WITNESS_INTERVAL: chrono::Duration = chrono::Duration::milliseconds(2_
 /// Upper bound on rows pulled into the memory browser at once.
 const MEMORY_PAGE: usize = 200;
 
-/// The four screens, cycled with `Tab`.
+/// The five screens, cycled with `Tab`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Queue,
@@ -41,6 +42,9 @@ pub enum Screen {
     /// The dependency graph laid out by wave, with what the selected task
     /// waits for and feeds lit up around it.
     Graph,
+    /// The tree of groups — releases, features — each rolled up from the
+    /// tasks under it. Enter focuses the whole board on one.
+    Groups,
 }
 
 impl Screen {
@@ -49,16 +53,18 @@ impl Screen {
             Screen::Queue => Screen::Memory,
             Screen::Memory => Screen::Swarm,
             Screen::Swarm => Screen::Graph,
-            Screen::Graph => Screen::Queue,
+            Screen::Graph => Screen::Groups,
+            Screen::Groups => Screen::Queue,
         }
     }
 
     fn previous(self) -> Screen {
         match self {
-            Screen::Queue => Screen::Graph,
+            Screen::Queue => Screen::Groups,
             Screen::Memory => Screen::Queue,
             Screen::Swarm => Screen::Memory,
             Screen::Graph => Screen::Swarm,
+            Screen::Groups => Screen::Graph,
         }
     }
 }
@@ -295,6 +301,18 @@ pub struct App {
     pub graph_column: usize,
     pub graph_row: usize,
 
+    // Groups screen.
+    /// Every group in the project, rolled up, parents before children. Empty
+    /// across projects: a group belongs to one.
+    pub rollups: Vec<Rollup>,
+    pub group_selected: usize,
+    /// The group the whole board is narrowed to — queue, swarm and graph all
+    /// show only the tasks under it — when one is focused.
+    pub group_focus: Option<String>,
+    /// Every task's title in the project, focus or not, so a group's detail
+    /// can name tasks the focused board is not showing.
+    pub titles: BTreeMap<i64, String>,
+
     // Memory screen.
     pub assertions: Vec<Assertion>,
     pub memory_total: i64,
@@ -358,6 +376,10 @@ impl App {
             edges: Vec::new(),
             graph_column: 0,
             graph_row: 0,
+            rollups: Vec::new(),
+            group_selected: 0,
+            group_focus: None,
+            titles: BTreeMap::new(),
             assertions: Vec::new(),
             memory_total: 0,
             query: String::new(),
@@ -462,6 +484,33 @@ impl App {
         let scope = self.scope();
         self.tasks = db.tasks().list(&scope, None)?;
         self.counts = db.tasks().counts(&scope)?;
+        if self.all_projects {
+            // Groups belong to one project; across projects there is no tree.
+            self.rollups.clear();
+            self.group_focus = None;
+        } else {
+            self.rollups = crate::rollup::rollups(db, &self.project, self.config.clearance())?;
+            // A focused group that was moved or removed elsewhere lets go,
+            // rather than leaving an empty board nobody can explain.
+            if let Some(path) = &self.group_focus {
+                if !self.rollups.iter().any(|r| &r.path == path) {
+                    self.group_focus = None;
+                }
+            }
+        }
+        self.titles = self
+            .tasks
+            .iter()
+            .map(|t| (t.seq, t.title.clone()))
+            .collect();
+        if let Some(path) = &self.group_focus {
+            let under = db.groups().tasks_under(&self.project, path)?;
+            self.tasks.retain(|t| under.contains(&t.seq));
+            self.counts = BTreeMap::new();
+            for task in &self.tasks {
+                *self.counts.entry(task.status).or_insert(0) += 1;
+            }
+        }
         self.unmet = db.deps().unmet_map(&scope, self.config.clearance())?;
         self.questions = db.questions().unanswered_map(&scope)?;
         self.reviews = db.recusals().reviews(&scope)?;
@@ -485,6 +534,11 @@ impl App {
             db.recesses().current(&self.project)?
         };
         self.edges = db.deps().edges(&scope)?;
+        if self.group_focus.is_some() {
+            let shown: std::collections::BTreeSet<i64> = self.tasks.iter().map(|t| t.seq).collect();
+            self.edges
+                .retain(|(t, on)| shown.contains(t) && shown.contains(on));
+        }
         self.waves = dispatch_waves(&self.tasks, &self.edges);
         self.look(db);
         self.agents = agent_rows(
@@ -671,6 +725,9 @@ impl App {
         self.memory_selected = self
             .memory_selected
             .min(self.assertions.len().saturating_sub(1));
+        self.group_selected = self
+            .group_selected
+            .min(self.rollups.len().saturating_sub(1));
         self.swarm_selected = self.swarm_selected.min(self.agents.len().saturating_sub(1));
     }
 
@@ -738,11 +795,17 @@ impl App {
                 Screen::Memory => self.mode = Mode::Search,
                 _ => self.mode = Mode::Filter,
             },
+            KeyCode::Esc if self.group_focus.is_some() => {
+                self.group_focus = None;
+                self.refresh(db)?;
+                self.note("showing every group".to_string());
+            }
             _ => match self.screen {
                 Screen::Queue => self.queue_key(key, db)?,
                 Screen::Memory => self.memory_key(key, db)?,
                 Screen::Swarm => self.swarm_key(key, db)?,
                 Screen::Graph => self.graph_key(key, db)?,
+                Screen::Groups => self.groups_key(key, db)?,
             },
         }
         Ok(())
@@ -828,6 +891,37 @@ impl App {
             _ => {}
         }
         Ok(())
+    }
+
+    fn groups_key(&mut self, key: KeyEvent, db: &Db) -> anyhow::Result<()> {
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                let last = self.rollups.len().saturating_sub(1);
+                self.group_selected = (self.group_selected + 1).min(last);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.group_selected = self.group_selected.saturating_sub(1);
+            }
+            KeyCode::Char('g') | KeyCode::Home => self.group_selected = 0,
+            KeyCode::Char('G') | KeyCode::End => {
+                self.group_selected = self.rollups.len().saturating_sub(1);
+            }
+            KeyCode::Enter => {
+                if let Some(path) = self.selected_rollup().map(|r| r.path.clone()) {
+                    self.note(format!("board focused on {path} · Esc shows everything"));
+                    self.group_focus = Some(path);
+                    self.screen = Screen::Queue;
+                    self.refresh(db)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The group under the cursor on the groups screen.
+    pub fn selected_rollup(&self) -> Option<&Rollup> {
+        self.rollups.get(self.group_selected)
     }
 
     fn swarm_key(&mut self, key: KeyEvent, db: &Db) -> anyhow::Result<()> {
@@ -1323,6 +1417,66 @@ mod tests {
             .seq
     }
 
+    #[test]
+    fn focusing_a_group_narrows_the_whole_board_and_esc_lets_go() {
+        let (mut app, db) = fixture();
+        db.groups()
+            .add(PROJECT, "v1/a", "", "", "cli", true)
+            .unwrap();
+        let first = seed(&db, "first");
+        let second = seed(&db, "second");
+        let loose = seed(&db, "loose");
+        db.deps().add(second, first, "cli").unwrap();
+        db.groups()
+            .put(PROJECT, "v1/a", &[first, second], "cli")
+            .unwrap();
+        app.refresh(&db).unwrap();
+        assert_eq!(
+            app.rollups
+                .iter()
+                .map(|r| r.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["v1", "v1/a"]
+        );
+
+        // Tab round to the groups screen; Enter on the release focuses it.
+        for _ in 0..4 {
+            app.on_key(key(KeyCode::Tab), &db).unwrap();
+        }
+        assert_eq!(app.screen, Screen::Groups);
+        app.on_key(key(KeyCode::Enter), &db).unwrap();
+        assert_eq!(app.screen, Screen::Queue);
+        assert_eq!(app.group_focus.as_deref(), Some("v1"));
+        let seqs: Vec<i64> = app.tasks.iter().map(|t| t.seq).collect();
+        assert_eq!(seqs.len(), 2);
+        assert!(!seqs.contains(&loose));
+        assert_eq!(app.counts.get(&Status::Open), Some(&2));
+        assert_eq!(app.waves, vec![vec![first], vec![second]]);
+        // Titles outside the focus are still known to the groups screen.
+        assert!(app.titles.contains_key(&loose));
+
+        app.on_key(key(KeyCode::Esc), &db).unwrap();
+        assert_eq!(app.group_focus, None);
+        assert_eq!(app.tasks.len(), 3);
+    }
+
+    #[test]
+    fn a_focused_group_removed_elsewhere_lets_go() {
+        let (mut app, db) = fixture();
+        db.groups()
+            .add(PROJECT, "v1", "", "", "cli", false)
+            .unwrap();
+        seed(&db, "loose");
+        app.refresh(&db).unwrap();
+        app.group_focus = Some("v1".into());
+        app.refresh(&db).unwrap();
+        assert!(app.tasks.is_empty());
+        db.groups().remove(PROJECT, "v1").unwrap();
+        app.refresh(&db).unwrap();
+        assert_eq!(app.group_focus, None);
+        assert_eq!(app.tasks.len(), 1);
+    }
+
     fn type_text(app: &mut App, db: &Db, text: &str) {
         for c in text.chars() {
             app.on_key(ch(c), db).unwrap();
@@ -1390,11 +1544,13 @@ mod tests {
         app.on_key(key(KeyCode::Tab), &db).unwrap();
         assert_eq!(app.screen, Screen::Graph);
         app.on_key(key(KeyCode::Tab), &db).unwrap();
+        assert_eq!(app.screen, Screen::Groups);
+        app.on_key(key(KeyCode::Tab), &db).unwrap();
         assert_eq!(app.screen, Screen::Queue);
 
         // Shift-Tab walks the same ring backwards.
         app.on_key(key(KeyCode::BackTab), &db).unwrap();
-        assert_eq!(app.screen, Screen::Graph);
+        assert_eq!(app.screen, Screen::Groups);
 
         app.on_key(ch('?'), &db).unwrap();
         assert_eq!(app.mode, Mode::Help);

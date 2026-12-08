@@ -1,13 +1,15 @@
 # Assessment: grouping tasks into features and releases
 
-> **Status.** Steps 1, 2 and 4 are built. Step 1 (v3.5, DESIGN.md §34) is
+> **Status.** All four steps are built. Step 1 (v3.5, DESIGN.md §34) is
 > the groups, membership, inheritance by split pieces, reviews and plans,
 > `hird group` (including `mv`) and `hird ls --group`. Step 2 (v3.6, §35) is
 > the rollup: `hird show <group>`, `hird ls --rollup --depth N` and
 > `hird graph --group`. Step 4 went further than planned below: the owner
 > lifted the twelve-tool limit, so agents get six `group_*` tools to arrange
-> groups themselves, as well as the group on their task results. Step 3 (the
-> TUI and web pictures) is not built yet.
+> groups themselves, as well as the group on their task results. Step 3
+> (v3.7, §36) is the pictures: a Groups screen in the TUI that can focus the
+> whole board on one group, a group selector and rollup chips in `hird web`,
+> and `hird graph --json --group`.
 >
 > **Question.** Could hird group tasks into logical components — a feature, a
 > release — so that the leaves stay workable exactly as now, but someone can

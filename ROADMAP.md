@@ -144,12 +144,6 @@ central queue. Three things it left for when someone needs them:
 
 Each has to stay a report: the never list below still applies.
 
-**Features and releases (task groups), step 3.** Assessed in
-[HIERARCHY.md](HIERARCHY.md). The groups (v3.5, §34), the rollup and the
-agents' group tools (v3.6, §35) are built. What is left is the pictures: the
-TUI board and the web viewer drawn by group, and `hird graph --json` cut to a
-group. Still no new status and no effect on dispatch.
-
 **The record, over time.** `hird record` aggregates every verdict ever
 delivered into one table. Once a queue has months of history, "whose work
 survives a reading by a different model" has a trend, and a trend is more

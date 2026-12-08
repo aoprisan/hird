@@ -187,6 +187,50 @@ needs = ["a"]
 }
 
 #[test]
+fn the_graph_can_be_narrowed_to_a_group_and_carries_the_rollups() {
+    let sb = Sandbox::new();
+    sb.run(&[
+        "group",
+        "add",
+        "v1.2/serde",
+        "--parents",
+        "--title",
+        "Serde",
+    ]);
+    sb.run(&["add", "First", "--group", "v1.2/serde"]);
+    sb.run(&["add", "Second", "--group", "v1.2/serde", "--needs", "1"]);
+    sb.run(&["add", "Loose end"]);
+    let viewer = Viewer::start(&sb);
+
+    let whole = viewer.json("/api/graph");
+    let paths: Vec<&str> = whole["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, vec!["v1.2", "v1.2/serde"]);
+    assert_eq!(whole["tasks"][0]["group"], "v1.2/serde");
+    let release = &whole["rollups"][0];
+    assert_eq!(release["path"], "v1.2");
+    assert_eq!(release["waves_to_go"], 2);
+
+    let cut = viewer.json("/api/graph?group=v1.2");
+    assert_eq!(cut["group"], "v1.2");
+    assert_eq!(cut["tasks"].as_array().unwrap().len(), 2);
+
+    let (status, _, body) = viewer.get("/api/graph?group=v9");
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("no group v9"), "{body}");
+
+    let (_, _, page) = viewer.get("/");
+    assert!(
+        page.contains("id=\"group\""),
+        "the page has a group selector"
+    );
+}
+
+#[test]
 fn the_feed_streams_what_happens_after_the_page_opened() {
     let sb = Sandbox::new();
     sb.run(&["add", "Already there"]);

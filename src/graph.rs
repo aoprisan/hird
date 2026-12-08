@@ -22,8 +22,9 @@ use serde::Serialize;
 
 use crate::db::Db;
 use crate::error::Result;
-use crate::model::{Status, TaskSummary};
+use crate::model::{Clearance, Status, TaskSummary};
 use crate::repo::{dispatch_waves, ProjectScope};
+use crate::rollup::Rollup;
 
 /// One node of the graph: a task, as the picture needs it.
 #[derive(Debug, Clone, Serialize)]
@@ -41,6 +42,9 @@ pub struct Node {
     /// The plan this task was filed from, and its name in that plan.
     pub plan: Option<String>,
     pub node: Option<String>,
+    /// The group this task is in, e.g. `v1.2/serde`. Present-day membership,
+    /// in a replay as well.
+    pub group: Option<String>,
     /// Which wave an unfinished task sits in, zero-based; finished tasks have
     /// none.
     pub wave: Option<usize>,
@@ -73,6 +77,43 @@ pub struct RecessNote {
     pub at: String,
 }
 
+/// What a snapshot is narrowed to, and how readiness is judged for the
+/// rollups it carries. `Lens::default()` is the whole board.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Lens<'a> {
+    /// Only the tasks one plan filed.
+    pub plan: Option<&'a str>,
+    /// Only the tasks in this group or any group under it.
+    pub group: Option<&'a str>,
+    /// The `under_review` policy, which decides what a rollup calls blocked.
+    pub clearance: Clearance,
+}
+
+impl<'a> Lens<'a> {
+    pub fn plan(name: &'a str) -> Lens<'a> {
+        Lens {
+            plan: Some(name),
+            ..Lens::default()
+        }
+    }
+
+    pub fn group(path: &'a str) -> Lens<'a> {
+        Lens {
+            group: Some(path),
+            ..Lens::default()
+        }
+    }
+}
+
+/// A group, as a picture's selector needs it.
+#[derive(Debug, Clone, Serialize)]
+pub struct GroupNote {
+    pub path: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    pub depth: usize,
+}
+
 /// The board, as one value.
 #[derive(Debug, Clone, Serialize)]
 pub struct Snapshot {
@@ -87,6 +128,14 @@ pub struct Snapshot {
     pub plan: Option<String>,
     /// Every plan name that has filed a task in scope.
     pub plans: Vec<String>,
+    /// The group the snapshot was narrowed to, when it was.
+    pub group: Option<String>,
+    /// Every group in the project, parents first — empty across projects.
+    pub groups: Vec<GroupNote>,
+    /// Each group rolled up from the tasks under it (DESIGN.md §35). Live
+    /// snapshots only: a replay shows the past board, and a rollup of today's
+    /// board beside it would read as the past's.
+    pub rollups: Vec<Rollup>,
     pub recess: Option<RecessNote>,
     /// The newest event cursor in scope, for a follower to resume from.
     pub cursor: i64,
@@ -100,12 +149,15 @@ pub struct Snapshot {
 
 impl Snapshot {
     /// The board as it stands.
-    pub fn live(db: &Db, scope: &ProjectScope, plan: Option<&str>) -> Result<Snapshot> {
+    pub fn live(db: &Db, scope: &ProjectScope, lens: &Lens<'_>) -> Result<Snapshot> {
         let tasks = db.tasks().list(scope, None)?;
         let questions: BTreeSet<i64> = db.questions().unanswered_map(scope)?.into_keys().collect();
         let reviews = db.recusals().reviews(scope)?;
         let verdicts = db.verdicts().standing(scope)?;
-        let mut snapshot = assemble(db, scope, tasks, &questions, &reviews, plan)?;
+        let mut snapshot = assemble(db, scope, tasks, &questions, &reviews, lens)?;
+        if let ProjectScope::Only(project) = scope {
+            snapshot.rollups = crate::rollup::rollups(db, project, lens.clearance)?;
+        }
         // Which `done` is provisional: judged tasks whose review is still open.
         let open: BTreeSet<i64> = snapshot
             .tasks
@@ -129,7 +181,7 @@ impl Snapshot {
 
     /// The board as the trail says it stood at `cutoff`, an RFC3339 UTC
     /// instant or a prefix of one.
-    pub fn at(db: &Db, scope: &ProjectScope, cutoff: &str, plan: Option<&str>) -> Result<Snapshot> {
+    pub fn at(db: &Db, scope: &ProjectScope, cutoff: &str, lens: &Lens<'_>) -> Result<Snapshot> {
         let present: BTreeMap<i64, TaskSummary> = db
             .tasks()
             .list(scope, None)?
@@ -158,7 +210,7 @@ impl Snapshot {
             });
         }
         let reviews = db.recusals().reviews(scope)?;
-        let mut snapshot = assemble(db, scope, tasks, &questions, &reviews, plan)?;
+        let mut snapshot = assemble(db, scope, tasks, &questions, &reviews, lens)?;
         snapshot.as_of = cutoff.to_string();
         snapshot.live = false;
         Ok(snapshot)
@@ -172,8 +224,9 @@ fn assemble(
     mut tasks: Vec<TaskSummary>,
     questions: &BTreeSet<i64>,
     reviews: &BTreeMap<i64, i64>,
-    plan: Option<&str>,
+    lens: &Lens<'_>,
 ) -> Result<Snapshot> {
+    let plan = lens.plan;
     let origins: BTreeMap<i64, (String, String)> = match scope {
         ProjectScope::Only(project) => db.plans().origins(project)?,
         ProjectScope::All => {
@@ -215,6 +268,36 @@ fn assemble(
         tasks.retain(|t| members.contains(&t.seq));
         edges.retain(|(t, on)| members.contains(t) && members.contains(on));
     }
+    // Groups are per project: across projects there is no one tree to draw.
+    let (membership, groups) = match scope {
+        ProjectScope::Only(project) => (
+            db.groups().membership(scope)?,
+            db.groups()
+                .list(project)?
+                .into_iter()
+                .map(|s| GroupNote {
+                    depth: s.group.depth(),
+                    path: s.group.path,
+                    title: s.group.title,
+                })
+                .collect(),
+        ),
+        ProjectScope::All => (BTreeMap::new(), Vec::new()),
+    };
+    let group = match (lens.group, scope) {
+        (None, _) => None,
+        (Some(path), ProjectScope::Only(project)) => {
+            let members = db.groups().tasks_under(project, path)?;
+            tasks.retain(|t| members.contains(&t.seq));
+            edges.retain(|(t, on)| members.contains(t) && members.contains(on));
+            Some(crate::repo::normalize_group_path(path)?)
+        }
+        (Some(_), ProjectScope::All) => {
+            return Err(crate::error::Error::invalid(
+                "a group belongs to one project; narrow to a project to show it",
+            ))
+        }
+    };
     let shown: BTreeSet<i64> = tasks.iter().map(|t| t.seq).collect();
     edges.retain(|(t, on)| shown.contains(t) && shown.contains(on));
 
@@ -254,6 +337,7 @@ fn assemble(
                 requires: t.requirements,
                 plan,
                 node,
+                group: membership.get(&t.seq).cloned(),
                 wave: wave_of.get(&t.seq).copied(),
                 waits_for: waits.remove(&t.seq).unwrap_or_default(),
                 feeds: feeds.remove(&t.seq).unwrap_or_default(),
@@ -286,6 +370,9 @@ fn assemble(
         live: true,
         plan: plan.map(str::to_string),
         plans,
+        group,
+        groups,
+        rollups: Vec::new(),
         recess,
         cursor,
         first_at,
@@ -359,7 +446,7 @@ needs = ["repos"]
     #[test]
     fn a_live_snapshot_carries_waves_edges_and_plan_names() {
         let (db, _) = filed();
-        let snap = Snapshot::live(&db, &scope(), None).unwrap();
+        let snap = Snapshot::live(&db, &scope(), &Lens::default()).unwrap();
         assert!(snap.live);
         assert_eq!(snap.plans, vec!["p"]);
         assert_eq!(snap.waves, vec![vec![1, 4], vec![2], vec![3]]);
@@ -383,7 +470,7 @@ needs = ["repos"]
     #[test]
     fn narrowing_to_a_plan_keeps_its_tasks_and_the_edges_between_them() {
         let (db, _) = filed();
-        let snap = Snapshot::live(&db, &scope(), Some("p")).unwrap();
+        let snap = Snapshot::live(&db, &scope(), &Lens::plan("p")).unwrap();
         assert_eq!(snap.plan.as_deref(), Some("p"));
         let seqs: Vec<i64> = snap.tasks.iter().map(|n| n.seq).collect();
         assert_eq!(seqs, vec![1, 2, 3]);
@@ -392,11 +479,44 @@ needs = ["repos"]
     }
 
     #[test]
+    fn a_snapshot_names_each_task_group_and_can_be_cut_to_one() {
+        let (db, _) = filed();
+        db.groups()
+            .add(PROJECT, "v1/core", "Core", "", "cli", true)
+            .unwrap();
+        db.groups().put(PROJECT, "v1/core", &[1, 2], "cli").unwrap();
+
+        let all = Snapshot::live(&db, &scope(), &Lens::default()).unwrap();
+        let paths: Vec<&str> = all.groups.iter().map(|g| g.path.as_str()).collect();
+        assert_eq!(paths, vec!["v1", "v1/core"]);
+        assert_eq!(all.groups[1].depth, 1);
+        assert_eq!(all.tasks[0].group.as_deref(), Some("v1/core"));
+        assert!(all.tasks[3].group.is_none());
+        let v1 = all.rollups.iter().find(|r| r.path == "v1").unwrap();
+        assert_eq!((v1.total, v1.waves_to_go), (2, 2));
+
+        let cut = Snapshot::live(&db, &scope(), &Lens::group("v1")).unwrap();
+        assert_eq!(cut.group.as_deref(), Some("v1"));
+        let seqs: Vec<i64> = cut.tasks.iter().map(|n| n.seq).collect();
+        assert_eq!(seqs, vec![1, 2]);
+        assert_eq!(cut.edges, vec![Edge { from: 1, to: 2 }]);
+        // Task 3 waits on 2 from outside the cut, so it is not drawn.
+        assert_eq!(cut.waves, vec![vec![1], vec![2]]);
+
+        let replay =
+            Snapshot::at(&db, &scope(), &crate::model::now_ts(), &Lens::group("v1")).unwrap();
+        assert!(replay.rollups.is_empty(), "a replay carries no rollups");
+        assert_eq!(replay.tasks.len(), 2);
+
+        assert!(Snapshot::live(&db, &ProjectScope::All, &Lens::group("v1")).is_err());
+    }
+
+    #[test]
     fn a_finished_dependency_no_longer_counts_as_waiting_but_still_feeds() {
         let (db, _) = filed();
         db.tasks().claim(1, "codex:1", TTL).unwrap();
         db.tasks().complete(1, "codex:1", "done").unwrap();
-        let snap = Snapshot::live(&db, &scope(), None).unwrap();
+        let snap = Snapshot::live(&db, &scope(), &Lens::default()).unwrap();
         let schema = snap.tasks.iter().find(|n| n.seq == 1).unwrap();
         assert_eq!(schema.status, Status::Done);
         assert!(schema.wave.is_none());
@@ -414,7 +534,7 @@ needs = ["repos"]
         std::thread::sleep(Duration::from_millis(5));
         db.tasks().complete(1, "codex:1", "done").unwrap();
 
-        let then = Snapshot::at(&db, &scope(), &claimed_at, None).unwrap();
+        let then = Snapshot::at(&db, &scope(), &claimed_at, &Lens::default()).unwrap();
         assert!(!then.live);
         assert_eq!(then.as_of, claimed_at);
         let schema = then.tasks.iter().find(|n| n.seq == 1).unwrap();
@@ -424,7 +544,7 @@ needs = ["repos"]
         assert_eq!(repos.waits_for, vec![1]);
         assert_eq!(then.waves[0], vec![1, 4]);
 
-        let now = Snapshot::live(&db, &scope(), None).unwrap();
+        let now = Snapshot::live(&db, &scope(), &Lens::default()).unwrap();
         assert_eq!(
             now.tasks.iter().find(|n| n.seq == 1).unwrap().status,
             Status::Done
@@ -434,7 +554,7 @@ needs = ["repos"]
     #[test]
     fn a_replay_before_anything_was_filed_is_empty() {
         let (db, _) = filed();
-        let snap = Snapshot::at(&db, &scope(), "2000-01-01", None).unwrap();
+        let snap = Snapshot::at(&db, &scope(), "2000-01-01", &Lens::default()).unwrap();
         assert!(snap.tasks.is_empty());
         assert!(snap.waves.is_empty());
     }
@@ -442,7 +562,7 @@ needs = ["repos"]
     #[test]
     fn the_snapshot_serializes_with_snake_case_statuses() {
         let (db, _) = filed();
-        let snap = Snapshot::live(&db, &scope(), None).unwrap();
+        let snap = Snapshot::live(&db, &scope(), &Lens::default()).unwrap();
         let json = serde_json::to_value(&snap).unwrap();
         assert_eq!(json["tasks"][0]["status"], "open");
         assert_eq!(json["edges"][0]["from"], 1);
