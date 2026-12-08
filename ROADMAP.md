@@ -142,11 +142,12 @@ central queue. Three things it left for when someone needs them:
 
 Each has to stay a report: the never list below still applies.
 
-**Features and releases (task groups).** Assessed in
-[HIERARCHY.md](HIERARCHY.md): a tree of named groups whose state is derived
-from their leaves, so a feature or release can be tracked at any depth while
-agents keep working the leaves unchanged. No new status, no new MCP tool, and
-no effect on dispatch.
+**Features and releases (task groups), steps 2–4.** Assessed in
+[HIERARCHY.md](HIERARCHY.md). Step 1, the groups themselves, is built (v3.5,
+§34). What is left is the reading side: a rollup in `hird show <group>` and
+`hird ls --rollup` (progress, what needs attention, waves to go), the TUI and
+web viewer drawn by group, and the group named on the MCP task results. No
+new status, no new MCP tool, and no effect on dispatch.
 
 **The record, over time.** `hird record` aggregates every verdict ever
 delivered into one table. Once a queue has months of history, "whose work

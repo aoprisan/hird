@@ -237,6 +237,8 @@ impl<'a> Tasks<'a> {
             // The parent waits for every piece; pieces optionally queue up
             // behind each other. Neither edge can close a cycle: these tasks
             // did not exist a moment ago.
+            // A piece is part of whatever feature the whole was part of.
+            super::groups::inherit_in_tx(&tx, &parent.id, seq, &child.id, actor, &now)?;
             insert_dep(&tx, &parent.id, &child.id, actor, &now)?;
             insert_event(
                 &tx,

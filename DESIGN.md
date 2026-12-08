@@ -2596,3 +2596,111 @@ same way.
   trail) are there locally all the same.
 - **No CI integration.** CI is a role with a token. It reports what it ran
   and records merges, and how it learns about work is its own business.
+
+## 34. (v3.5) The group — a feature, a release, tracked at any depth
+
+A board of two hundred tasks answers "what is open" and not "how far along is
+release 1.2". A plan name was the nearest thing, and it covers only what the
+plan file filed: split pieces, reviews and tasks added by hand belong to no
+plan, and a plan cannot contain another plan. [HIERARCHY.md](HIERARCHY.md)
+compared the options. This section records the one that was built: a tree of
+named groups, with each task in at most one of them.
+
+### Migration 16
+
+```sql
+CREATE TABLE task_groups (
+  id         TEXT PRIMARY KEY,
+  project    TEXT NOT NULL,
+  parent_id  TEXT REFERENCES task_groups(id),   -- NULL: a root
+  slug       TEXT NOT NULL,
+  title      TEXT NOT NULL DEFAULT '',
+  body       TEXT NOT NULL DEFAULT '',          -- what "done" means, in prose
+  created_by TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX task_groups_path
+  ON task_groups(project, COALESCE(parent_id, ''), slug);
+
+CREATE TABLE task_group_members (
+  task_id  TEXT PRIMARY KEY REFERENCES tasks(id),   -- one group per task
+  group_id TEXT NOT NULL REFERENCES task_groups(id),
+  actor    TEXT NOT NULL,
+  at       TEXT NOT NULL
+);
+```
+
+The uniqueness rule is an expression index rather than a table `UNIQUE`,
+because SQLite treats NULLs as distinct and two roots could otherwise share a
+name. Both tables are sparse. A board that never uses groups has no rows in
+them and reads exactly as it did before.
+
+### A group is not a task
+
+This is the decision the rest follows from. A container stored as a task
+would need one of the six statuses, or a seventh one, and every reader that
+hands out work would need a filter to keep from handing it out. Those readers
+include `task_next`, the lease sweep, collision checks, recall, the herald and
+the factory's gates. A separate table is invisible to all of them by
+construction. A group has no status. Whatever state it has comes from the
+tasks under it, in the same way §11 makes *blocked* derived rather than
+stored, so a reopened task is simply no longer done and nothing has to be
+kept in step. If a feature does have a final unit of work, that is a task
+which depends on the others, and `task_split` already builds exactly that.
+
+One group per task is what makes membership a tree. A task in
+`v1.2/serde` is in `v1.2` because `serde` sits under `v1.2`, not because of a
+second membership row, so counting a subtree never counts a task twice. Labels
+that cut across the tree are a separate and smaller feature, not more parents.
+Groups are addressed by path and stored by parent id, so moving a group moves
+its whole subtree without touching any membership row. Each level is a slug,
+a letter or digit followed by letters, digits, `.`, `-` or `_`, and a path is
+at most eight levels deep. Levels carry no type. hird knows only "contains",
+and the user decides what each level means.
+
+### Inheritance
+
+Agents create work while a plan is running, and a group has to keep track of
+that work too, or the feature it describes will look finished early.
+
+- **`task_split`**: each piece joins the group of the task it was split from.
+- **Recusal (§15)**: a review joins the group of the work it reviews, so a
+  release is not done while one of its reviews is still open.
+- **Plans (§13)**: a plan file may name `group = "…"` at the top and override
+  it per task. Applying the plan creates missing groups along the path. This
+  stays within §13's rule that a plan holds nothing which is not stored task
+  state, because group membership is now stored task state. `hird plan export`
+  writes membership back out, at the top of the plan when every task shares
+  one group. Re-applying a plan does not move a task that someone has since
+  moved by hand. It reports the difference as a `group` drift, in the same way
+  it reports a changed title.
+
+### The trail
+
+Membership is current state, and each change to it also lands on the task's
+append-only trail as a `grouped` event: `joined group v1.2/serde`,
+`moved from group v1.2/serde to group v1.2/docs`, `left group v1.2/docs`, or
+`joined group v1.2/serde (with task 14)` for an inherited join. Creating a
+group is not recorded on any task's trail, because no task moved.
+
+### The human surface
+
+`hird group add|ls|put|take|rm` is the only new verb, because it is the one
+that writes. `hird add --group PATH` files a task into a group, and it refuses
+a group that does not exist before it files anything. A plan creates missing
+groups because a plan names where its work goes. A typo on the command line
+creates nothing. `hird group add` refuses a missing parent unless given
+`--parents`. `hird group rm` removes only an empty group. `hird ls --group
+PATH` lists a subtree at any depth, each listed row names its group, and
+`hird show` names the group too.
+
+### Still twelve tools, six statuses, and no effect on dispatch
+
+Nothing about claiming, readiness, priority or `task_next` reads a group.
+There is no group priority that passes down to its tasks, and no edge
+between groups. Ordering between features is ordering between their tasks,
+and dependencies already express that. The reading side planned in
+HIERARCHY.md is not built yet: per-group rollups (progress, what needs
+attention, waves to go), the TUI and web views drawn by group, and the group
+named on MCP task results. Each of those will be a reading of these two
+tables and nothing more.

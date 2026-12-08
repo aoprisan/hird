@@ -625,6 +625,44 @@ parallel, and task 1 becomes workable again the moment they are both done.
 
 Pass `sequential: true` when the pieces genuinely have to happen in order.
 
+### Features and releases: groups
+
+A plan, a split and a dozen hand-filed tasks can all be part of one feature,
+and several features can make up one release. Groups track that while the
+agents keep working the tasks as before:
+
+```sh
+hird group add v1.2 --title "Release 1.2"
+hird group add v1.2/serde --title "Port config to serde"
+hird add "Design the schema" --group v1.2/serde
+hird group put v1.2/serde 14 15      # tasks already on the board
+
+hird group ls                        # the tree, with how much is in each
+hird ls --group v1.2                 # everything in the release, any depth
+hird ls --group v1.2/serde           # just the feature
+```
+
+```
+$ hird group ls
+v1.2  Release 1.2  (3 tasks, 0 here)
+  docs  (1 task)
+  serde  Port config to serde  (2 tasks)
+```
+
+A group is not a task. Nothing claims it and it has no status: it is a
+name for a set of tasks, and whatever state it has comes from them. So
+dispatch, dependencies and the status machine are untouched. A task is in at
+most one group. You decide how many levels there are and what each one means.
+
+Work that agents file partway through stays in the group without anyone
+filing it there. The pieces of a `task_split` join the group of the task
+they came from. A review filed for a task joins that task's group, so a
+release does not look finished while one of its reviews is still open. A plan
+file can name the group its tasks go into, with `group = "v1.2/serde"` at the
+top or per task, and applying it creates any group that is missing. Moving a
+task between groups lands on its history, like every other change. The
+design is in [HIERARCHY.md](HIERARCHY.md).
+
 ## What actually happened
 
 Everything above is what an agent *said*. A task's status is its holder's claim

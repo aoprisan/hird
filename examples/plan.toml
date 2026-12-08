@@ -19,6 +19,11 @@
 # edit and re-run rather than a script you get one shot at.
 plan = "serde-migration"
 
+# Optional: the group every task here is filed into — a feature, or a feature
+# in a release. Missing groups are created on apply; a task can name its own
+# `group` instead. `hird ls --group v1.2` then lists the release at any depth.
+# group = "v1.2/serde-migration"
+
 # `name` is how the rest of this file refers to the task; it never reaches the
 # queue. `title` is what a human sees on the board.
 [[task]]

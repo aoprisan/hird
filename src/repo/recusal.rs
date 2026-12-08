@@ -313,6 +313,9 @@ pub(super) fn file_review(
     )?;
 
     let now = now_ts();
+    // A review is part of the work it checks: a release is not finished
+    // while a review of something in it is still open.
+    super::groups::inherit_in_tx(tx, &task.id, task.seq, &review.id, actor, &now)?;
     super::tasks::insert_event(
         tx,
         &task.id,
@@ -435,6 +438,44 @@ mod tests {
     fn worked(db: &Db, seq: i64, actor: &str) {
         db.tasks().claim(seq, actor, TTL).unwrap();
         db.tasks().complete(seq, actor, "done").unwrap();
+    }
+
+    #[test]
+    fn a_review_joins_the_group_of_the_work_it_reviews() {
+        let db = db();
+        db.groups()
+            .add(PROJECT, "v1.2/loader", "", "", "cli", true)
+            .unwrap();
+        let work = task(&db, "Port the loader");
+        db.groups()
+            .put(PROJECT, "v1.2/loader", &[work], "cli")
+            .unwrap();
+        db.tasks().set_review(work, true, "cli").unwrap();
+        db.scopes()
+            .declare(
+                work,
+                &["src/config.rs".to_string()],
+                "cli",
+                crate::repo::OnConflict::Report,
+            )
+            .unwrap();
+        db.tasks().claim(work, "codex:9f2c", TTL).unwrap();
+        let review = db
+            .tasks()
+            .complete(work, "codex:9f2c", "ported")
+            .unwrap()
+            .review
+            .expect("a review was filed");
+        assert_eq!(
+            db.groups().of_task(review).unwrap().as_deref(),
+            Some("v1.2/loader")
+        );
+        // So the release still has open work in it until the review closes.
+        assert!(db
+            .groups()
+            .tasks_under(PROJECT, "v1.2")
+            .unwrap()
+            .contains(&review));
     }
 
     #[test]

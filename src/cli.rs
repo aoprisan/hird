@@ -25,7 +25,9 @@ use crate::identity::{self, Axis, ACTOR_CLI};
 use crate::model::{Footprint, Standing, Status, TaskSummary};
 use crate::plan;
 use crate::register::{self, Registration};
-use crate::repo::{dispatch_waves, Called, MemoryQuery, NewAssertion, OnConflict, ProjectScope};
+use crate::repo::{
+    dispatch_waves, Called, MemoryQuery, NewAssertion, OnConflict, Placement, ProjectScope,
+};
 use crate::witness;
 
 /// Coordinate AI coding agents across harnesses through a shared work queue
@@ -187,6 +189,10 @@ pub enum Command {
     /// File a whole dependency graph from a plan file, or read it first.
     #[command(subcommand)]
     Plan(PlanCommand),
+    /// Group tasks into a tree — a release, the features in it — to track the
+    /// whole at whatever level you choose. Agents still work the tasks.
+    #[command(subcommand)]
+    Group(GroupCommand),
     /// Print the queue as dispatch waves: what can be worked now, and what
     /// each later wave is waiting for.
     Graph(GraphArgs),
@@ -407,6 +413,10 @@ pub struct AddArgs {
     /// them.
     #[arg(long)]
     pub review: bool,
+    /// The group to file it in, e.g. v1.2/serde-migration. The group must
+    /// exist: `hird group add` makes one.
+    #[arg(long, value_name = "PATH")]
+    pub group: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -468,6 +478,42 @@ pub enum PlanCommand {
         #[arg(long, value_name = "PATH")]
         project: Option<PathBuf>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GroupCommand {
+    /// Create a group. A path names where it sits: `v1.2` is a root,
+    /// `v1.2/serde-migration` sits under it.
+    Add {
+        /// The group's path, e.g. v1.2 or v1.2/serde-migration.
+        path: String,
+        /// What to call it on the board.
+        #[arg(long, default_value = "")]
+        title: String,
+        /// What "done" means for this group, in prose.
+        #[arg(long, default_value = "")]
+        body: String,
+        /// Create any missing level above it too, like `mkdir -p`.
+        #[arg(long)]
+        parents: bool,
+    },
+    /// List this project's groups as a tree, with how many tasks each holds.
+    Ls,
+    /// Put tasks into a group, moving any that were in another.
+    Put {
+        /// The group to put them in.
+        path: String,
+        /// The tasks. All of them move, or none do.
+        #[arg(required = true)]
+        seqs: Vec<i64>,
+    },
+    /// Take tasks out of whatever group they are in.
+    Take {
+        #[arg(required = true)]
+        seqs: Vec<i64>,
+    },
+    /// Remove an empty group.
+    Rm { path: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -658,6 +704,9 @@ pub struct LsArgs {
     /// List tasks from every project.
     #[arg(long)]
     pub all_projects: bool,
+    /// Only tasks in this group or any group under it, e.g. v1.2.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["at", "all_projects"])]
+    pub group: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -909,6 +958,7 @@ pub fn run(cli: &Cli, out: &mut impl Write) -> anyhow::Result<()> {
         Command::Mem(cmd) => mem(&db, &project, &config, cmd, out),
         Command::Dep(cmd) => dep(&db, &config, herald.as_ref(), cmd, out),
         Command::Plan(cmd) => plan_cmd(&db, &project, &config, herald.as_ref(), cmd, out),
+        Command::Group(cmd) => group_cmd(&db, &project, cmd, out),
         Command::Graph(args) => {
             let scope = scope_of(&project, &config, args.scope.all_projects);
             let plan = args.plan.as_deref();
@@ -1256,9 +1306,18 @@ fn add(db: &Db, project: &str, args: &AddArgs, out: &mut impl Write) -> anyhow::
         Some(explicit) => identity::canonical_project(explicit),
         None => project.to_string(),
     };
+    // The group is checked before anything is filed: a typo in it is a
+    // mistake about where the work goes, not a detail to fix up afterwards.
+    let group = match &args.group {
+        Some(path) => Some(db.groups().require(&project, path)?.path),
+        None => None,
+    };
     let task = db
         .tasks()
         .create(&project, &args.title, &body, args.priority, ACTOR_CLI)?;
+    if let Some(path) = &group {
+        db.groups().put(&project, path, &[task.seq], ACTOR_CLI)?;
+    }
     // Dependencies and scope go on after creation, so a bad `--needs` leaves a
     // real task behind rather than losing the title the human just typed.
     for needed in &args.needs {
@@ -1277,6 +1336,88 @@ fn add(db: &Db, project: &str, args: &AddArgs, out: &mut impl Write) -> anyhow::
     }
     writeln!(out, "{}", task.seq)?;
     Ok(task.seq)
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 {
+        ""
+    } else {
+        "s"
+    }
+}
+
+fn group_cmd(
+    db: &Db,
+    project: &str,
+    cmd: &GroupCommand,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    match cmd {
+        GroupCommand::Add {
+            path,
+            title,
+            body,
+            parents,
+        } => {
+            let group = db
+                .groups()
+                .add(project, path, title, body, ACTOR_CLI, *parents)?;
+            writeln!(out, "group {} created", group.path)?;
+        }
+        GroupCommand::Ls => {
+            let groups = db.groups().list(project)?;
+            if groups.is_empty() {
+                writeln!(
+                    out,
+                    "no groups in this project; `hird group add v1.2` makes one"
+                )?;
+            }
+            for summary in groups {
+                let group = &summary.group;
+                let indent = "  ".repeat(group.depth());
+                let mut line = format!("{indent}{}", group.slug);
+                if !group.title.is_empty() {
+                    line.push_str(&format!("  {}", group.title));
+                }
+                let counted = if summary.total == summary.direct {
+                    format!("{} task{}", summary.total, plural(summary.total))
+                } else {
+                    format!(
+                        "{} task{}, {} here",
+                        summary.total,
+                        plural(summary.total),
+                        summary.direct
+                    )
+                };
+                writeln!(out, "{line}  ({counted})")?;
+            }
+        }
+        GroupCommand::Put { path, seqs } => {
+            for (seq, placement) in db.groups().put(project, path, seqs, ACTOR_CLI)? {
+                match placement {
+                    Placement::Joined => writeln!(out, "task {seq} is now in {path}")?,
+                    Placement::Moved { from } => {
+                        writeln!(out, "task {seq} moved from {from} to {path}")?
+                    }
+                    Placement::Already => writeln!(out, "task {seq} was already in {path}")?,
+                }
+            }
+        }
+        GroupCommand::Take { seqs } => {
+            let left = db.groups().take(seqs, ACTOR_CLI)?;
+            for seq in seqs {
+                match left.iter().find(|(s, _)| s == seq) {
+                    Some((_, from)) => writeln!(out, "task {seq} left {from}")?,
+                    None => writeln!(out, "task {seq} was in no group")?,
+                }
+            }
+        }
+        GroupCommand::Rm { path } => {
+            db.groups().remove(project, path)?;
+            writeln!(out, "group {path} removed")?;
+        }
+    }
+    Ok(())
 }
 
 fn dep(
@@ -1676,8 +1817,17 @@ fn plan_export(
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| "board".to_string())
         });
+    // Groups go on each task, and are hoisted to the plan's own `group` when
+    // every exported task shares one — the shape a person would have written.
+    let membership = db.groups().membership(&scope)?;
+    let groups: Vec<Option<&String>> = tasks.iter().map(|t| membership.get(&t.seq)).collect();
+    let shared = match groups.first() {
+        Some(Some(first)) if groups.iter().all(|g| *g == Some(*first)) => Some((*first).clone()),
+        _ => None,
+    };
     let mut exported = plan::Plan {
         plan: plan_name,
+        group: shared.clone(),
         tasks: Vec::new(),
     };
     for summary in &tasks {
@@ -1691,6 +1841,10 @@ fn plan_export(
             requires: db.requirements().for_task(task.seq)?,
             needs: needs.remove(&task.seq).unwrap_or_default(),
             review: task.review,
+            group: match shared {
+                Some(_) => None,
+                None => membership.get(&task.seq).cloned(),
+            },
         });
     }
     let toml = exported.to_toml();
@@ -2058,6 +2212,9 @@ fn handoff(db: &Db, config: &Config, seq: i64, out: &mut impl Write) -> anyhow::
     }
     if task.priority != 0 {
         facts.push(format!("**priority** {}", task.priority));
+    }
+    if let Some(path) = db.groups().of_task(seq)? {
+        facts.push(format!("**group** {path}"));
     }
     let requires = db.requirements().for_task(seq)?;
     if !requires.is_empty() {
@@ -2703,7 +2860,12 @@ fn ls(
         None => None,
     };
     let scope = ProjectScope::resolve(project, config.all_projects(Some(args.all_projects)));
-    let tasks = db.tasks().list(&scope, status)?;
+    let mut tasks = db.tasks().list(&scope, status)?;
+    if let Some(path) = &args.group {
+        let under = db.groups().tasks_under(project, path)?;
+        tasks.retain(|t| under.contains(&t.seq));
+    }
+    let membership = db.groups().membership(&scope)?;
 
     // The recess leads the listing, because every row below it is a row
     // nobody is being handed. Only in the single-project view: a recess is
@@ -2714,7 +2876,10 @@ fn ls(
         }
     }
     if tasks.is_empty() {
-        writeln!(out, "no tasks")?;
+        match &args.group {
+            Some(path) => writeln!(out, "no tasks in group {path}")?,
+            None => writeln!(out, "no tasks")?,
+        }
         return Ok(());
     }
     let unmet = db.deps().unmet_map(&scope, config.clearance())?;
@@ -2732,19 +2897,19 @@ fn ls(
         let blocked = unmet.get(&task.seq).map(Vec::as_slice).unwrap_or(&[]);
         let question = questions.get(&task.seq).map(|q| q.question.as_str());
         let footprint = footprints.get(&task.seq).copied().unwrap_or_default();
-        writeln!(
-            out,
-            "{}",
-            ls_line(
-                task,
-                width,
-                scope.is_all(),
-                now,
-                blocked,
-                question,
-                footprint,
-            )
-        )?;
+        let mut line = ls_line(
+            task,
+            width,
+            scope.is_all(),
+            now,
+            blocked,
+            question,
+            footprint,
+        );
+        if let Some(path) = membership.get(&task.seq) {
+            line.push_str(&format!("  in {path}"));
+        }
+        writeln!(out, "{line}")?;
     }
     Ok(())
 }
@@ -2993,6 +3158,9 @@ pub(crate) fn show(db: &Db, seq: i64, config: &Config, out: &mut impl Write) -> 
         writeln!(out, "held by   {holder}{lease}")?;
     }
     writeln!(out, "created   {}", fmt::age_phrase(&task.created_at, now))?;
+    if let Some(path) = db.groups().of_task(seq)? {
+        writeln!(out, "group     {path}")?;
+    }
     if let Some(links) = db.links().for_task(seq)? {
         write_links(out, &links)?;
     }

@@ -397,6 +397,35 @@ CREATE TABLE task_links (
   at         TEXT NOT NULL
 );
 "#,
+    // 16 — groups: a tree of named groups (a release, a feature) and at most
+    //      one group per task. A group is not a task: nothing claims it, and
+    //      its state is derived from the tasks under it, never stored.
+    //      Membership changes land on the trail as `grouped` events.
+    r#"
+CREATE TABLE task_groups (
+  id         TEXT PRIMARY KEY,
+  project    TEXT NOT NULL,
+  parent_id  TEXT REFERENCES task_groups(id),
+  slug       TEXT NOT NULL,
+  title      TEXT NOT NULL DEFAULT '',
+  body       TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+-- Not a table UNIQUE: SQLite treats NULLs as distinct, which would let two
+-- roots share a slug.
+CREATE UNIQUE INDEX task_groups_path
+  ON task_groups(project, COALESCE(parent_id, ''), slug);
+CREATE INDEX task_groups_parent ON task_groups(parent_id);
+
+CREATE TABLE task_group_members (
+  task_id  TEXT PRIMARY KEY REFERENCES tasks(id),
+  group_id TEXT NOT NULL REFERENCES task_groups(id),
+  actor    TEXT NOT NULL,
+  at       TEXT NOT NULL
+);
+CREATE INDEX task_group_members_group ON task_group_members(group_id);
+"#,
 ];
 
 /// An open connection to the hird database.
@@ -529,6 +558,11 @@ impl Db {
     /// Where each task's work lives: branch, worktree, pull request.
     pub fn links(&self) -> crate::repo::Links<'_> {
         crate::repo::Links::new(&self.conn)
+    }
+
+    /// Groups of tasks — a release, a feature — and which task is in which.
+    pub fn groups(&self) -> crate::repo::Groups<'_> {
+        crate::repo::Groups::new(&self.conn)
     }
 
     /// The primitives a policy layer composes its transitions from.
