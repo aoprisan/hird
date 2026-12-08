@@ -854,8 +854,9 @@ pub struct TaskListArgs {
     /// are per project, so this cannot be combined with `all_projects`.
     #[serde(default)]
     pub group: Option<String>,
-    /// Only tasks carrying every one of these tags, e.g. ["security"]. Tags
-    /// are labels a human put on tasks for finding them across groups.
+    /// Only tasks carrying every one of these tags, e.g. ["security"]. `*`
+    /// searches: ["deploy.*"] finds any deploy tag. Tags are labels a human
+    /// put on tasks for finding them across groups.
     #[serde(default)]
     pub tags: Option<Vec<String>>,
 }
@@ -2284,7 +2285,7 @@ impl HirdMcp {
                     .to_string(),
             );
         }
-        let wanted = crate::repo::normalize_tags(args.tags.as_deref().unwrap_or_default())
+        let wanted = crate::repo::TagPattern::parse_all(args.tags.as_deref().unwrap_or_default())
             .map_err(stringify)?;
         let (under, membership) = self
             .with_db(|db| {
@@ -2345,7 +2346,7 @@ impl HirdMcp {
             tasks.retain(|t| under.contains(&t.seq));
         }
         if !wanted.is_empty() {
-            tasks.retain(|t| wanted.iter().all(|w| t.tags.contains(w)));
+            tasks.retain(|t| wanted.iter().all(|w| w.matches_any(&t.tags)));
         }
 
         json(&TaskListResult {
@@ -3488,6 +3489,18 @@ mod tests {
             .find(|t| t["title"] == "Untagged chore")
             .unwrap();
         assert!(untagged.get("tags").is_none(), "{untagged}");
+
+        let searched = parse(
+            s.task_list(Parameters(TaskListArgs {
+                status: None,
+                all_projects: None,
+                group: None,
+                tags: Some(vec!["*ec*".into()]),
+            }))
+            .await,
+        );
+        assert_eq!(searched["count"], 1, "{searched}");
+        assert_eq!(searched["tasks"][0]["seq"], login);
 
         let got = parse(s.task_get(Parameters(SeqArgs { seq: cache })).await);
         assert_eq!(got["tags"], serde_json::json!(["perf"]));

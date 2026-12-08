@@ -20,6 +20,82 @@ where
     crate::capability::normalize_tokens(tags, "tag")
 }
 
+/// A tag to search for: an exact tag, or a pattern where `*` stands for any
+/// run of characters — `deploy.*`, `*sec*`. A tag can never contain `*`, so
+/// the two cannot be confused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagPattern {
+    /// The pattern as normalized, e.g. `deploy.*`.
+    text: String,
+}
+
+impl TagPattern {
+    /// Read one pattern: lowercase, trimmed, and otherwise held to the tag
+    /// grammar, so a typo is refused by name instead of matching nothing.
+    pub fn parse(raw: &str) -> Result<TagPattern> {
+        let text = raw.trim().to_ascii_lowercase();
+        if text.is_empty() || text.chars().all(|c| c == '*') {
+            return Err(Error::invalid(
+                "a tag search needs at least one letter or digit, e.g. sec* or deploy.*",
+            ));
+        }
+        // Everything between the wildcards must be tag text.
+        for piece in text.split('*').filter(|p| !p.is_empty()) {
+            normalize_all([piece])?;
+        }
+        Ok(TagPattern { text })
+    }
+
+    /// Read several, as `--tag a,b*` or a `tags` argument gives them.
+    pub fn parse_all<I, S>(raws: I) -> Result<Vec<TagPattern>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        raws.into_iter()
+            .map(|r| TagPattern::parse(r.as_ref()))
+            .collect()
+    }
+
+    /// Whether `tag` is one this pattern finds.
+    pub fn matches(&self, tag: &str) -> bool {
+        wildcard(self.text.as_bytes(), tag.as_bytes())
+    }
+
+    /// Whether any of `tags` is one this pattern finds.
+    pub fn matches_any(&self, tags: &[String]) -> bool {
+        tags.iter().any(|t| self.matches(t))
+    }
+}
+
+impl std::fmt::Display for TagPattern {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+/// `*`-only glob matching, iterative so a long pattern cannot recurse deeply.
+fn wildcard(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        if p < pattern.len() && pattern[p] == b'*' {
+            star = Some((p, t));
+            p += 1;
+        } else if p < pattern.len() && pattern[p] == text[t] {
+            p += 1;
+            t += 1;
+        } else if let Some((sp, st)) = star {
+            p = sp + 1;
+            t = st + 1;
+            star = Some((sp, st + 1));
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|&c| c == b'*')
+}
+
 /// Repository over `task_tags`.
 pub struct Tags<'a> {
     conn: &'a Connection,
@@ -320,5 +396,32 @@ mod tests {
             .review
             .unwrap();
         assert_eq!(db.tags().for_task(review).unwrap(), vec!["security"]);
+    }
+
+    #[test]
+    fn a_pattern_finds_tags_by_wildcard_and_an_exact_one_only_itself() {
+        use super::TagPattern;
+        let tags = |p: &str| {
+            let pattern = TagPattern::parse(p).unwrap();
+            ["deploy.prod", "deploy.staging", "security", "perf"]
+                .into_iter()
+                .filter(|t| pattern.matches(t))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(tags("deploy.*"), vec!["deploy.prod", "deploy.staging"]);
+        assert_eq!(tags("*.staging"), vec!["deploy.staging"]);
+        assert_eq!(tags("*ec*"), vec!["security"]);
+        assert_eq!(tags("Security"), vec!["security"]);
+        assert_eq!(tags("sec"), Vec::<&str>::new(), "no star: exact");
+        assert_eq!(tags("p*r*f"), vec!["perf"]);
+    }
+
+    #[test]
+    fn a_pattern_that_could_never_be_a_tag_is_refused() {
+        use super::TagPattern;
+        assert!(TagPattern::parse("*").is_err());
+        assert!(TagPattern::parse("").is_err());
+        let err = TagPattern::parse("sec ur*").unwrap_err().to_string();
+        assert!(err.contains("tag \"sec ur\""), "{err}");
     }
 }

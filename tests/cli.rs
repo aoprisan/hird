@@ -2849,7 +2849,7 @@ fn tasks_are_tagged_by_hand_and_listed_by_tag() {
     assert!(!security.contains("cache the index"), "{security}");
     // Several tags narrow: a task must carry every one named.
     let both = sandbox.run(&["ls", "--tag", "security,perf"]);
-    assert!(both.contains("no tasks tagged perf and security"), "{both}");
+    assert!(both.contains("no tasks tagged security and perf"), "{both}");
 
     assert_eq!(sandbox.run(&["tag", login]), "auth\nsecurity\n");
     assert_eq!(
@@ -2903,4 +2903,43 @@ needs = ["login"]
         "{exported}"
     );
     assert_eq!(exported.matches("tags =").count(), 1, "{exported}");
+}
+
+#[test]
+fn tags_can_be_searched_by_wildcard_or_by_part_of_their_name() {
+    let sandbox = Sandbox::new();
+    sandbox.run(&["add", "ship to staging", "--tag", "deploy.staging"]);
+    sandbox.run(&["add", "ship to prod", "--tag", "deploy.prod,security"]);
+    sandbox.run(&["add", "audit secrets", "--tag", "infosec"]);
+
+    let deploys = sandbox.run(&["ls", "--tag", "deploy.*"]);
+    assert!(
+        deploys.contains("ship to staging") && deploys.contains("ship to prod"),
+        "{deploys}"
+    );
+    assert!(!deploys.contains("audit secrets"), "{deploys}");
+    // Patterns narrow like tags do: every one must match.
+    let both = sandbox.run(&["ls", "--tag", "deploy.*,sec*"]);
+    assert!(
+        both.contains("ship to prod") && !both.contains("staging"),
+        "{both}"
+    );
+    let none = sandbox.run(&["ls", "--tag", "*.dev"]);
+    assert!(none.contains("no tasks tagged *.dev"), "{none}");
+
+    // A bare word finds every tag containing it.
+    let found = sandbox.run(&["tag", "--match", "sec"]);
+    assert!(
+        found.contains("infosec") && found.contains("security"),
+        "{found}"
+    );
+    assert!(!found.contains("deploy"), "{found}");
+    let prefixed = sandbox.run(&["tag", "--match", "deploy.*"]);
+    assert!(prefixed.contains("deploy.prod"), "{prefixed}");
+    assert!(!prefixed.contains("security"), "{prefixed}");
+    let missing = sandbox.run(&["tag", "--match", "gpu"]);
+    assert!(missing.contains("no tags match *gpu*"), "{missing}");
+
+    let err = sandbox.run_failing(&["ls", "--tag", "*"]);
+    assert!(err.contains("at least one letter"), "{err}");
 }

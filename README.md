@@ -699,8 +699,10 @@ hird add "Harden the login" --tag security,auth
 hird tag 14 security                 # add a tag; --rm takes one off, --clear all
 hird tag 14                          # the tags task 14 has
 hird tag                             # every tag in use, with counts
+hird tag --match sec                 # tags containing "sec": security, infosec
 hird ls --tag security               # tasks carrying the tag
 hird ls --tag security,perf          # …carrying both
+hird ls --tag 'deploy.*'             # `*` searches: any deploy tag
 ```
 
 Tags decide nothing. Claiming, readiness, priority and `task_next` never
@@ -711,7 +713,7 @@ and `--tag browser` only labels it.
 You put tags on, on the command line or with `tags = [...]` on a task in a
 plan file. Agents can read tags but not set them. `task_list`, `task_get`,
 `task_claim` and `task_next` carry each task's `tags`, and `task_list` takes
-`tags` to narrow the list. Pieces of a `task_split` and filed reviews carry the
+`tags` to narrow the list, with the same `*` patterns. Pieces of a `task_split` and filed reviews carry the
 tags of the work they came from. Every change lands on the task's history as
 a `tagged` event.
 
@@ -1326,7 +1328,7 @@ hird plan export [--plan <name>] [--name <name>] [--all] [--project <path>]
 hird graph [--all-projects] [--plan <name> | --group <path>] [--dot | --mermaid | --json]
 hird scope <seq> [--path <glob>]… [--clear]
 hird require <seq> [--capability <name>]… [--clear]
-hird tag [<seq> [<tag>…] [--rm <tag>,…] [--clear]] [--all-projects]
+hird tag [<seq> [<tag>…] [--rm <tag>,…] [--clear]] [--match <pattern>] [--all-projects]
 hird agents [--record [--by harness|person]] [--all-projects]
 hird recuse <seq> --from <seq>,… [--reason <text>] | --clear
 hird events [--follow] [--json] [--kind <kind>,…] [--task <seq>] [--actor <name>]

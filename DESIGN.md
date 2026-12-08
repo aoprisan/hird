@@ -2909,7 +2909,16 @@ does both. Writing a task's current tags again records nothing.
 ### Where it is read
 
 `hird ls` prints `tags a,b` on each row. `hird ls --tag a,b` keeps the tasks
-carrying every tag named. `hird show` and the `--brief` handoff list them,
+carrying every tag named.
+
+A tag can be searched for as well as named. In `--tag`, in `task_list`'s
+`tags` and in `hird tag --match`, `*` stands for any run of characters:
+`deploy.*` finds `deploy.staging` and `deploy.prod`. A tag can never contain
+`*`, so a pattern and a tag cannot be confused, and a name without one is
+still an exact match in a filter. `hird tag --match sec` with no `*` is a
+search, so it finds every tag *containing* the text. That list exists to find
+a tag half remembered. The text between the wildcards must be valid tag text,
+so a typo is refused rather than quietly matching nothing. `hird show` and the `--brief` handoff list them,
 and `hird tag` with no task lists every tag in use, with how many tasks
 carry it and how many of those are unfinished. The board snapshot behind
 `graph`, the TUI and the web viewer does not draw or filter by tags yet.

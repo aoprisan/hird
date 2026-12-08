@@ -732,6 +732,11 @@ pub struct TagArgs {
     /// With no task: list the tags in use across every project.
     #[arg(long, conflicts_with = "seq")]
     pub all_projects: bool,
+    /// With no task: list only the tags this finds. `*` stands for any run
+    /// of characters, e.g. `sec*` or `*.staging`; without one it is a search
+    /// for tags containing the text.
+    #[arg(long = "match", value_name = "PATTERN", conflicts_with = "seq")]
+    pub pattern: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -751,8 +756,9 @@ pub struct LsArgs {
     /// Only tasks in this group or any group under it, e.g. v1.2.
     #[arg(long, value_name = "PATH", conflicts_with_all = ["at", "all_projects"])]
     pub group: Option<String>,
-    /// Only tasks carrying this tag. Repeatable, or comma-separated; a task
-    /// must carry every one named.
+    /// Only tasks carrying this tag. `*` searches: `deploy.*` finds every
+    /// deploy tag. Repeatable, or comma-separated; a task must match every
+    /// one named.
     #[arg(long = "tag", value_name = "TAG", value_delimiter = ',', conflicts_with_all = ["at", "rollup"])]
     pub tags: Vec<String>,
     /// One row per group instead of per task: progress, rounds of work left,
@@ -2945,11 +2951,24 @@ fn tag_cmd(
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
     let Some(seq) = args.seq else {
+        // A bare word searches for tags containing it: someone looking for
+        // "sec" wants `security` and `infosec`, not only a tag named "sec".
+        let pattern = match args.pattern.as_deref() {
+            Some(raw) if raw.contains('*') => Some(crate::repo::TagPattern::parse(raw)?),
+            Some(raw) => Some(crate::repo::TagPattern::parse(&format!(
+                "*{}*",
+                raw.trim()
+            ))?),
+            None => None,
+        };
         // Every tag in use, with how much work carries it — read off the
         // listing, so a tag counts exactly the tasks `ls --tag` would show.
         let mut counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
         for task in db.tasks().list(scope, None)? {
             for tag in task.tags {
+                if pattern.as_ref().is_some_and(|p| !p.matches(&tag)) {
+                    continue;
+                }
                 let entry = counts.entry(tag).or_default();
                 entry.0 += 1;
                 if !task.status.is_terminal() {
@@ -2958,7 +2977,10 @@ fn tag_cmd(
             }
         }
         if counts.is_empty() {
-            writeln!(out, "no tags yet; `hird tag <seq> security` adds one")?;
+            match &pattern {
+                Some(p) => writeln!(out, "no tags match {p}; `hird tag` lists them all")?,
+                None => writeln!(out, "no tags yet; `hird tag <seq> security` adds one")?,
+            }
             return Ok(());
         }
         let width = counts.keys().map(String::len).max().unwrap_or(0);
@@ -3235,9 +3257,9 @@ fn ls(
         let under = db.groups().tasks_under(project, path)?;
         tasks.retain(|t| under.contains(&t.seq));
     }
-    let wanted = crate::repo::normalize_tags(&args.tags)?;
+    let wanted = crate::repo::TagPattern::parse_all(&args.tags)?;
     if !wanted.is_empty() {
-        tasks.retain(|t| wanted.iter().all(|w| t.tags.contains(w)));
+        tasks.retain(|t| wanted.iter().all(|w| w.matches_any(&t.tags)));
     }
     let membership = db.groups().membership(&scope)?;
 
@@ -3250,7 +3272,8 @@ fn ls(
         }
     }
     if tasks.is_empty() {
-        let tagged = match wanted.as_slice() {
+        let named: Vec<String> = wanted.iter().map(ToString::to_string).collect();
+        let tagged = match named.as_slice() {
             [] => String::new(),
             [one] => format!(" tagged {one}"),
             many => format!(" tagged {}", many.join(" and ")),
