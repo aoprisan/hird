@@ -1836,3 +1836,88 @@ fn only_the_holder_can_report_tokens_against_a_task() {
     assert!(fetched.get("usage").is_none(), "{fetched}");
     session.shutdown();
 }
+
+/// The opt-in Claude Code hook, run as Claude Code runs it: JSON on stdin,
+/// and its `updatedInput` sent as the tool call's arguments.
+fn run_usage_hook(
+    sandbox: &Sandbox,
+    tool: &str,
+    transcript: &std::path::Path,
+    args: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    use std::io::Write;
+    let mut child = sandbox
+        .command()
+        .args(["hook", "claude-usage"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn hird hook");
+    let input = json!({
+        "session_id": "sess-1",
+        "transcript_path": transcript,
+        "hook_event_name": "PreToolUse",
+        "tool_name": tool,
+        "tool_input": args,
+    });
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.to_string().as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "the hook must never fail a call");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    if stdout.trim().is_empty() {
+        return None;
+    }
+    let reply: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    Some(reply["hookSpecificOutput"]["updatedInput"].clone())
+}
+
+#[test]
+fn the_usage_hook_turns_the_transcript_into_a_report_on_the_holders_call() {
+    let sandbox = Sandbox::new();
+    let seq: i64 = sandbox
+        .run(&["add", "write the parser"])
+        .trim()
+        .parse()
+        .expect("add prints the seq");
+    let mut session = McpSession::start(&sandbox, "claude-code");
+    session.call("task_claim", json!({"seq": seq})).unwrap();
+
+    let transcript = sandbox.dir.path().join("transcript.jsonl");
+    let line = |id: &str, input: u64, output: u64| {
+        json!({"type": "assistant", "message": {"id": id, "usage": {
+            "input_tokens": input, "cache_read_input_tokens": 1000, "output_tokens": output,
+        }}})
+        .to_string()
+    };
+    std::fs::write(&transcript, line("m1", 200, 40) + "\n").unwrap();
+
+    let args = json!({"seq": seq, "note": "lexer reads"});
+    let sent = run_usage_hook(&sandbox, "mcp__hird__task_update", &transcript, &args)
+        .expect("usage to report");
+    assert_eq!(sent["note"], "lexer reads");
+    session.call("task_update", sent).unwrap();
+
+    // Nothing new in the transcript: the call goes through as the agent wrote it.
+    assert!(run_usage_hook(&sandbox, "mcp__hird__task_update", &transcript, &args).is_none());
+
+    std::fs::write(
+        &transcript,
+        line("m1", 200, 40) + "\n" + &line("m2", 50, 10) + "\n",
+    )
+    .unwrap();
+    let done = json!({"seq": seq, "result": "parser lands"});
+    let sent = run_usage_hook(&sandbox, "mcp__hird__task_complete", &transcript, &done)
+        .expect("usage to report");
+    session.call("task_complete", sent).unwrap();
+
+    let usage = session.call("task_get", json!({"seq": seq})).unwrap()["usage"].clone();
+    assert_eq!(usage["input_tokens"], 1200 + 1050, "{usage}");
+    assert_eq!(usage["output_tokens"], 50);
+    assert_eq!(usage["reports"], 2);
+    session.shutdown();
+}

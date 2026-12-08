@@ -97,6 +97,18 @@ the Gemini CLI (`~/.gemini/skills/hird`).
 It is optional, can be run separately (`hird --install-skill`), and new agent
 sessions should be started after installing it.
 
+Claude Code users can also opt in to **token reporting**:
+`hird --install-usage-hook` adds a `PreToolUse` hook to
+`~/.claude/settings.json` (everything already there is kept). Before each
+hird `task_update`, `task_complete` and `task_fail` call, the hook reads the
+session's token usage from Claude Code's transcript and adds what was spent
+since its last report as `input_tokens` and `output_tokens`; `task_get` then
+shows the task's totals per holder. Input counts fresh input plus cache
+writes and reads. The hook never blocks a call: when it cannot read a figure
+it trusts — a subagent's call, a transcript format it does not recognise —
+the call goes through unchanged. It does not change your permission settings.
+Remove it with `hird --uninstall-usage-hook`.
+
 SQLite is compiled in — there is nothing else to install and nothing to
 configure before first use.
 

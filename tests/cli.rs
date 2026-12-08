@@ -2828,3 +2828,28 @@ fn a_release_is_tracked_at_the_level_asked_for() {
         .run_failing(&["ls", "--depth", "2"])
         .contains("--rollup"));
 }
+
+#[test]
+fn the_usage_hook_is_installed_only_when_asked_and_comes_out_cleanly() {
+    let sandbox = Sandbox::new();
+    let settings = sandbox.dir.path().join(".claude/settings.json");
+    sandbox.run(&["--install-skill"]);
+    assert!(
+        !settings.exists(),
+        "the skill installer must not add the hook"
+    );
+
+    let out = sandbox.run(&["--install-usage-hook"]);
+    assert!(out.contains("installed hird token-usage hook"), "{out}");
+    let text = std::fs::read_to_string(&settings).unwrap();
+    assert!(text.contains("hook claude-usage"), "{text}");
+    assert!(text.contains("PreToolUse"), "{text}");
+
+    let out = sandbox.run(&["--install-usage-hook"]);
+    assert!(out.contains("already installed"), "{out}");
+
+    let out = sandbox.run(&["--uninstall-usage-hook"]);
+    assert!(out.contains("removed"), "{out}");
+    let text = std::fs::read_to_string(&settings).unwrap();
+    assert!(!text.contains("claude-usage"), "{text}");
+}

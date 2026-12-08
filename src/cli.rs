@@ -54,6 +54,15 @@ pub struct Cli {
     #[arg(long)]
     pub install_skill: bool,
 
+    /// Install the optional Claude Code hook that reports the tokens each
+    /// task cost, into ~/.claude/settings.json.
+    #[arg(long)]
+    pub install_usage_hook: bool,
+
+    /// Remove the Claude Code token-usage hook from ~/.claude/settings.json.
+    #[arg(long)]
+    pub uninstall_usage_hook: bool,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -252,6 +261,16 @@ pub enum Command {
     Register(RegisterArgs),
     /// Print the database path this invocation would use.
     DbPath,
+    /// Hooks a harness runs; installed with `--install-usage-hook`.
+    #[command(subcommand, hide = true)]
+    Hook(HookCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HookCommand {
+    /// Claude Code PreToolUse hook: add the tokens spent since the last
+    /// report to hird's task_update, task_complete and task_fail calls.
+    ClaudeUsage,
 }
 
 #[derive(Debug, Args)]
@@ -818,6 +837,21 @@ pub fn run(cli: &Cli, out: &mut impl Write) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if let Some(Command::Hook(HookCommand::ClaudeUsage)) = &cli.command {
+        // Never fails the call it runs before: unreadable input, like any
+        // figure the hook cannot vouch for, prints nothing.
+        let mut stdin = String::new();
+        let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut stdin);
+        let state = db_path
+            .parent()
+            .map(|dir| dir.join("usage-hook"))
+            .unwrap_or_else(|| PathBuf::from("usage-hook"));
+        if let Some(reply) = crate::usage_hook::run(&stdin, &state) {
+            writeln!(out, "{reply}")?;
+        }
+        return Ok(());
+    }
+
     let config = Config::load_default()?;
     let db = Db::open(&db_path).with_context(|| format!("opening {}", db_path.display()))?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -833,7 +867,9 @@ pub fn run(cli: &Cli, out: &mut impl Write) -> anyhow::Result<()> {
         .as_ref()
         .context("a command or installer option is required")?
     {
-        Command::DbPath | Command::Register(_) => unreachable!("handled above"),
+        Command::DbPath | Command::Register(_) | Command::Hook(_) => {
+            unreachable!("handled above")
+        }
         Command::Tui | Command::Mcp(_) | Command::Web(_) => {
             anyhow::bail!(
                 "`hird {}` is served by the binary, not the command dispatcher",

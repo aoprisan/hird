@@ -2866,6 +2866,38 @@ row per holder — when anyone has reported; a check-in that reported echoes
 the task's new totals. Nothing else changes, and there is no thirteenth
 tool.
 
+### The hook, for a harness that knows
+
+Claude Code records each response's usage in its session transcript and
+runs `PreToolUse` hooks before every tool call, including MCP tools. So
+hird ships an optional hook, `hird hook claude-usage`, installed only by
+`hird --install-usage-hook` (and removed by `--uninstall-usage-hook`). It
+matches hird's three reporting tools on a server of any name, sums the
+transcript — each `message.id` once, input counting fresh input plus cache
+writes and reads — subtracts what it already reported for that session
+(kept beside the database in `usage-hook/<session>.json`) and returns the
+call's input with `input_tokens` and `output_tokens` added.
+
+Four choices:
+
+- **It rides the holder's call.** The report travels inside the agent's own
+  `task_update`, so the holder check still decides who may charge a task
+  and the MCP server gains nothing. A hook calling hird on the side would
+  have needed to prove it was the holder, which it cannot.
+- **It never blocks.** The transcript format is internal to Claude Code and
+  may change. Anything the hook cannot vouch for — no usage found, a
+  subagent's call (whose transcript is not the one named), an agent that
+  already reported, unreadable input — prints nothing and exits 0, and the
+  call goes through as written.
+- **It decides nothing.** It returns `updatedInput` without a
+  `permissionDecision`, so the human's permission settings still govern
+  the call.
+- **It errs low.** The counter advances before the call runs, so a call
+  that then fails loses its share instead of risking a second charge.
+
+It is a Claude Code hook because that is where the figure is. Other
+harnesses can pass the same two arguments by whatever means they have.
+
 ### What it is not
 
 Self-reported numbers are an account, not a measurement. hird checks who
