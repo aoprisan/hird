@@ -45,6 +45,9 @@ pub struct Node {
     /// The group this task is in, e.g. `v1.2/serde`. Present-day membership,
     /// in a replay as well.
     pub group: Option<String>,
+    /// Labels a human put on this task (DESIGN.md §37). Present-day, in a
+    /// replay as well.
+    pub tags: Vec<String>,
     /// Which wave an unfinished task sits in, zero-based; finished tasks have
     /// none.
     pub wave: Option<usize>,
@@ -85,6 +88,9 @@ pub struct Lens<'a> {
     pub plan: Option<&'a str>,
     /// Only the tasks in this group or any group under it.
     pub group: Option<&'a str>,
+    /// Only the tasks with a tag this finds: a tag, or a pattern with `*`.
+    /// Combines with a plan or a group, and works across projects.
+    pub tag: Option<&'a str>,
     /// The `under_review` policy, which decides what a rollup calls blocked.
     pub clearance: Clearance,
 }
@@ -103,6 +109,13 @@ impl<'a> Lens<'a> {
             ..Lens::default()
         }
     }
+
+    pub fn tag(pattern: &'a str) -> Lens<'a> {
+        Lens {
+            tag: Some(pattern),
+            ..Lens::default()
+        }
+    }
 }
 
 /// A group, as a picture's selector needs it.
@@ -112,6 +125,14 @@ pub struct GroupNote {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub title: String,
     pub depth: usize,
+}
+
+/// A tag in use, as a picture's selector needs it.
+#[derive(Debug, Clone, Serialize)]
+pub struct TagNote {
+    pub tag: String,
+    /// How many tasks in scope carry it, finished or not.
+    pub tasks: usize,
 }
 
 /// The board, as one value.
@@ -132,6 +153,11 @@ pub struct Snapshot {
     pub group: Option<String>,
     /// Every group in the project, parents first — empty across projects.
     pub groups: Vec<GroupNote>,
+    /// The tag pattern the snapshot was narrowed to, when it was.
+    pub tag: Option<String>,
+    /// Every tag in use in scope, alphabetically, counted before any cut so a
+    /// selector can always offer the way back out.
+    pub tags: Vec<TagNote>,
     /// Each group rolled up from the tasks under it (DESIGN.md §35). Live
     /// snapshots only: a replay shows the past board, and a rollup of today's
     /// board beside it would read as the past's.
@@ -207,6 +233,7 @@ impl Snapshot {
                 lease_expires_at: None,
                 updated_at: String::new(),
                 requirements: now.requirements.clone(),
+                tags: now.tags.clone(),
             });
         }
         let reviews = db.recusals().reviews(scope)?;
@@ -298,6 +325,22 @@ fn assemble(
             ))
         }
     };
+    // Tags in use are counted before the tag cut, so the selector keeps
+    // offering every tag while one is chosen.
+    let mut tag_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for task in &tasks {
+        for tag in &task.tags {
+            *tag_counts.entry(tag.clone()).or_default() += 1;
+        }
+    }
+    let tag = match lens.tag.map(str::trim).filter(|t| !t.is_empty()) {
+        None => None,
+        Some(raw) => {
+            let pattern = crate::repo::TagPattern::parse(raw)?;
+            tasks.retain(|t| pattern.matches_any(&t.tags));
+            Some(pattern.to_string())
+        }
+    };
     let shown: BTreeSet<i64> = tasks.iter().map(|t| t.seq).collect();
     edges.retain(|(t, on)| shown.contains(t) && shown.contains(on));
 
@@ -338,6 +381,7 @@ fn assemble(
                 plan,
                 node,
                 group: membership.get(&t.seq).cloned(),
+                tags: t.tags,
                 wave: wave_of.get(&t.seq).copied(),
                 waits_for: waits.remove(&t.seq).unwrap_or_default(),
                 feeds: feeds.remove(&t.seq).unwrap_or_default(),
@@ -372,6 +416,11 @@ fn assemble(
         plans,
         group,
         groups,
+        tag,
+        tags: tag_counts
+            .into_iter()
+            .map(|(tag, tasks)| TagNote { tag, tasks })
+            .collect(),
         rollups: Vec::new(),
         recess,
         cursor,
@@ -568,5 +617,43 @@ needs = ["repos"]
         assert_eq!(json["edges"][0]["from"], 1);
         assert_eq!(json["edges"][0]["to"], 2);
         assert_eq!(json["project"], PROJECT);
+    }
+
+    #[test]
+    fn a_snapshot_carries_tags_and_can_be_cut_to_a_tag_pattern() {
+        let (db, _) = filed();
+        db.tags().set(1, &["deploy.prod".into()], "cli").unwrap();
+        db.tags()
+            .set(2, &["deploy.staging".into(), "perf".into()], "cli")
+            .unwrap();
+        db.tags().set(3, &["perf".into()], "cli").unwrap();
+
+        let all = Snapshot::live(&db, &scope(), &Lens::default()).unwrap();
+        assert_eq!(all.tasks[1].tags, vec!["deploy.staging", "perf"]);
+        let used: Vec<(&str, usize)> = all.tags.iter().map(|t| (t.tag.as_str(), t.tasks)).collect();
+        assert_eq!(
+            used,
+            vec![("deploy.prod", 1), ("deploy.staging", 1), ("perf", 2)]
+        );
+        assert!(all.tag.is_none());
+
+        let cut = Snapshot::live(&db, &scope(), &Lens::tag("Deploy.*")).unwrap();
+        assert_eq!(cut.tag.as_deref(), Some("deploy.*"));
+        let seqs: Vec<i64> = cut.tasks.iter().map(|t| t.seq).collect();
+        assert_eq!(seqs, vec![1, 2]);
+        assert!(cut
+            .edges
+            .iter()
+            .all(|e| seqs.contains(&e.from) && seqs.contains(&e.to)));
+        assert_eq!(
+            cut.tags.len(),
+            3,
+            "every tag stays on offer while one is chosen"
+        );
+
+        // Tags are not per project, so the cut works across them too.
+        let wide = Snapshot::live(&db, &ProjectScope::All, &Lens::tag("perf")).unwrap();
+        assert_eq!(wide.tasks.len(), 2);
+        assert!(Snapshot::live(&db, &scope(), &Lens::tag("*")).is_err());
     }
 }

@@ -219,6 +219,7 @@ fn handle(mut stream: TcpStream, state: &State) -> std::io::Result<()> {
             let lens = Lens {
                 plan: param("plan").filter(|p| !p.is_empty()),
                 group: param("group").filter(|g| !g.is_empty()),
+                tag: param("tag").filter(|t| !t.is_empty()),
                 clearance: state.config.clearance(),
             };
             let snapshot = match param("at").filter(|at| !at.is_empty()) {

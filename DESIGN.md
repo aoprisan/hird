@@ -2831,3 +2831,121 @@ elsewhere is let go on the next poll.
 
 The help overlay folded `?` and `q` into one row so the Groups keys fit
 the short terminal the help box is tested against.
+
+## 37. (v3.8) The tag — labels that cut across the tree
+
+§34 gave each task at most one group, so membership forms a tree and a
+rollup never counts a task twice. It left one need for later: labels that
+cut across the tree, such as `security`, `perf` or `flaky-test`. A task
+can have several, and they are not more parents. This section adds them.
+
+### Migration 17
+
+```sql
+CREATE TABLE task_tags (
+  task_id  TEXT NOT NULL REFERENCES tasks(id),
+  tag      TEXT NOT NULL,
+  PRIMARY KEY (task_id, tag)
+);
+CREATE INDEX task_tags_tag ON task_tags(tag, task_id);
+```
+
+It is a join table rather than a comma-separated column like memory's
+`assertions.tags`, which is shaped that way for full-text search. Like
+groups, the table is sparse: a board that never uses tags has no rows in it
+and reads exactly as before. A tag uses the capability-label grammar (§25):
+lowercase, at most 48 characters, letters, digits, `.`, `-` and `_`, sorted
+and deduplicated. So a tag compares the same whether it came from a flag, a
+plan or a list.
+
+### Tags decide nothing
+
+This is the rule the rest follows from. A capability label (§25) is a
+correctness constraint: it changes who may claim a task. A tag changes
+nothing. Claiming, readiness, priority, leases, collision checks, the
+herald, `task_next` and the factory's gates never read one. If a tag ever
+seemed to need to affect dispatch, it would be a requirement and should be
+written as one. The word is "tag" rather than "label" because §25 already
+uses "label" for capabilities, and `--requires browser` versus `--tag
+browser` should be visibly different things.
+
+### Humans write, agents read
+
+The human edit paths are `hird add --tag`, `hird tag <seq> [TAG…] [--rm
+TAG] [--clear]` and `tags = [...]` on a task in a plan file. No tool writes
+tags. Under §35's rule, a new tool has to be an action no existing call
+covers, and nobody has yet needed agents to label work. If that changes,
+`task_tag` is the tool to add.
+
+Agents read tags on the calls they already make. `task_list`, `task_get`,
+`task_claim` and `task_next` carry `tags`, and `task_list` takes `tags`
+to keep only the tasks carrying all of them. A tag that would not parse
+is refused by name rather than matching nothing.
+
+Removing a tag the task does not have is refused before anything is
+written. On the command line that is nearly always a typo, and saying
+nothing would leave the human believing the tag is gone.
+
+### Inheritance
+
+Tags follow work in the same places groups do (§34):
+
+- **`task_split`**: each piece carries the tags of the task it was split
+  from. A piece of a `security` fix is security work.
+- **Recusal (§15)**: a filed review carries the tags of the work it judges,
+  so `hird ls --tag security` still shows the review of a security change.
+- **Plans (§13)**: a task may name `tags = [...]`, and `hird plan export`
+  writes them back out. Re-applying a plan never rewrites a task's tags. If
+  the plan names tags and the queue holds different ones, that is reported
+  as a `tags` drift. A plan that names no tags does not object to tags
+  added by hand, just as a plan with no `group` does not object to a move.
+
+### The trail
+
+Each change lands on the task's trail as a `tagged` event: `tagged
+security, auth`, `untagged perf`, or both in one line when a single edit
+does both. Writing a task's current tags again records nothing.
+
+### Where it is read
+
+`hird ls` prints `tags a,b` on each row. `hird ls --tag a,b` keeps the tasks
+carrying every tag named.
+
+A tag can be searched for as well as named. In `--tag`, in `task_list`'s
+`tags` and in `hird tag --match`, `*` stands for any run of characters:
+`deploy.*` finds `deploy.staging` and `deploy.prod`. A tag can never contain
+`*`, so a pattern and a tag cannot be confused, and a name without one is
+still an exact match in a filter. `hird tag --match sec` with no `*` is a
+search, so it finds every tag *containing* the text. That list exists to find
+a tag half remembered. The text between the wildcards must be valid tag text,
+so a typo is refused rather than quietly matching nothing. `hird show` and the `--brief` handoff list them,
+and `hird tag` with no task lists every tag in use, with how many tasks
+carry it and how many of those are unfinished.
+
+### The pictures
+
+The board is drawn by tag in the same three places it is drawn by group
+(§36), from the same snapshot.
+
+- **The lens.** `Lens` gains `tag`, a tag or `*` pattern. Unlike `plan` and
+  `group`, it combines with either, because it is a filter and not an
+  identity. It works across projects, because a tag is not per project.
+  Every node carries its `tags`. The snapshot carries the `tag` it was cut
+  to, and `tags`: every tag in use in scope with its task count, counted
+  before the cut so a selector always offers the way back out. Tags are
+  present-day in a replay, as requirements are.
+- **`hird graph --tag PATTERN`** cuts the waves, DOT, Mermaid and JSON
+  output, and combines with `--group` or `--plan`.
+- **The web viewer** has a tag box beside the group and plan selectors.
+  It suggests the tags in use, takes a pattern as typed, and reads `?tag=`
+  from the URL. The API answers a pattern that cannot parse with 400. The
+  page marks the box and keeps the board it had, because a typo should not
+  blank the picture. A node's tooltip names its tags.
+- **The TUI.** `t` on any screen opens a prompt that lists the tags in use
+  matching what is typed, live (by pattern, or containing the text). Tab
+  completes and Enter focuses. Like a group focus, a tag focus narrows
+  Queue, Swarm and Graph together, and the two combine: `in v1.2, tagged
+  security (Esc: all)`. `Esc` lets go of both, and Enter on an empty prompt
+  lets go of the tag alone. Cards show `tags a,b`, and the task detail lists
+  them.
+

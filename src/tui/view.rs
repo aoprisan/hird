@@ -42,6 +42,7 @@ pub fn render(frame: &mut Frame, app: &App, now: DateTime<Utc>) {
             question,
             answer,
         } => render_answer(frame, *seq, question, answer),
+        Mode::TagFocus { input } => render_tag_focus(frame, app, input),
         Mode::TaskDetail {
             task,
             events,
@@ -445,6 +446,15 @@ fn task_card(
         badges.push(Span::styled(
             format!("requires {}", task.requirements.join(",")),
             Style::default().cyan(),
+        ));
+    }
+    if !task.tags.is_empty() {
+        if !badges.is_empty() {
+            badges.push(Span::raw("  "));
+        }
+        badges.push(Span::styled(
+            format!("tags {}", task.tags.join(",")),
+            theme::dim_style(),
         ));
     }
     // A review looks like any other open task until you know what it is, and
@@ -1042,9 +1052,15 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App, now: DateTime<Utc
     ];
     // A focused board shows a fraction of the work, and every count after
     // this is that fraction's — so the bar says which, first.
-    if let Some(path) = &app.group_focus {
+    let focus = match (&app.group_focus, &app.tag_focus) {
+        (Some(path), Some(tag)) => Some(format!("in {path}, tagged {tag}")),
+        (Some(path), None) => Some(format!("in {path}")),
+        (None, Some(tag)) => Some(format!("tagged {tag}")),
+        (None, None) => None,
+    };
+    if let Some(focus) = focus {
         spans.push(Span::styled(
-            format!("in {path} (Esc: all)  "),
+            format!("{focus} (Esc: all)  "),
             theme::focus_style(),
         ));
     }
@@ -1112,7 +1128,7 @@ fn render_help(frame: &mut Frame, app: &App) {
     let common: &[(&str, &str)] = &[
         ("Tab", "next screen (Shift-Tab for the previous one)"),
         ("p", "toggle project filter (current / all)"),
-        ("/", "filter or search"),
+        ("/ · t", "filter or search · focus the board on a tag"),
         ("? / q", "this help / quit"),
     ];
     let queue: &[(&str, &str)] = &[
@@ -1138,7 +1154,7 @@ fn render_help(frame: &mut Frame, app: &App) {
         ("j / k", "move between agents, within a wave, or groups"),
         ("h / l", "previous / next wave (Graph)"),
         ("Enter", "open the task; on Groups, focus the board on it"),
-        ("Esc", "let go of a focused group (on any screen)"),
+        ("Esc", "let go of a focused group or tag (on any screen)"),
     ];
 
     let mut lines = Vec::new();
@@ -1275,6 +1291,59 @@ fn render_supersede(frame: &mut Frame, app: &App, replacement: &str) {
         )),
     ]);
     overlay(frame, " Supersede assertion ", text, 76, 10);
+}
+
+/// The `t` prompt: what is typed, and the tags in use it finds, live.
+fn render_tag_focus(frame: &mut Frame, app: &App, input: &str) {
+    const SHOWN: usize = 6;
+    let found = app.tag_suggestions(input);
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled("tag  ", theme::focus_style()),
+            Span::raw(input.to_string()),
+            Span::styled("▌", theme::focus_style()),
+        ]),
+        Line::from(""),
+    ];
+    if app.tags_in_use.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "no tags yet — `hird tag <seq> security` adds one",
+            theme::dim_style(),
+        )));
+    } else if found.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "no tag in use matches",
+            theme::dim_style(),
+        )));
+    }
+    for (tag, count) in found.iter().take(SHOWN) {
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {tag}"), Style::default().cyan()),
+            Span::styled(
+                format!("  {count} task{}", if *count == 1 { "" } else { "s" }),
+                theme::dim_style(),
+            ),
+        ]));
+    }
+    if found.len() > SHOWN {
+        lines.push(Line::from(Span::styled(
+            format!("  … {} more", found.len() - SHOWN),
+            theme::dim_style(),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Enter focuses · * searches, e.g. deploy.* · Tab completes · empty Enter clears · Esc cancels",
+        theme::dim_style(),
+    )));
+    let height = wrapped_height(&lines, 78);
+    overlay(
+        frame,
+        " Focus the board on a tag ",
+        Text::from(lines),
+        78,
+        height,
+    );
 }
 
 fn render_answer(frame: &mut Frame, seq: i64, question: &str, answer: &str) {
@@ -1418,6 +1487,12 @@ fn render_task_detail(
         lines.push(Line::from(vec![
             Span::styled("requires   ", theme::focus_style()),
             Span::styled(readiness.requirements.join(", "), Style::default().cyan()),
+        ]));
+    }
+    if !readiness.tags.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled("tags       ", theme::focus_style()),
+            Span::raw(readiness.tags.join(", ")),
         ]));
     }
     // `files` above is what somebody said would happen; this is what the tree
@@ -1785,6 +1860,31 @@ mod tests {
         assert!(out.contains("write the parser"), "{out}");
         assert!(out.contains("codex"), "holder badge missing:\n{out}");
         assert!(out.contains("left"), "lease countdown missing:\n{out}");
+    }
+
+    #[test]
+    fn a_card_shows_its_tags_and_the_bar_says_when_a_tag_is_focused() {
+        let db = Db::open_in_memory().unwrap();
+        let seq = db
+            .tasks()
+            .create(PROJECT, "harden login", "", 0, "cli")
+            .unwrap()
+            .seq;
+        db.tags().set(seq, &["security".into()], "cli").unwrap();
+
+        let mut app = app_with(&db);
+        assert!(screen(&app).contains("tags security"));
+        app.tag_focus = Some("sec*".into());
+        app.refresh(&db).unwrap();
+        let out = screen(&app);
+        assert!(out.contains("tagged sec* (Esc: all)"), "{out}");
+
+        app.mode = Mode::TagFocus {
+            input: "sec".into(),
+        };
+        let out = screen(&app);
+        assert!(out.contains("Focus the board on a tag"), "{out}");
+        assert!(out.contains("security  1 task"), "{out}");
     }
 
     #[test]

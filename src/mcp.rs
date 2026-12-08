@@ -854,6 +854,11 @@ pub struct TaskListArgs {
     /// are per project, so this cannot be combined with `all_projects`.
     #[serde(default)]
     pub group: Option<String>,
+    /// Only tasks carrying every one of these tags, e.g. ["security"]. `*`
+    /// searches: ["deploy.*"] finds any deploy tag. Tags are labels a human
+    /// put on tasks for finding them across groups.
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
 }
 
 /// `group_list`'s input.
@@ -1161,6 +1166,10 @@ struct TaskRow {
     /// The group this task is part of, e.g. "v1.2/serde".
     #[serde(skip_serializing_if = "Option::is_none")]
     group: Option<String>,
+    /// Labels a human put on this task, e.g. "security". They say what the
+    /// work is about; they never affect who may claim it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
 }
 
 impl TaskRow {
@@ -1189,6 +1198,7 @@ impl TaskRow {
             awaiting_answer: awaiting_answer.map(|q| q.question),
             recused_from_you: recused.map(|r| r.describe()),
             group: None,
+            tags: summary.tags,
         }
     }
 }
@@ -1216,6 +1226,9 @@ struct TaskDetail {
     /// The group this task is part of — a feature, a release — if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     group: Option<String>,
+    /// Labels a human put on this task, e.g. "security".
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
     /// Questions earlier holders asked, including the answer that resumed
     /// each completed round and the current unanswered one, when present.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1337,6 +1350,7 @@ struct TaskContext {
     requirements: Vec<String>,
     links: Option<TaskLinks>,
     group: Option<String>,
+    tags: Vec<String>,
 }
 
 impl TaskDetail {
@@ -1354,6 +1368,7 @@ impl TaskDetail {
             result: task.result,
             links: context.links,
             group: context.group,
+            tags: context.tags,
             questions: context
                 .questions
                 .into_iter()
@@ -1521,6 +1536,9 @@ struct ClaimResult {
     /// The group this task is part of — the feature or release it serves.
     #[serde(skip_serializing_if = "Option::is_none")]
     group: Option<String>,
+    /// Labels a human put on this task, e.g. "security".
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
     /// Capabilities this session proved it had when the claim landed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     requires: Vec<String>,
@@ -1644,6 +1662,7 @@ impl ClaimResult {
             priority: claim.task.priority,
             project: claim.task.project,
             group: claim.group,
+            tags: claim.tags,
             requires: claim.requirements,
             paths: claim.paths,
             overlaps,
@@ -2266,6 +2285,8 @@ impl HirdMcp {
                     .to_string(),
             );
         }
+        let wanted = crate::repo::TagPattern::parse_all(args.tags.as_deref().unwrap_or_default())
+            .map_err(stringify)?;
         let (under, membership) = self
             .with_db(|db| {
                 let under = group
@@ -2323,6 +2344,9 @@ impl HirdMcp {
         let mut tasks = tasks.map_err(stringify)?;
         if let Some(under) = &under {
             tasks.retain(|t| under.contains(&t.seq));
+        }
+        if !wanted.is_empty() {
+            tasks.retain(|t| wanted.iter().all(|w| w.matches_any(&t.tags)));
         }
 
         json(&TaskListResult {
@@ -2387,6 +2411,7 @@ impl HirdMcp {
                     requirements: db.requirements().for_task(args.seq)?,
                     links: db.links().for_task(args.seq)?,
                     group: db.groups().of_task(args.seq)?,
+                    tags: db.tags().for_task(args.seq)?,
                 },
             ))
         });
@@ -3420,6 +3445,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tags_ride_along_on_task_readings_and_narrow_the_list() {
+        let s = server();
+        let login = seed(&s, "Harden the login", "");
+        let cache = seed(&s, "Cache the index", "");
+        seed(&s, "Untagged chore", "");
+        s.with_db(|db| {
+            db.tags()
+                .set(login, &["security".into(), "auth".into()], "cli")?;
+            db.tags().set(cache, &["perf".into()], "cli")
+        })
+        .unwrap();
+
+        let listed = parse(
+            s.task_list(Parameters(TaskListArgs {
+                status: None,
+                all_projects: None,
+                group: None,
+                tags: Some(vec!["Security".into()]),
+            }))
+            .await,
+        );
+        assert_eq!(listed["count"], 1);
+        assert_eq!(listed["tasks"][0]["seq"], login);
+        assert_eq!(
+            listed["tasks"][0]["tags"],
+            serde_json::json!(["auth", "security"])
+        );
+
+        let everything = parse(
+            s.task_list(Parameters(TaskListArgs {
+                status: None,
+                all_projects: None,
+                group: None,
+                tags: None,
+            }))
+            .await,
+        );
+        let untagged = everything["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["title"] == "Untagged chore")
+            .unwrap();
+        assert!(untagged.get("tags").is_none(), "{untagged}");
+
+        let searched = parse(
+            s.task_list(Parameters(TaskListArgs {
+                status: None,
+                all_projects: None,
+                group: None,
+                tags: Some(vec!["*ec*".into()]),
+            }))
+            .await,
+        );
+        assert_eq!(searched["count"], 1, "{searched}");
+        assert_eq!(searched["tasks"][0]["seq"], login);
+
+        let got = parse(s.task_get(Parameters(SeqArgs { seq: cache })).await);
+        assert_eq!(got["tags"], serde_json::json!(["perf"]));
+        let claimed = parse(
+            s.task_claim(Parameters(TaskClaimArgs {
+                seq: login,
+                paths: None,
+            }))
+            .await,
+        );
+        assert_eq!(claimed["tags"], serde_json::json!(["auth", "security"]));
+
+        let refused = s
+            .task_list(Parameters(TaskListArgs {
+                status: None,
+                all_projects: None,
+                group: None,
+                tags: Some(vec!["two words".into()]),
+            }))
+            .await
+            .unwrap_err();
+        assert!(refused.contains("tag \"two words\""), "{refused}");
+    }
+
+    #[tokio::test]
     async fn an_agent_can_build_a_release_and_track_it() {
         let s = server();
         let schema = seed(&s, "Design the schema", "");
@@ -3454,6 +3560,7 @@ mod tests {
                 status: None,
                 all_projects: None,
                 group: Some("v1.2".into()),
+                tags: None,
             }))
             .await,
         );
@@ -3524,6 +3631,7 @@ mod tests {
                 status: None,
                 all_projects: Some(true),
                 group: Some("v1".into()),
+                tags: None,
             }))
             .await
             .unwrap_err();
@@ -3559,6 +3667,7 @@ mod tests {
                 status: None,
                 all_projects: None,
                 group: None,
+                tags: None,
             }))
             .await,
         );
@@ -3581,6 +3690,7 @@ mod tests {
                 status: Some("blocked".into()),
                 all_projects: None,
                 group: None,
+                tags: None,
             }))
             .await
             .unwrap_err();
@@ -3600,6 +3710,7 @@ mod tests {
                 status: None,
                 all_projects: None,
                 group: None,
+                tags: None,
             }))
             .await,
         );
@@ -3610,6 +3721,7 @@ mod tests {
                 status: None,
                 all_projects: Some(true),
                 group: None,
+                tags: None,
             }))
             .await,
         );
@@ -3993,6 +4105,7 @@ mod tests {
                 status: None,
                 all_projects: None,
                 group: None,
+                tags: None,
             }))
             .await,
         );
@@ -4202,6 +4315,7 @@ mod tests {
                 status: None,
                 all_projects: None,
                 group: None,
+                tags: None,
             }))
             .await,
         );
@@ -4260,6 +4374,7 @@ mod tests {
                 status: None,
                 all_projects: None,
                 group: None,
+                tags: None,
             }))
             .await,
         );
@@ -4864,6 +4979,7 @@ mod tests {
                 status: None,
                 all_projects: None,
                 group: None,
+                tags: None,
             }))
             .await,
         );

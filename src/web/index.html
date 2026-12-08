@@ -35,6 +35,8 @@
   header .counts span { margin-right: 10px; color: var(--muted); }
   header .counts b { color: var(--ink); font-weight: 600; }
   header label { color: var(--muted); font-size: 13px; }
+  header input { font: inherit; font-size: 13px; width: 9em; background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 4px; padding: 2px 6px; }
+  header input.bad { border-color: var(--failed); }
   header select { font: inherit; font-size: 13px; background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 4px; padding: 2px 6px; }
   #live { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
   #live .dot { width: 9px; height: 9px; border-radius: 50%; background: #3cb371; box-shadow: 0 0 0 2px rgba(60,179,113,.25); }
@@ -116,6 +118,8 @@
   <span id="live" title="the page follows the trail as it lands"><span class="dot"></span><span id="livetext">live</span></span>
   <span class="counts" id="counts"></span>
   <label id="grouplabel">group <select id="group"><option value="">all tasks</option></select></label>
+  <label id="taglabel" title="a tag, or a pattern with * such as deploy.* — press Enter">tag <input id="tag" list="taglist" placeholder="any" spellcheck="false" autocomplete="off"></label>
+  <datalist id="taglist"></datalist>
   <label>plan <select id="plan"><option value="">all tasks</option></select></label>
   <label>finished <select id="finished"><option value="related">the ground</option><option value="all">all</option><option value="none">none</option></select></label>
   <span class="legend">
@@ -156,7 +160,7 @@
 
   const state = {
     snap: null, selected: null, hover: null,
-    live: true, at: null, plan: params.get('plan') || '', group: params.get('group') || '', finished: 'related',
+    live: true, at: null, plan: params.get('plan') || '', group: params.get('group') || '', tag: params.get('tag') || '', finished: 'related',
     cursor: 0, feed: [], source: null, loadTimer: null,
   };
 
@@ -167,6 +171,7 @@
     if (ALL) q.set('all', '1');
     if (state.plan) q.set('plan', state.plan);
     if (state.group) q.set('group', state.group);
+    if (state.tag) q.set('tag', state.tag);
     if (!state.live && state.at) q.set('at', state.at);
     return '/api/graph?' + q.toString();
   }
@@ -175,7 +180,17 @@
     try {
       const r = await fetch(graphUrl());
       const snap = await r.json();
-      if (snap.error) { showEmpty(snap.error); return; }
+      if (snap.error) {
+        // A tag pattern that cannot parse is the reader's typo: say so on the
+        // box and keep the board they had.
+        if (state.tag && /tag/.test(snap.error)) {
+          $('tag').className = 'bad'; $('tag').title = snap.error;
+          state.tag = state.snap ? state.snap.tag || '' : '';
+          return;
+        }
+        showEmpty(snap.error); return;
+      }
+      $('tag').className = ''; $('tag').title = '';
       state.snap = snap;
       state.cursor = Math.max(state.cursor, snap.cursor || 0);
       render();
@@ -327,6 +342,7 @@
     renderCounts(snap);
     renderPlans(snap);
     renderGroups(snap);
+    renderTags(snap);
     renderRecess(snap);
     renderScrub(snap);
     $('livetext').textContent = snap.live ? 'live' : 'as of ' + snap.as_of;
@@ -388,7 +404,7 @@
       const g = el('g', { class: cls, transform: `translate(${n.x},${n.y})`, 'data-seq': t.seq }, nodeLayer);
       el('rect', { width: NODE_W, height: NODE_H, rx: 8 }, g);
       const title = el('title', {}, g);
-      title.textContent = `#${t.seq} ${t.title}\n${t.status}${t.holder ? ' · ' + t.holder : ''}${t.group ? '\ngroup ' + t.group : ''}`;
+      title.textContent = `#${t.seq} ${t.title}\n${t.status}${t.holder ? ' · ' + t.holder : ''}${t.group ? '\ngroup ' + t.group : ''}${t.tags && t.tags.length ? '\ntags ' + t.tags.join(', ') : ''}`;
       const line1 = text(g, 12, 21, '', '');
       const seq = document.createElementNS(svgNS, 'tspan'); seq.setAttribute('class', 'seq'); seq.textContent = `#${t.seq} `;
       const ttl = document.createElementNS(svgNS, 'tspan'); ttl.textContent = clip(t.title, 30);
@@ -511,6 +527,20 @@
     }
   }
 
+  // Tags: the box offers every tag in use, and takes a pattern as typed.
+  function renderTags(snap) {
+    const list = $('taglist');
+    while (list.firstChild) list.removeChild(list.firstChild);
+    for (const t of snap.tags || []) {
+      const o = document.createElement('option');
+      o.value = t.tag; o.textContent = `${t.tasks} task${t.tasks === 1 ? '' : 's'}`;
+      list.appendChild(o);
+    }
+    const box = $('tag');
+    if (document.activeElement !== box) box.value = snap.tag || state.tag;
+    $('taglabel').style.display = (snap.tags && snap.tags.length) || state.tag ? '' : 'none';
+  }
+
   function renderRecess(snap) {
     const box = $('recess');
     if (snap.recess) {
@@ -613,6 +643,8 @@
 
   $('plan').addEventListener('change', () => { state.plan = $('plan').value; if (state.plan) state.group = ''; load(); });
   $('group').addEventListener('change', () => { state.group = $('group').value; if (state.group) state.plan = ''; load(); });
+  // A tag narrows whatever plan or group is chosen, so it clears neither.
+  $('tag').addEventListener('change', () => { state.tag = $('tag').value.trim(); load(); });
   $('finished').addEventListener('change', () => { state.finished = $('finished').value; render(); });
 
   loadFeed().then(follow).catch(follow);

@@ -688,6 +688,41 @@ tools let an agent read the rollup and arrange the tree itself: create a
 feature, put its work there, or move it to the next release when you say
 so.
 
+### Tags: labels that cut across the tree
+
+A group puts a task in one place. A tag says what the task is about, and a
+task can have several, from any group or none: `security`, `perf`,
+`flaky-test`.
+
+```sh
+hird add "Harden the login" --tag security,auth
+hird tag 14 security                 # add a tag; --rm takes one off, --clear all
+hird tag 14                          # the tags task 14 has
+hird tag                             # every tag in use, with counts
+hird tag --match sec                 # tags containing "sec": security, infosec
+hird ls --tag security               # tasks carrying the tag
+hird ls --tag security,perf          # …carrying both
+hird ls --tag 'deploy.*'             # `*` searches: any deploy tag
+```
+
+Tags decide nothing. Claiming, readiness, priority and `task_next` never
+read them. They are for finding and reading work. A tag is a lowercase
+token, like a capability label, but `--requires browser` routes a task
+and `--tag browser` only labels it.
+
+You put tags on, on the command line or with `tags = [...]` on a task in a
+plan file. Agents can read tags but not set them. `task_list`, `task_get`,
+`task_claim` and `task_next` carry each task's `tags`, and `task_list` takes
+`tags` to narrow the list, with the same `*` patterns.
+
+The pictures take a tag too. `hird graph --tag 'deploy.*'` draws just that
+work, in any format. `hird web` has a tag box that suggests the tags in use
+and accepts a pattern; `?tag=security` links to it. In the TUI, `t` opens a
+prompt that searches the tags in use as you type and focuses the whole
+board on one, together with a group focus if one is set. `Esc` lets go. Pieces of a `task_split` and filed reviews carry the
+tags of the work they came from. Every change lands on the task's history as
+a `tagged` event.
+
 ## What actually happened
 
 Everything above is what an agent *said*. A task's status is its holder's claim
@@ -1279,7 +1314,8 @@ server's instructions do not mention it.
 ```
 hird add <title> [--body <md>|--body-file <path>] [--priority N] [--project <path>]
                  [--needs <seq>,…] [--path <glob>]… [--requires <capability>]… [--review]
-hird ls [--status <status> | --at <when>] [--all-projects]
+                 [--group <path>] [--tag <tag>,…]
+hird ls [--status <status> | --at <when>] [--all-projects] [--group <path>] [--tag <tag>,…]
 hird show <seq> [--why | --recall [--limit N] | --brief]
 hird show <path>
 hird diff <seq> [--path <file>] [--tenure N]
@@ -1295,9 +1331,10 @@ hird dep rm  <seq> --needs <seq>,…
 hird plan apply <file> [--dry-run] [--project <path>]
 hird plan lint <file> [--project <path>]
 hird plan export [--plan <name>] [--name <name>] [--all] [--project <path>]
-hird graph [--all-projects] [--plan <name> | --group <path>] [--dot | --mermaid | --json]
+hird graph [--all-projects] [--plan <name> | --group <path>] [--tag <tag>] [--dot | --mermaid | --json]
 hird scope <seq> [--path <glob>]… [--clear]
 hird require <seq> [--capability <name>]… [--clear]
+hird tag [<seq> [<tag>…] [--rm <tag>,…] [--clear]] [--match <pattern>] [--all-projects]
 hird agents [--record [--by harness|person]] [--all-projects]
 hird recuse <seq> --from <seq>,… [--reason <text>] | --clear
 hird events [--follow] [--json] [--kind <kind>,…] [--task <seq>] [--actor <name>]
