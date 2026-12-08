@@ -200,6 +200,9 @@ pub enum Command {
     Scope(ScopeArgs),
     /// Show or set the capabilities a claimant must advertise.
     Require(RequireArgs),
+    /// Show, add or remove a task's tags — or, with no task, list the tags
+    /// in use. Tags are for finding work; they never change who gets it.
+    Tag(TagArgs),
     /// Show which agent is working what, and where they overlap — or, with
     /// `--record`, each one's track record under review.
     Agents(AgentsArgs),
@@ -417,6 +420,10 @@ pub struct AddArgs {
     /// exist: `hird group add` makes one.
     #[arg(long, value_name = "PATH")]
     pub group: Option<String>,
+    /// A tag for finding this task across groups, e.g. security or perf.
+    /// Repeatable, or comma-separated.
+    #[arg(long = "tag", value_name = "TAG", value_delimiter = ',')]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -704,6 +711,30 @@ pub struct RequireArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct TagArgs {
+    /// The task whose tags to show or change. Omit it to list every tag in
+    /// this project and how many tasks carry each.
+    pub seq: Option<i64>,
+    /// Tags to add. Separate them with spaces or commas.
+    #[arg(value_name = "TAG", value_delimiter = ',', requires = "seq")]
+    pub add: Vec<String>,
+    /// A tag to take off. Repeatable, or comma-separated.
+    #[arg(
+        long = "rm",
+        value_name = "TAG",
+        value_delimiter = ',',
+        requires = "seq"
+    )]
+    pub remove: Vec<String>,
+    /// Take every tag off the task.
+    #[arg(long, requires = "seq", conflicts_with_all = ["add", "remove"])]
+    pub clear: bool,
+    /// With no task: list the tags in use across every project.
+    #[arg(long, conflicts_with = "seq")]
+    pub all_projects: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct LsArgs {
     /// Only tasks in this status.
     #[arg(long, value_name = "STATUS", conflicts_with = "at")]
@@ -720,6 +751,10 @@ pub struct LsArgs {
     /// Only tasks in this group or any group under it, e.g. v1.2.
     #[arg(long, value_name = "PATH", conflicts_with_all = ["at", "all_projects"])]
     pub group: Option<String>,
+    /// Only tasks carrying this tag. Repeatable, or comma-separated; a task
+    /// must carry every one named.
+    #[arg(long = "tag", value_name = "TAG", value_delimiter = ',', conflicts_with_all = ["at", "rollup"])]
+    pub tags: Vec<String>,
     /// One row per group instead of per task: progress, rounds of work left,
     /// and what needs attention. Top-level groups only, unless --depth says
     /// more; with --group, that group and the levels below it.
@@ -1036,6 +1071,12 @@ pub fn run(cli: &Cli, out: &mut impl Write) -> anyhow::Result<()> {
         }
         Command::Scope(args) => scope_cmd(&db, args, out),
         Command::Require(args) => require_cmd(&db, args, out),
+        Command::Tag(args) => tag_cmd(
+            &db,
+            &scope_of(&project, &config, args.all_projects),
+            args,
+            out,
+        ),
         Command::Agents(args) if args.record => record(
             &db,
             &scope_of(&project, &config, args.scope.all_projects),
@@ -1356,6 +1397,7 @@ fn add(db: &Db, project: &str, args: &AddArgs, out: &mut impl Write) -> anyhow::
         Some(path) => Some(db.groups().require(&project, path)?.path),
         None => None,
     };
+    crate::repo::normalize_tags(&args.tags)?;
     let task = db
         .tasks()
         .create(&project, &args.title, &body, args.priority, ACTOR_CLI)?;
@@ -1374,6 +1416,9 @@ fn add(db: &Db, project: &str, args: &AddArgs, out: &mut impl Write) -> anyhow::
     if !args.requirements.is_empty() {
         db.requirements()
             .set(task.seq, &args.requirements, ACTOR_CLI)?;
+    }
+    if !args.tags.is_empty() {
+        db.tags().set(task.seq, &args.tags, ACTOR_CLI)?;
     }
     if args.review {
         db.tasks().set_review(task.seq, true, ACTOR_CLI)?;
@@ -1864,6 +1909,9 @@ fn preview(
             if !task.requires.is_empty() {
                 writeln!(out, "      requires {}", task.requires.join(", "))?;
             }
+            if !task.tags.is_empty() {
+                writeln!(out, "      tags   {}", task.tags.join(", "))?;
+            }
         }
     }
 
@@ -2101,6 +2149,7 @@ fn plan_export(
                 Some(_) => None,
                 None => membership.get(&task.seq).cloned(),
             },
+            tags: summary.tags.clone(),
         });
     }
     let toml = exported.to_toml();
@@ -2476,6 +2525,10 @@ fn handoff(db: &Db, config: &Config, seq: i64, out: &mut impl Write) -> anyhow::
     let requires = db.requirements().for_task(seq)?;
     if !requires.is_empty() {
         facts.push(format!("**requires** {}", requires.join(", ")));
+    }
+    let tags = db.tags().for_task(seq)?;
+    if !tags.is_empty() {
+        facts.push(format!("**tags** {}", tags.join(", ")));
     }
     if task.review {
         facts.push("**review** on finishing, by another harness".to_string());
@@ -2885,6 +2938,56 @@ fn scope_cmd(db: &Db, args: &ScopeArgs, out: &mut impl Write) -> anyhow::Result<
     Ok(())
 }
 
+fn tag_cmd(
+    db: &Db,
+    scope: &ProjectScope,
+    args: &TagArgs,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    let Some(seq) = args.seq else {
+        // Every tag in use, with how much work carries it — read off the
+        // listing, so a tag counts exactly the tasks `ls --tag` would show.
+        let mut counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        for task in db.tasks().list(scope, None)? {
+            for tag in task.tags {
+                let entry = counts.entry(tag).or_default();
+                entry.0 += 1;
+                if !task.status.is_terminal() {
+                    entry.1 += 1;
+                }
+            }
+        }
+        if counts.is_empty() {
+            writeln!(out, "no tags yet; `hird tag <seq> security` adds one")?;
+            return Ok(());
+        }
+        let width = counts.keys().map(String::len).max().unwrap_or(0);
+        for (tag, (total, unfinished)) in counts {
+            writeln!(
+                out,
+                "{tag:<width$}  {}, {unfinished} unfinished",
+                count(total, "task")
+            )?;
+        }
+        return Ok(());
+    };
+    let tags = if args.clear {
+        db.tags().set(seq, &[], ACTOR_CLI)?
+    } else if !args.add.is_empty() || !args.remove.is_empty() {
+        db.tags().change(seq, &args.add, &args.remove, ACTOR_CLI)?
+    } else {
+        db.tags().for_task(seq)?
+    };
+    if tags.is_empty() {
+        writeln!(out, "task {seq} has no tags")?;
+    } else {
+        for tag in tags {
+            writeln!(out, "{tag}")?;
+        }
+    }
+    Ok(())
+}
+
 fn require_cmd(db: &Db, args: &RequireArgs, out: &mut impl Write) -> anyhow::Result<()> {
     if args.clear {
         db.requirements().set(args.seq, &[], ACTOR_CLI)?;
@@ -3132,6 +3235,10 @@ fn ls(
         let under = db.groups().tasks_under(project, path)?;
         tasks.retain(|t| under.contains(&t.seq));
     }
+    let wanted = crate::repo::normalize_tags(&args.tags)?;
+    if !wanted.is_empty() {
+        tasks.retain(|t| wanted.iter().all(|w| t.tags.contains(w)));
+    }
     let membership = db.groups().membership(&scope)?;
 
     // The recess leads the listing, because every row below it is a row
@@ -3143,9 +3250,14 @@ fn ls(
         }
     }
     if tasks.is_empty() {
+        let tagged = match wanted.as_slice() {
+            [] => String::new(),
+            [one] => format!(" tagged {one}"),
+            many => format!(" tagged {}", many.join(" and ")),
+        };
         match &args.group {
-            Some(path) => writeln!(out, "no tasks in group {path}")?,
-            None => writeln!(out, "no tasks")?,
+            Some(path) => writeln!(out, "no tasks{tagged} in group {path}")?,
+            None => writeln!(out, "no tasks{tagged}")?,
         }
         return Ok(());
     }
@@ -3220,6 +3332,9 @@ fn ls_line(
     }
     if !task.requirements.is_empty() {
         line.push_str(&format!("  requires {}", task.requirements.join(",")));
+    }
+    if !task.tags.is_empty() {
+        line.push_str(&format!("  tags {}", task.tags.join(",")));
     }
     // Whether the work left a mark. A task nobody watched says nothing here,
     // because "read-only" and "hird was not looking" are opposite claims and
@@ -3482,6 +3597,10 @@ pub(crate) fn show(db: &Db, seq: i64, config: &Config, out: &mut impl Write) -> 
     let required = db.requirements().for_task(seq)?;
     if !required.is_empty() {
         writeln!(out, "requires  {}", required.join(", "))?;
+    }
+    let tags = db.tags().for_task(seq)?;
+    if !tags.is_empty() {
+        writeln!(out, "tags      {}", tags.join(", "))?;
     }
     if task.review {
         writeln!(out, "review    on finishing, by another harness")?;
@@ -3992,6 +4111,7 @@ mod tests {
             lease_expires_at: None,
             updated_at: crate::model::fmt_ts(now()),
             requirements: Vec::new(),
+            tags: Vec::new(),
         }
     }
 

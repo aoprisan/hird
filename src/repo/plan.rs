@@ -47,7 +47,7 @@ pub struct Drift {
     pub name: String,
     pub seq: i64,
     /// Which part differs: `"title"`, `"body"`, `"priority"`,
-    /// `"requirements"` or `"group"`.
+    /// `"requirements"`, `"group"` or `"tags"`.
     pub field: &'static str,
 }
 
@@ -122,6 +122,13 @@ impl<'a> Plans<'a> {
                         (planned_group.is_some() && current_group != planned_group)
                             .then_some("group")
                     });
+                    // Tags are read the same way as the group: a plan that
+                    // names none does not object to tags added by hand.
+                    let planned_tags = super::tags::normalize_all(&task.tags)?;
+                    let current_tags = super::tags::for_id(&tx, &existing.id)?;
+                    let field = field.or_else(|| {
+                        (!planned_tags.is_empty() && current_tags != planned_tags).then_some("tags")
+                    });
                     if let Some(field) = field {
                         applied.drifted.push(Drift {
                             name: task.name.clone(),
@@ -141,6 +148,8 @@ impl<'a> Plans<'a> {
                         create_in_tx(&tx, project, &task.title, &task.body, task.priority, actor)?;
                     let required = crate::capability::normalize_all(&task.requires)?;
                     super::requirements::set_in_tx(&tx, &created.id, &required, actor, &now_ts())?;
+                    let tags = super::tags::normalize_all(&task.tags)?;
+                    super::tags::set_in_tx(&tx, &created.id, &tags, actor, &now_ts())?;
                     tx.execute(
                         "INSERT INTO task_plan_nodes (task_id, project, plan, node, at)
                          VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -737,5 +746,39 @@ title = \"Write the release notes\"
             db.requirements().for_task(2).unwrap(),
             vec!["browser", "network"]
         );
+    }
+
+    #[test]
+    fn a_plan_files_tags_and_reports_when_the_queue_holds_others() {
+        let db = db();
+        let source = SAMPLE.replace(
+            "paths = [\"src/repo/**\"]",
+            "paths = [\"src/repo/**\"]\ntags = [\"Perf\", \"storage\"]",
+        );
+        apply(&db, &source);
+        assert_eq!(db.tags().for_task(2).unwrap(), vec!["perf", "storage"]);
+
+        // Tags added by hand to a task the plan says nothing about are not
+        // drift; changing the tags the plan does name is.
+        db.tags().set(1, &["security".into()], "cli").unwrap();
+        db.tags().set(2, &["perf".into()], "cli").unwrap();
+        let again = apply(&db, &source);
+        let drifted: Vec<(i64, &str)> = again.drifted.iter().map(|d| (d.seq, d.field)).collect();
+        assert_eq!(drifted, vec![(2, "tags")]);
+        assert_eq!(
+            db.tags().for_task(2).unwrap(),
+            vec!["perf"],
+            "the queue's answer stands"
+        );
+    }
+
+    #[test]
+    fn a_plan_with_a_bad_tag_is_refused_by_task_name() {
+        let source = SAMPLE.replace(
+            "paths = [\"src/repo/**\"]",
+            "paths = [\"src/repo/**\"]\ntags = [\"two words\"]",
+        );
+        let err = plan::parse(&source).unwrap_err().to_string();
+        assert!(err.contains("task \"repos\": tag \"two words\""), "{err}");
     }
 }

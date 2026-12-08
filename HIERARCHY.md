@@ -262,7 +262,7 @@ Settled with the owner after the assessment:
 
 1. **One group per task.** Membership forms a tree, so rollups never double
    count. Labels that cut across the tree (`security`, `perf`) are a separate,
-   smaller feature: tags on tasks.
+   smaller feature: tags on tasks. These shipped in v3.8 (DESIGN.md §37).
 2. **A group's definition of done is prose.** It goes in the `body` column. A
    checkable form, reusing the factory's gates, can come later if prose proves
    too loose.

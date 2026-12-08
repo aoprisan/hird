@@ -942,6 +942,7 @@ mod tests {
             lease_expires_at: None,
             updated_at: crate::model::now_ts(),
             requirements: Vec::new(),
+            tags: Vec::new(),
         }
     }
 

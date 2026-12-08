@@ -2828,3 +2828,79 @@ fn a_release_is_tracked_at_the_level_asked_for() {
         .run_failing(&["ls", "--depth", "2"])
         .contains("--rollup"));
 }
+
+#[test]
+fn tasks_are_tagged_by_hand_and_listed_by_tag() {
+    let sandbox = Sandbox::new();
+    // A bad tag is refused before anything is filed.
+    let err = sandbox.run_failing(&["add", "lost", "--tag", "two words"]);
+    assert!(err.contains("tag \"two words\""), "{err}");
+    assert!(sandbox.run(&["ls"]).contains("no tasks"));
+
+    let login = sandbox.run(&["add", "harden the login", "--tag", "Security,auth"]);
+    let cache = sandbox.run(&["add", "cache the index", "--tag", "perf"]);
+    sandbox.run(&["add", "untagged chore"]);
+    let (login, cache) = (login.trim(), cache.trim());
+
+    let all = sandbox.run(&["ls"]);
+    assert!(all.contains("tags auth,security"), "{all}");
+    let security = sandbox.run(&["ls", "--tag", "security"]);
+    assert!(security.contains("harden the login"), "{security}");
+    assert!(!security.contains("cache the index"), "{security}");
+    // Several tags narrow: a task must carry every one named.
+    let both = sandbox.run(&["ls", "--tag", "security,perf"]);
+    assert!(both.contains("no tasks tagged perf and security"), "{both}");
+
+    assert_eq!(sandbox.run(&["tag", login]), "auth\nsecurity\n");
+    assert_eq!(
+        sandbox.run(&["tag", cache, "security", "--rm", "perf"]),
+        "security\n"
+    );
+    let err = sandbox.run_failing(&["tag", cache, "--rm", "perf"]);
+    assert!(err.contains("has no tag \"perf\""), "{err}");
+
+    let used = sandbox.run(&["tag"]);
+    assert!(used.contains("auth      1 task, 1 unfinished"), "{used}");
+    assert!(used.contains("security  2 tasks, 2 unfinished"), "{used}");
+
+    let show = sandbox.run(&["show", cache]);
+    assert!(show.contains("tags      security"), "{show}");
+    assert!(show.contains("tagged security; untagged perf"), "{show}");
+
+    assert_eq!(
+        sandbox.run(&["tag", login, "--clear"]),
+        format!("task {login} has no tags\n")
+    );
+}
+
+#[test]
+fn a_plan_files_tags_and_the_export_writes_them_back() {
+    let sandbox = Sandbox::new();
+    sandbox.write_file(
+        "plan.toml",
+        r#"
+plan = "hardening"
+
+[[task]]
+name = "login"
+title = "Harden the login"
+tags = ["security", "auth"]
+
+[[task]]
+name = "docs"
+title = "Document the threat model"
+needs = ["login"]
+"#,
+    );
+    sandbox.run(&["plan", "apply", "plan.toml"]);
+    assert!(sandbox
+        .run(&["ls", "--tag", "auth"])
+        .contains("Harden the login"));
+
+    let exported = sandbox.run(&["plan", "export", "--plan", "hardening"]);
+    assert!(
+        exported.contains("tags = [\n    \"auth\",\n    \"security\",\n]"),
+        "{exported}"
+    );
+    assert_eq!(exported.matches("tags =").count(), 1, "{exported}");
+}

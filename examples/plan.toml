@@ -61,6 +61,9 @@ priority = 2
 paths = ["src/tui/**"]
 requires = ["browser"]
 review = true
+# `tags` are labels for finding work across groups (`hird ls --tag perf`).
+# Unlike `requires`, they never change who may claim the task.
+tags = ["perf"]
 
 # This one overlaps `renderer` and waits for nothing, which `--dry-run` will
 # point out: the two look parallel here and will be handed out one at a time.

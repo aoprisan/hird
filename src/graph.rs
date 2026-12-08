@@ -207,6 +207,7 @@ impl Snapshot {
                 lease_expires_at: None,
                 updated_at: String::new(),
                 requirements: now.requirements.clone(),
+                tags: now.tags.clone(),
             });
         }
         let reviews = db.recusals().reviews(scope)?;

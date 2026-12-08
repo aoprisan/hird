@@ -14,7 +14,8 @@
 //! # What a plan may say
 //!
 //! Exactly what the queue stores about a task — title, body, priority, files,
-//! dependencies, required capabilities and whether to review it. There are no
+//! dependencies, required capabilities, tags, its group and whether to review
+//! it. There are no
 //! conditionals, no loops, no templating and no retries, and that is not an
 //! omission to be filled in later: `hird` hands work out because an agent asked
 //! for it, and a file that could say *when* to run something would be
@@ -110,6 +111,9 @@ pub struct PlanTask {
     /// The group this task is filed into, overriding the plan's `group`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// Free-form labels for finding the task across groups, e.g. `security`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 impl PlanTask {
@@ -200,6 +204,8 @@ impl Plan {
             // Reject unusable globs here rather than halfway through filing.
             normalize_all(&task.paths)?;
             crate::capability::normalize_all(&task.requires)?;
+            crate::repo::normalize_tags(&task.tags)
+                .map_err(|e| Error::invalid(format!("task {:?}: {e}", task.name)))?;
         }
 
         for task in &self.tasks {
@@ -296,6 +302,7 @@ impl Plan {
                 lease_expires_at: None,
                 updated_at: String::new(),
                 requirements: task.requires.clone(),
+                tags: task.tags.clone(),
             })
             .collect();
         let index: BTreeMap<&str, i64> = self

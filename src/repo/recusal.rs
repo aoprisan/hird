@@ -295,6 +295,10 @@ pub(super) fn file_review(
     // particular review only needs the diff.
     let required = super::requirements::for_id(tx, &task.id)?;
     super::requirements::set_in_tx(tx, &review.id, &required, actor, &now_ts())?;
+    // A review of `security` work is security work: it is found, and read,
+    // under the same tags as what it judges.
+    let tags = super::tags::for_id(tx, &task.id)?;
+    super::tags::set_in_tx(tx, &review.id, &tags, actor, &now_ts())?;
     // Scoped to what actually moved, so the collision detector and recall both
     // treat the review as work in those files — which it is.
     let paths: Vec<String> = super::witness::Witnessed::new(tx)
