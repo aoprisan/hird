@@ -54,6 +54,26 @@ pub struct Cli {
     #[arg(long)]
     pub install_skill: bool,
 
+    /// Install the optional hook that reports the tokens each task cost, for
+    /// one harness: claude-code (the default), codex, gemini or opencode.
+    #[arg(
+        long,
+        value_name = "HARNESS",
+        num_args = 0..=1,
+        default_missing_value = "claude-code"
+    )]
+    pub install_usage_hook: Option<crate::install::UsageHookTarget>,
+
+    /// Remove the token-usage hook for one harness (default claude-code).
+    #[arg(
+        long,
+        value_name = "HARNESS",
+        num_args = 0..=1,
+        default_missing_value = "claude-code",
+        conflicts_with = "install_usage_hook"
+    )]
+    pub uninstall_usage_hook: Option<crate::install::UsageHookTarget>,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -255,6 +275,30 @@ pub enum Command {
     Register(RegisterArgs),
     /// Print the database path this invocation would use.
     DbPath,
+    /// Hooks a harness runs; installed with `--install-usage-hook`.
+    #[command(subcommand, hide = true)]
+    Hook(HookCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HookCommand {
+    /// Claude Code PreToolUse hook: add the tokens spent since the last
+    /// report to hird's task_update, task_complete and task_fail calls.
+    ClaudeUsage,
+    /// The same, as a Codex PreToolUse hook.
+    CodexUsage,
+    /// The same, as a Gemini CLI BeforeTool hook.
+    GeminiUsage,
+}
+
+impl HookCommand {
+    fn harness(&self) -> crate::usage_hook::Harness {
+        match self {
+            HookCommand::ClaudeUsage => crate::usage_hook::Harness::ClaudeCode,
+            HookCommand::CodexUsage => crate::usage_hook::Harness::Codex,
+            HookCommand::GeminiUsage => crate::usage_hook::Harness::Gemini,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -863,6 +907,21 @@ pub fn run(cli: &Cli, out: &mut impl Write) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if let Some(Command::Hook(hook)) = &cli.command {
+        // Never fails the call it runs before: unreadable input, like any
+        // figure the hook cannot vouch for, prints nothing.
+        let mut stdin = String::new();
+        let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut stdin);
+        let state = db_path
+            .parent()
+            .map(|dir| dir.join("usage-hook"))
+            .unwrap_or_else(|| PathBuf::from("usage-hook"));
+        if let Some(reply) = crate::usage_hook::run(hook.harness(), &stdin, &state) {
+            writeln!(out, "{reply}")?;
+        }
+        return Ok(());
+    }
+
     let config = Config::load_default()?;
     let db = Db::open(&db_path).with_context(|| format!("opening {}", db_path.display()))?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -878,7 +937,9 @@ pub fn run(cli: &Cli, out: &mut impl Write) -> anyhow::Result<()> {
         .as_ref()
         .context("a command or installer option is required")?
     {
-        Command::DbPath | Command::Register(_) => unreachable!("handled above"),
+        Command::DbPath | Command::Register(_) | Command::Hook(_) => {
+            unreachable!("handled above")
+        }
         Command::Tui | Command::Mcp(_) | Command::Web(_) => {
             anyhow::bail!(
                 "`hird {}` is served by the binary, not the command dispatcher",

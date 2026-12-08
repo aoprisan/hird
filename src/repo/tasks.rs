@@ -1458,7 +1458,7 @@ fn task_id_for_seq(conn: &Connection, seq: i64) -> Result<String> {
 }
 
 /// Load a task and confirm `actor` currently holds its lease.
-fn require_holder(conn: &Connection, seq: i64, actor: &str) -> Result<Task> {
+pub(crate) fn require_holder(conn: &Connection, seq: i64, actor: &str) -> Result<Task> {
     let task = fetch_task_by_seq(conn, seq)?.ok_or(Error::TaskNotFound { seq })?;
     if !task.status.is_active() || task.claimed_by.as_deref() != Some(actor) {
         return Err(Error::NotHolder {

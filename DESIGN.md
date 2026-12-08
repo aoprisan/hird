@@ -2949,3 +2949,89 @@ The board is drawn by tag in the same three places it is drawn by group
   lets go of the tag alone. Cards show `tags a,b`, and the task detail lists
   them.
 
+## 38. (v3.9) The usage — the tokens a task cost
+
+A task's cost in tokens is something only the harness running the model
+can count. hird cannot measure it and does not try; it lets the holder say.
+
+### Reported, by the holder
+
+`task_update`, `task_complete` and `task_fail` each take two optional
+numbers, `input_tokens` and `output_tokens`: what was spent *since the
+last report*, not a running total. Deltas make every report independent —
+a harness that reports at each check-in and one that reports once at the
+end arrive at the same sum, and a lost report loses its own share and no
+more. A report is accepted only from the holder, under the same check as
+the check-in itself, so nobody can charge tokens to work they are not
+doing. On `task_complete` and `task_fail` it is recorded before the task
+finishes, while there is still a holder to charge it to. Numbers are
+checked before any transaction opens; a report of nothing records nothing.
+
+### Migration 18
+
+`task_usage` is one append-only row per report: task, holder, the model the
+connection declared (`HIRD_MODEL`, the same source as the audit's stamp),
+the two counts and the time. Triggers refuse UPDATE and DELETE, as on
+`task_attempts`. Totals are never stored: a task reclaimed by three agents
+in turn sums to one figure and still says, per holder and model, who spent
+what.
+
+### Where it shows
+
+`task_get` carries a `usage` block — totals, the number of reports and a
+row per holder — when anyone has reported; a check-in that reported echoes
+the task's new totals. Nothing else changes, and there is no thirteenth
+tool.
+
+### The hooks, for a harness that knows
+
+Most harnesses record each session's usage locally and run a hook before
+every tool call — MCP tools included — that may rewrite its arguments. So
+hird ships optional hooks, installed one harness at a time by
+`hird --install-usage-hook <harness>` and removed by
+`--uninstall-usage-hook <harness>`:
+
+| harness | hook | tool name | figure | reply |
+|---|---|---|---|---|
+| Claude Code | `PreToolUse` → `hird hook claude-usage` | `mcp__<server>__<tool>` | transcript `message.usage`, each `message.id` once; input + cache writes + cache reads | `updatedInput`, whole input, no decision |
+| Codex | `PreToolUse` → `hird hook codex-usage` | `mcp__<server>__<tool>` | last rollout `token_count` → `total_token_usage` (input already includes cached, output reasoning) | `updatedInput` + `permissionDecision: allow` |
+| Gemini CLI | `BeforeTool` → `hird hook gemini-usage` | `mcp_<server>_<tool>` | chat file `tokens` per message, each `id` once; input, output + thoughts | `tool_input` with just the two keys, merged |
+| OpenCode | plugin, `tool` `execute.before` | `<server>_<tool>` | `session.get().tokens`; input + cache, output + reasoning | mutates `event.input` |
+
+The command hooks share one core: check the call is one of hird's three
+reporting tools on a server of any name and carries `seq` but no usage yet;
+read the session's running total; subtract what was already reported for
+that harness and session (kept beside the database in
+`usage-hook/<hook>-<session>.json`); add the difference. The OpenCode plugin
+does the same in JavaScript, keeping its counter in the plugin's storage.
+
+Four choices:
+
+- **It rides the holder's call.** The report travels inside the agent's own
+  `task_update`, so the holder check still decides who may charge a task
+  and the MCP server gains nothing. A hook calling hird on the side would
+  have needed to prove it was the holder, which it cannot.
+- **It never blocks.** Transcript formats are internal to each harness and
+  change. Anything the hook cannot vouch for — no usage found, a subagent's
+  call, an agent that already reported, unreadable input — leaves the call
+  as written. In OpenCode a throwing hook rejects the call, so the plugin
+  catches everything.
+- **It decides nothing, where it can.** Claude Code and the Gemini CLI take
+  changed arguments without a permission decision, and get none. Codex
+  refuses changed arguments without `allow`, so there the hook approves the
+  three hird calls it changes; the installer says so, and Codex makes the
+  human trust a new hook before it runs at all.
+- **It errs low.** The counter advances before the call runs, so a call
+  that then fails loses its share instead of risking a second charge.
+
+Copilot is the gap. Its hooks can rewrite arguments, but neither the Copilot
+CLI nor VS Code documents anything a hook can read that holds the session's
+token counts, so `--install-usage-hook copilot` explains that and installs
+nothing. A Copilot agent can still pass the two arguments itself.
+
+### What it is not
+
+Self-reported numbers are an account, not a measurement. hird checks who
+may report and that the numbers are sane; it cannot check that they are
+true. The reliable source is a harness hook that reads the model's own
+usage and passes it through, not a model estimating its own spend.

@@ -39,6 +39,7 @@ impl Sandbox {
         cmd.current_dir(self.project())
             .env_remove("HIRD_HARNESS")
             .env_remove("HIRD_MODEL")
+            .env_remove("CODEX_HOME")
             .env("HOME", self.dir.path())
             .env("XDG_CONFIG_HOME", self.dir.path().join("config"))
             .env("XDG_DATA_HOME", self.dir.path().join("data"))

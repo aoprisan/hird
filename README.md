@@ -97,6 +97,42 @@ the Gemini CLI (`~/.gemini/skills/hird`).
 It is optional, can be run separately (`hird --install-skill`), and new agent
 sessions should be started after installing it.
 
+You can also opt in to **token reporting**, one harness at a time:
+
+```sh
+hird --install-usage-hook claude-code   # the default when no harness is named
+hird --install-usage-hook codex
+hird --install-usage-hook gemini
+hird --install-usage-hook opencode
+```
+
+Before each hird `task_update`, `task_complete` and `task_fail` call, the hook
+adds what the session spent since its last report as `input_tokens` and
+`output_tokens`; `task_get` then shows the task's totals per holder. Input
+counts cached input too; output counts reasoning too.
+
+| harness | what is installed | where the figures come from |
+|---|---|---|
+| Claude Code | a `PreToolUse` hook in `~/.claude/settings.json` | the session transcript |
+| Codex | a `PreToolUse` hook in `~/.codex/hooks.json` (`$CODEX_HOME`) | the rollout's running total |
+| Gemini CLI | a `BeforeTool` hook in `~/.gemini/settings.json` | the chat session file |
+| OpenCode | a plugin, `~/.config/opencode/plugins/hird-usage.js` | the session's token totals |
+
+Existing settings are kept, and a file hird cannot parse is left alone. The
+hook never blocks a call: when it cannot read a figure it trusts, the call goes
+through unchanged. Two harness-specific notes:
+
+- **Codex** asks you to review and trust a new hook when it next starts, and
+  accepts changed arguments only together with an approval, so the hook also
+  approves the three hird calls it adds usage to. If your `config.toml`
+  already declares `[hooks]`, the installer prints the entry to add there
+  instead of creating a `hooks.json` beside it.
+- **Copilot** (CLI and VS Code) is not supported: its hooks can change a call's
+  arguments, but nothing a hook can read is documented to hold the session's
+  token counts.
+
+Remove a hook with `hird --uninstall-usage-hook <harness>`.
+
 SQLite is compiled in — there is nothing else to install and nothing to
 configure before first use.
 
@@ -1926,14 +1962,14 @@ adds four of its own, on that server only: see
 | Tool | Purpose |
 |---|---|
 | `task_list` | What work exists, optionally filtered by status — marking the ones your harness cannot claim. |
-| `task_get` | One task in full: dependencies, file scope, recent history. |
+| `task_get` | One task in full: dependencies, file scope, recent history, tokens reported against it. |
 | `task_next` | **Be handed the next compatible, workable task, already claimed.** |
 | `task_claim` | Take a named task. Atomic; fails if held, blocked, recused or capability-incompatible. |
 | `task_scope` | Say which files you will change; find out who else is in them. |
-| `task_update` | Record progress and renew the lease; optionally set the task's `branch`, `worktree` and `pr_url`. Holder only. |
+| `task_update` | Record progress and renew the lease; optionally set the task's `branch`, `worktree` and `pr_url`, and report tokens spent (`input_tokens`, `output_tokens`). Holder only. |
 | `task_split` | Break a task into pieces the other agents can work. Holder only. |
-| `task_complete` | Finish, with a summary. Holder only. |
-| `task_fail` | Give up, with a reason. Holder only. |
+| `task_complete` | Finish, with a summary; optionally report tokens spent. Holder only. |
+| `task_fail` | Give up, with a reason; optionally report tokens spent. Holder only. |
 | `task_release` | Hand the task back unfinished; with `question`, park it until `hird answer`. Holder only. |
 | `mem_store` | Record one durable fact — or, said again word for word, confirm one. |
 | `mem_search` | Find facts recorded earlier, by anyone, each marked with whether its code has moved since. |

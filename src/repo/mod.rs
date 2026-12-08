@@ -22,6 +22,7 @@ mod requirements;
 mod scope;
 mod tags;
 mod tasks;
+mod usage;
 mod verdict;
 mod witness;
 
@@ -43,6 +44,7 @@ pub use requirements::Requirements;
 pub use scope::{OnConflict, Scopes};
 pub use tags::{normalize_all as normalize_tags, TagPattern, Tags};
 pub use tasks::{Claim, Dispatch, Finished, Subtask, SweepOutcome, Tasks};
+pub use usage::{Usage, UsageReport};
 pub use verdict::{Delivered, Verdicts};
 pub use witness::{Baseline, FileTouch, Witnessed};
 

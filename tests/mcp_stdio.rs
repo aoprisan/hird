@@ -1769,3 +1769,261 @@ fn an_agent_groups_the_work_and_the_human_sees_the_same_tree() {
     assert!(shown.contains("group     v1.2/serde"), "{shown}");
     assert!(shown.contains("joined group v1.2/serde"), "{shown}");
 }
+
+#[test]
+fn an_agent_reports_the_tokens_it_spent_and_the_task_keeps_the_sum() {
+    let sandbox = Sandbox::new();
+    let seq: i64 = sandbox
+        .run(&["add", "write the parser"])
+        .trim()
+        .parse()
+        .expect("add prints the seq");
+    let mut session = McpSession::start_running(&sandbox, "claude-code", "model-x");
+    session.call("task_claim", json!({"seq": seq})).unwrap();
+
+    let updated = session
+        .call(
+            "task_update",
+            json!({"seq": seq, "note": "lexer reads",
+                   "input_tokens": 1200, "output_tokens": 300}),
+        )
+        .unwrap();
+    assert_eq!(updated["usage"]["input_tokens"], 1200);
+    assert_eq!(updated["usage"]["output_tokens"], 300);
+
+    let plain = session
+        .call("task_update", json!({"seq": seq, "note": "still going"}))
+        .unwrap();
+    assert!(plain.get("usage").is_none(), "{plain}");
+
+    session
+        .call(
+            "task_complete",
+            json!({"seq": seq, "result": "parser lands",
+                   "input_tokens": 800, "output_tokens": 200}),
+        )
+        .unwrap();
+
+    let fetched = session.call("task_get", json!({"seq": seq})).unwrap();
+    let usage = &fetched["usage"];
+    assert_eq!(usage["input_tokens"], 2000, "{fetched}");
+    assert_eq!(usage["output_tokens"], 500);
+    assert_eq!(usage["reports"], 2);
+    assert_eq!(usage["by_holder"][0]["model"], "model-x");
+    assert!(usage["by_holder"][0]["holder"]
+        .as_str()
+        .unwrap()
+        .starts_with("claude-code:"));
+
+    session.shutdown();
+}
+
+#[test]
+fn only_the_holder_can_report_tokens_against_a_task() {
+    let sandbox = Sandbox::new();
+    let seq: i64 = sandbox
+        .run(&["add", "write the parser"])
+        .trim()
+        .parse()
+        .expect("add prints the seq");
+    let mut session = McpSession::start(&sandbox, "claude-code");
+    let refused = session.call(
+        "task_update",
+        json!({"seq": seq, "note": "not mine", "input_tokens": 5}),
+    );
+    assert!(refused.is_err(), "{refused:?}");
+    let fetched = session.call("task_get", json!({"seq": seq})).unwrap();
+    assert!(fetched.get("usage").is_none(), "{fetched}");
+    session.shutdown();
+}
+
+/// The opt-in Claude Code hook, run as Claude Code runs it: JSON on stdin,
+/// and its `updatedInput` sent as the tool call's arguments.
+fn run_usage_hook(
+    sandbox: &Sandbox,
+    hook: &str,
+    tool: &str,
+    transcript: &std::path::Path,
+    args: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    use std::io::Write;
+    let mut child = sandbox
+        .command()
+        .args(["hook", hook])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn hird hook");
+    let input = json!({
+        "session_id": "sess-1",
+        "transcript_path": transcript,
+        "hook_event_name": "PreToolUse",
+        "tool_name": tool,
+        "tool_input": args,
+    });
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.to_string().as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "the hook must never fail a call");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    if stdout.trim().is_empty() {
+        return None;
+    }
+    let reply: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let reply = &reply["hookSpecificOutput"];
+    Some(
+        reply
+            .get("updatedInput")
+            .unwrap_or(&reply["tool_input"])
+            .clone(),
+    )
+}
+
+#[test]
+fn the_usage_hook_turns_the_transcript_into_a_report_on_the_holders_call() {
+    let sandbox = Sandbox::new();
+    let seq: i64 = sandbox
+        .run(&["add", "write the parser"])
+        .trim()
+        .parse()
+        .expect("add prints the seq");
+    let mut session = McpSession::start(&sandbox, "claude-code");
+    session.call("task_claim", json!({"seq": seq})).unwrap();
+
+    let transcript = sandbox.dir.path().join("transcript.jsonl");
+    let line = |id: &str, input: u64, output: u64| {
+        json!({"type": "assistant", "message": {"id": id, "usage": {
+            "input_tokens": input, "cache_read_input_tokens": 1000, "output_tokens": output,
+        }}})
+        .to_string()
+    };
+    std::fs::write(&transcript, line("m1", 200, 40) + "\n").unwrap();
+
+    let args = json!({"seq": seq, "note": "lexer reads"});
+    let sent = run_usage_hook(
+        &sandbox,
+        "claude-usage",
+        "mcp__hird__task_update",
+        &transcript,
+        &args,
+    )
+    .expect("usage to report");
+    assert_eq!(sent["note"], "lexer reads");
+    session.call("task_update", sent).unwrap();
+
+    // Nothing new in the transcript: the call goes through as the agent wrote it.
+    assert!(run_usage_hook(
+        &sandbox,
+        "claude-usage",
+        "mcp__hird__task_update",
+        &transcript,
+        &args
+    )
+    .is_none());
+
+    std::fs::write(
+        &transcript,
+        line("m1", 200, 40) + "\n" + &line("m2", 50, 10) + "\n",
+    )
+    .unwrap();
+    let done = json!({"seq": seq, "result": "parser lands"});
+    let sent = run_usage_hook(
+        &sandbox,
+        "claude-usage",
+        "mcp__hird__task_complete",
+        &transcript,
+        &done,
+    )
+    .expect("usage to report");
+    session.call("task_complete", sent).unwrap();
+
+    let usage = session.call("task_get", json!({"seq": seq})).unwrap()["usage"].clone();
+    assert_eq!(usage["input_tokens"], 1200 + 1050, "{usage}");
+    assert_eq!(usage["output_tokens"], 50);
+    assert_eq!(usage["reports"], 2);
+    session.shutdown();
+}
+
+#[test]
+fn codex_and_gemini_hooks_report_through_the_holders_call_too() {
+    let sandbox = Sandbox::new();
+    let mut session = McpSession::start(&sandbox, "codex");
+
+    // Codex: the rollout's running total, sent back as the whole input.
+    let seq: i64 = sandbox
+        .run(&["add", "port the lexer"])
+        .trim()
+        .parse()
+        .unwrap();
+    session.call("task_claim", json!({"seq": seq})).unwrap();
+    let rollout = sandbox.dir.path().join("rollout.jsonl");
+    std::fs::write(
+        &rollout,
+        json!({"type": "event_msg", "payload": {"type": "token_count", "info": {
+            "total_token_usage": {"input_tokens": 900, "output_tokens": 90}}}})
+        .to_string()
+            + "\n",
+    )
+    .unwrap();
+    let args = json!({"seq": seq, "note": "lexer ported"});
+    let sent = run_usage_hook(
+        &sandbox,
+        "codex-usage",
+        "mcp__hird__task_update",
+        &rollout,
+        &args,
+    )
+    .expect("usage to report");
+    session.call("task_update", sent).unwrap();
+    let usage = session.call("task_get", json!({"seq": seq})).unwrap()["usage"].clone();
+    assert_eq!(
+        (
+            usage["input_tokens"].as_i64(),
+            usage["output_tokens"].as_i64()
+        ),
+        (Some(900), Some(90))
+    );
+
+    // Gemini: only the two keys come back, merged over the agent's own.
+    let seq: i64 = sandbox
+        .run(&["add", "port the parser"])
+        .trim()
+        .parse()
+        .unwrap();
+    session.call("task_claim", json!({"seq": seq})).unwrap();
+    let chat = sandbox.dir.path().join("session.jsonl");
+    std::fs::write(
+        &chat,
+        json!({"id": "g1", "type": "gemini", "tokens": {"input": 300, "output": 20, "thoughts": 5}})
+            .to_string() + "\n",
+    )
+    .unwrap();
+    let args = json!({"seq": seq, "note": "parser ported"});
+    let mut merged = args.clone();
+    let tokens = run_usage_hook(
+        &sandbox,
+        "gemini-usage",
+        "mcp_hird_task_update",
+        &chat,
+        &args,
+    )
+    .expect("usage to report");
+    merged
+        .as_object_mut()
+        .unwrap()
+        .extend(tokens.as_object().unwrap().clone());
+    session.call("task_update", merged).unwrap();
+    let usage = session.call("task_get", json!({"seq": seq})).unwrap()["usage"].clone();
+    assert_eq!(
+        (
+            usage["input_tokens"].as_i64(),
+            usage["output_tokens"].as_i64()
+        ),
+        (Some(300), Some(25))
+    );
+    session.shutdown();
+}

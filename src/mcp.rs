@@ -36,11 +36,12 @@ use crate::herald::{Announcement, Cause, Herald};
 use crate::identity::{self, AgentId};
 use crate::model::{
     Assertion, Blocker, Conflict, Contention, Footprint, Ground, Observed, Question, Recusal,
-    Shifted, Standing, Status, Task, TaskEvent, TaskLinks, TaskSummary, Verdict, VerdictRecord,
+    Shifted, Standing, Status, Task, TaskEvent, TaskLinks, TaskSummary, TaskUsage, Verdict,
+    VerdictRecord,
 };
 use crate::repo::{
     Claim, Claimable, Delivered, Dispatch, Finished, LinkChange, MemoryQuery, NewAssertion,
-    Placement, ProjectScope, Recalled, Subtask,
+    Placement, ProjectScope, Recalled, Subtask, UsageReport,
 };
 use crate::witness::{self, Witness};
 
@@ -346,6 +347,31 @@ impl HirdMcp {
     /// The identity recorded on this session's claims and assertions.
     pub fn actor(&self) -> String {
         self.session.agent.as_actor()
+    }
+
+    /// The usage a call reported, checked before anything is written, or
+    /// `None` when it reported none.
+    fn usage_report(
+        &self,
+        input: Option<u64>,
+        output: Option<u64>,
+    ) -> Result<Option<UsageReport>, String> {
+        UsageReport::from_parts(input, output)
+            .map(UsageReport::checked)
+            .transpose()
+            .map_err(stringify)
+    }
+
+    /// Record `spent` against task `seq` for this connection, with its model.
+    fn report_usage(
+        &self,
+        db: &Db,
+        seq: i64,
+        actor: &str,
+        spent: UsageReport,
+    ) -> crate::Result<TaskUsage> {
+        db.usage()
+            .report(seq, actor, self.session.agent.model(), spent)
     }
 
     /// Who this connection is, and what it may do.
@@ -714,6 +740,11 @@ impl HirdMcp {
              5. `task_complete` with a result summary, or `task_fail` with a reason. \
              Only the lease holder may do either.\n\
              \n\
+             Token usage: `task_update`, `task_complete` and `task_fail` take optional \
+             `input_tokens` and `output_tokens` — what you spent since your last report, \
+             not a running total. Pass them only when your harness gives you real figures; \
+             never estimate. Leave them off otherwise.\n\
+             \n\
              When a task turns out to be bigger than one job, `task_split` files the pieces \
              as real tasks, makes the original wait for them, and puts it back in the pool — \
              so the other agents can work the pieces in parallel while it waits. When you \
@@ -1025,9 +1056,16 @@ pub struct TaskUpdateArgs {
     /// string clears it.
     #[serde(default)]
     pub pr_url: Option<String>,
+    /// Tokens your model read since you last reported, if your harness tells
+    /// you. A delta, not a running total. Recorded against you as holder.
+    #[serde(default)]
+    pub input_tokens: Option<u64>,
+    /// Tokens your model wrote since you last reported. A delta, as above.
+    #[serde(default)]
+    pub output_tokens: Option<u64>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct TaskCompleteArgs {
     /// The task number.
     pub seq: i64,
@@ -1041,14 +1079,28 @@ pub struct TaskCompleteArgs {
     /// when it is completed again.
     #[serde(default)]
     pub verdict: Option<String>,
+    /// Tokens your model read since you last reported, if your harness tells
+    /// you. A delta, not a running total. Recorded against you as holder.
+    #[serde(default)]
+    pub input_tokens: Option<u64>,
+    /// Tokens your model wrote since you last reported. A delta, as above.
+    #[serde(default)]
+    pub output_tokens: Option<u64>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct TaskFailArgs {
     /// The task number.
     pub seq: i64,
     /// Why the task could not be completed.
     pub reason: String,
+    /// Tokens your model read since you last reported, if your harness tells
+    /// you. A delta, not a running total. Recorded against you as holder.
+    #[serde(default)]
+    pub input_tokens: Option<u64>,
+    /// Tokens your model wrote since you last reported. A delta, as above.
+    #[serde(default)]
+    pub output_tokens: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1229,6 +1281,9 @@ struct TaskDetail {
     /// Labels a human put on this task, e.g. "security".
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tags: Vec<String>,
+    /// Tokens its holders reported spending on it, in total and per holder.
+    #[serde(skip_serializing_if = "TaskUsage::is_empty")]
+    usage: TaskUsage,
     /// Questions earlier holders asked, including the answer that resumed
     /// each completed round and the current unanswered one, when present.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1351,6 +1406,7 @@ struct TaskContext {
     links: Option<TaskLinks>,
     group: Option<String>,
     tags: Vec<String>,
+    usage: TaskUsage,
 }
 
 impl TaskDetail {
@@ -1369,6 +1425,7 @@ impl TaskDetail {
             links: context.links,
             group: context.group,
             tags: context.tags,
+            usage: context.usage,
             questions: context
                 .questions
                 .into_iter()
@@ -2094,6 +2151,9 @@ struct UpdateResult {
     /// The task's links after this update, when it set any.
     #[serde(skip_serializing_if = "Option::is_none")]
     links: Option<TaskLinks>,
+    /// The task's token totals after this update, when it reported any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<TaskUsage>,
     /// Dependencies of this task that have stopped being `done` since the
     /// claim let it through — sent back by a review, reopened, cancelled or
     /// failed. One sentence each; the first also lands in `advice`.
@@ -2412,6 +2472,7 @@ impl HirdMcp {
                     links: db.links().for_task(args.seq)?,
                     group: db.groups().of_task(args.seq)?,
                     tags: db.tags().for_task(args.seq)?,
+                    usage: db.usage().for_task(args.seq)?,
                 },
             ))
         });
@@ -2711,7 +2772,9 @@ impl HirdMcp {
     }
 
     /// Record progress and renew your lease. Only the holder may call this.
-    /// Optionally record where the work lives: `branch`, `worktree`, `pr_url`.
+    /// Optionally record where the work lives: `branch`, `worktree`, `pr_url`,
+    /// and the tokens spent since your last report: `input_tokens`,
+    /// `output_tokens`.
     #[tool(name = "task_update")]
     async fn task_update(
         &self,
@@ -2743,11 +2806,15 @@ impl HirdMcp {
             pr_url: args.pr_url,
         };
         let asked_to_link = !change.is_empty();
-        let (task, links, evidence, shifted) = self
+        let spent = self.usage_report(args.input_tokens, args.output_tokens)?;
+        let (task, links, usage, evidence, shifted) = self
             .with_db(|db| {
                 let (task, links) = db
                     .tasks()
                     .update_linked(args.seq, &actor, start, &args.note, ttl, &change)?;
+                let usage = spent
+                    .map(|spent| self.report_usage(db, args.seq, &actor, spent))
+                    .transpose()?;
                 // The heartbeat is the natural place to look: the agent is
                 // between edits, and this is the last chance to tell it a file
                 // moved before it writes the next one. The same goes for the
@@ -2757,7 +2824,7 @@ impl HirdMcp {
                 // building on it. Best-effort like every rider: a failure here
                 // may not cost the agent the update it actually asked for.
                 let shifted = db.deps().shifted(args.seq).unwrap_or_default();
-                Ok::<_, Error>((task, links, self.witnessed(db, args.seq), shifted))
+                Ok::<_, Error>((task, links, usage, self.witnessed(db, args.seq), shifted))
             })
             .map_err(stringify)?;
 
@@ -2775,6 +2842,7 @@ impl HirdMcp {
             note_recorded: args.note.trim().to_string(),
             // Echoed only when asked for, so a plain check-in reads as before.
             links: links.filter(|_| asked_to_link),
+            usage,
             ground_shifted,
             advice,
             witness: evidence,
@@ -2782,7 +2850,8 @@ impl HirdMcp {
     }
 
     /// Finish a task you hold, with a summary of what was done. A review must
-    /// also carry a verdict: upheld, or sent_back.
+    /// also carry a verdict: upheld, or sent_back. Report the tokens spent
+    /// since your last report in `input_tokens` and `output_tokens`.
     #[tool(name = "task_complete")]
     async fn task_complete(
         &self,
@@ -2799,8 +2868,14 @@ impl HirdMcp {
             None => None,
         };
         let actor = self.actor();
+        let spent = self.usage_report(args.input_tokens, args.output_tokens)?;
         let (task, evidence, dispatched) = self
             .with_db(|db| {
+                // Reported while the task is still held: once it is finished
+                // there is no holder left to charge it to.
+                if let Some(spent) = spent {
+                    self.report_usage(db, args.seq, &actor, spent)?;
+                }
                 // Last look, taken while the task is still live so its
                 // footprint is complete and any contention is still true.
                 let evidence = self.witnessed(db, args.seq);
@@ -2855,6 +2930,8 @@ impl HirdMcp {
     }
 
     /// Give up on a task you hold, saying why. The human can reopen it later.
+    /// Report the tokens spent since your last report in `input_tokens` and
+    /// `output_tokens`.
     #[tool(name = "task_fail")]
     async fn task_fail(
         &self,
@@ -2862,8 +2939,12 @@ impl HirdMcp {
     ) -> Result<String, String> {
         self.sweep_announcing();
         let actor = self.actor();
+        let spent = self.usage_report(args.input_tokens, args.output_tokens)?;
         let (task, evidence) = self
             .with_db(|db| {
+                if let Some(spent) = spent {
+                    self.report_usage(db, args.seq, &actor, spent)?;
+                }
                 let evidence = self.witnessed(db, args.seq);
                 footing::settle(db, self.footing(), args.seq);
                 let task = db
@@ -3371,6 +3452,7 @@ mod tests {
             seq: dep,
             result: "laid".into(),
             verdict: None,
+            ..Default::default()
         }))
         .await
         .unwrap();
@@ -3843,12 +3925,14 @@ mod tests {
                 seq,
                 result: "r".into(),
                 verdict: None,
+                ..Default::default()
             }))
             .await
             .unwrap_err(),
             s.task_fail(Parameters(TaskFailArgs {
                 seq,
                 reason: "r".into(),
+                ..Default::default()
             }))
             .await
             .unwrap_err(),
@@ -3867,6 +3951,7 @@ mod tests {
                 seq: done,
                 result: "merged".into(),
                 verdict: None,
+                ..Default::default()
             }))
             .await,
         );
@@ -3879,6 +3964,7 @@ mod tests {
             s.task_fail(Parameters(TaskFailArgs {
                 seq: bad,
                 reason: "no credentials".into(),
+                ..Default::default()
             }))
             .await,
         );
@@ -3921,6 +4007,7 @@ mod tests {
                 seq: review,
                 result: "the empty case is missed".into(),
                 verdict: None,
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -3932,6 +4019,7 @@ mod tests {
                 seq: review,
                 result: "the empty case is missed; handle it in parse()".into(),
                 verdict: Some("sent_back".into()),
+                ..Default::default()
             }))
             .await,
         );
@@ -4016,6 +4104,7 @@ mod tests {
                 seq: review,
                 result: "the empty case is missed".into(),
                 verdict: Some("sent_back".into()),
+                ..Default::default()
             }))
             .await,
         );
@@ -4096,6 +4185,7 @@ mod tests {
                 seq: review,
                 result: "read it; it holds".into(),
                 verdict: Some("upheld".into()),
+                ..Default::default()
             }))
             .await,
         );
@@ -4137,6 +4227,7 @@ mod tests {
                 seq,
                 result: "done".into(),
                 verdict: Some("upheld".into()),
+                ..Default::default()
             }))
             .await
             .unwrap_err();
