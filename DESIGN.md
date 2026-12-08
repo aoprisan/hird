@@ -2920,6 +2920,32 @@ search, so it finds every tag *containing* the text. That list exists to find
 a tag half remembered. The text between the wildcards must be valid tag text,
 so a typo is refused rather than quietly matching nothing. `hird show` and the `--brief` handoff list them,
 and `hird tag` with no task lists every tag in use, with how many tasks
-carry it and how many of those are unfinished. The board snapshot behind
-`graph`, the TUI and the web viewer does not draw or filter by tags yet.
-That is step 2, to follow once tags are in use.
+carry it and how many of those are unfinished.
+
+### The pictures
+
+The board is drawn by tag in the same three places it is drawn by group
+(§36), from the same snapshot.
+
+- **The lens.** `Lens` gains `tag`, a tag or `*` pattern. Unlike `plan` and
+  `group`, it combines with either, because it is a filter and not an
+  identity. It works across projects, because a tag is not per project.
+  Every node carries its `tags`. The snapshot carries the `tag` it was cut
+  to, and `tags`: every tag in use in scope with its task count, counted
+  before the cut so a selector always offers the way back out. Tags are
+  present-day in a replay, as requirements are.
+- **`hird graph --tag PATTERN`** cuts the waves, DOT, Mermaid and JSON
+  output, and combines with `--group` or `--plan`.
+- **The web viewer** has a tag box beside the group and plan selectors.
+  It suggests the tags in use, takes a pattern as typed, and reads `?tag=`
+  from the URL. The API answers a pattern that cannot parse with 400. The
+  page marks the box and keeps the board it had, because a typo should not
+  blank the picture. A node's tooltip names its tags.
+- **The TUI.** `t` on any screen opens a prompt that lists the tags in use
+  matching what is typed, live (by pattern, or containing the text). Tab
+  completes and Enter focuses. Like a group focus, a tag focus narrows
+  Queue, Swarm and Graph together, and the two combine: `in v1.2, tagged
+  security (Esc: all)`. `Esc` lets go of both, and Enter on an empty prompt
+  lets go of the tag alone. Cards show `tags a,b`, and the task detail lists
+  them.
+

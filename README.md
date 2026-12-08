@@ -713,7 +713,13 @@ and `--tag browser` only labels it.
 You put tags on, on the command line or with `tags = [...]` on a task in a
 plan file. Agents can read tags but not set them. `task_list`, `task_get`,
 `task_claim` and `task_next` carry each task's `tags`, and `task_list` takes
-`tags` to narrow the list, with the same `*` patterns. Pieces of a `task_split` and filed reviews carry the
+`tags` to narrow the list, with the same `*` patterns.
+
+The pictures take a tag too. `hird graph --tag 'deploy.*'` draws just that
+work, in any format. `hird web` has a tag box that suggests the tags in use
+and accepts a pattern; `?tag=security` links to it. In the TUI, `t` opens a
+prompt that searches the tags in use as you type and focuses the whole
+board on one, together with a group focus if one is set. `Esc` lets go. Pieces of a `task_split` and filed reviews carry the
 tags of the work they came from. Every change lands on the task's history as
 a `tagged` event.
 
@@ -1325,7 +1331,7 @@ hird dep rm  <seq> --needs <seq>,…
 hird plan apply <file> [--dry-run] [--project <path>]
 hird plan lint <file> [--project <path>]
 hird plan export [--plan <name>] [--name <name>] [--all] [--project <path>]
-hird graph [--all-projects] [--plan <name> | --group <path>] [--dot | --mermaid | --json]
+hird graph [--all-projects] [--plan <name> | --group <path>] [--tag <tag>] [--dot | --mermaid | --json]
 hird scope <seq> [--path <glob>]… [--clear]
 hird require <seq> [--capability <name>]… [--clear]
 hird tag [<seq> [<tag>…] [--rm <tag>,…] [--clear]] [--match <pattern>] [--all-projects]

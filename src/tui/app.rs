@@ -123,6 +123,7 @@ pub struct Readiness {
     pub blocks: Vec<i64>,
     pub paths: Vec<String>,
     pub requirements: Vec<String>,
+    pub tags: Vec<String>,
     pub conflicts: Vec<Conflict>,
     /// Harnesses this task is barred from, already written out.
     pub recusals: Vec<crate::model::Recusal>,
@@ -204,6 +205,8 @@ pub enum Mode {
         /// 0 = title, 1 = body.
         focus: usize,
     },
+    /// The `t` prompt: a tag or `*` pattern to focus the board on.
+    TagFocus { input: String },
     /// The `d` prompt on the memory screen.
     Supersede { id: String, replacement: String },
     /// The `A` prompt on a task awaiting input.
@@ -235,6 +238,7 @@ impl Mode {
                 | Mode::AddTask { .. }
                 | Mode::Supersede { .. }
                 | Mode::Answer { .. }
+                | Mode::TagFocus { .. }
         )
     }
 }
@@ -312,6 +316,12 @@ pub struct App {
     /// Every task's title in the project, focus or not, so a group's detail
     /// can name tasks the focused board is not showing.
     pub titles: BTreeMap<i64, String>,
+    /// The tag pattern the whole board is narrowed to, like `group_focus`
+    /// and combined with it, when one is set (DESIGN.md §37).
+    pub tag_focus: Option<String>,
+    /// Every tag in use in scope and how many tasks carry it, counted before
+    /// any focus so the `t` prompt can always offer the way out.
+    pub tags_in_use: Vec<(String, usize)>,
 
     // Memory screen.
     pub assertions: Vec<Assertion>,
@@ -379,6 +389,8 @@ impl App {
             rollups: Vec::new(),
             group_selected: 0,
             group_focus: None,
+            tag_focus: None,
+            tags_in_use: Vec::new(),
             titles: BTreeMap::new(),
             assertions: Vec::new(),
             memory_total: 0,
@@ -503,9 +515,20 @@ impl App {
             .iter()
             .map(|t| (t.seq, t.title.clone()))
             .collect();
+        let mut in_use: BTreeMap<String, usize> = BTreeMap::new();
+        for tag in self.tasks.iter().flat_map(|t| &t.tags) {
+            *in_use.entry(tag.clone()).or_default() += 1;
+        }
+        self.tags_in_use = in_use.into_iter().collect();
         if let Some(path) = &self.group_focus {
             let under = db.groups().tasks_under(&self.project, path)?;
             self.tasks.retain(|t| under.contains(&t.seq));
+        }
+        if let Some(raw) = &self.tag_focus {
+            let pattern = crate::repo::TagPattern::parse(raw)?;
+            self.tasks.retain(|t| pattern.matches_any(&t.tags));
+        }
+        if self.is_focused() {
             self.counts = BTreeMap::new();
             for task in &self.tasks {
                 *self.counts.entry(task.status).or_insert(0) += 1;
@@ -534,7 +557,7 @@ impl App {
             db.recesses().current(&self.project)?
         };
         self.edges = db.deps().edges(&scope)?;
-        if self.group_focus.is_some() {
+        if self.is_focused() {
             let shown: std::collections::BTreeSet<i64> = self.tasks.iter().map(|t| t.seq).collect();
             self.edges
                 .retain(|(t, on)| shown.contains(t) && shown.contains(on));
@@ -766,6 +789,7 @@ impl App {
                 self.edit_add_task(key, title, body, focus, db)?
             }
             Mode::Supersede { id, replacement } => self.edit_supersede(key, id, replacement, db)?,
+            Mode::TagFocus { input } => self.edit_tag_focus(key, input, db)?,
             Mode::Answer {
                 seq,
                 question,
@@ -795,10 +819,16 @@ impl App {
                 Screen::Memory => self.mode = Mode::Search,
                 _ => self.mode = Mode::Filter,
             },
-            KeyCode::Esc if self.group_focus.is_some() => {
+            KeyCode::Char('t') => {
+                self.mode = Mode::TagFocus {
+                    input: self.tag_focus.clone().unwrap_or_default(),
+                }
+            }
+            KeyCode::Esc if self.is_focused() => {
                 self.group_focus = None;
+                self.tag_focus = None;
                 self.refresh(db)?;
-                self.note("showing every group".to_string());
+                self.note("showing everything".to_string());
             }
             _ => match self.screen {
                 Screen::Queue => self.queue_key(key, db)?,
@@ -1021,6 +1051,80 @@ impl App {
     }
 
     // -------------------------------------------------------------- editing
+
+    /// Whether the board is narrowed to a group, a tag, or both.
+    pub fn is_focused(&self) -> bool {
+        self.group_focus.is_some() || self.tag_focus.is_some()
+    }
+
+    /// The tags in use that the `t` prompt's text finds: by pattern when it
+    /// has a `*`, else every tag containing it — the same search as
+    /// `hird tag --match`.
+    pub fn tag_suggestions(&self, input: &str) -> Vec<&(String, usize)> {
+        let input = input.trim();
+        if input.is_empty() {
+            return self.tags_in_use.iter().collect();
+        }
+        let raw = if input.contains('*') {
+            input.to_string()
+        } else {
+            format!("*{input}*")
+        };
+        match crate::repo::TagPattern::parse(&raw) {
+            Ok(pattern) => self
+                .tags_in_use
+                .iter()
+                .filter(|(tag, _)| pattern.matches(tag))
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn edit_tag_focus(&mut self, key: KeyEvent, mut input: String, db: &Db) -> anyhow::Result<()> {
+        match key.code {
+            KeyCode::Esc => return Ok(()),
+            KeyCode::Enter => {
+                let typed = input.trim();
+                if typed.is_empty() {
+                    if self.tag_focus.take().is_some() {
+                        self.refresh(db)?;
+                        self.note("showing every tag".to_string());
+                    }
+                    return Ok(());
+                }
+                match crate::repo::TagPattern::parse(typed) {
+                    Ok(pattern) => {
+                        let pattern = pattern.to_string();
+                        self.note(format!(
+                            "board focused on tag {pattern} · Esc shows everything"
+                        ));
+                        self.tag_focus = Some(pattern);
+                        self.refresh(db)?;
+                    }
+                    // Kept open with what was typed, so the typo can be fixed
+                    // rather than retyped.
+                    Err(e) => {
+                        self.warn(e.to_string());
+                        self.mode = Mode::TagFocus { input };
+                    }
+                }
+                return Ok(());
+            }
+            KeyCode::Tab => {
+                // Complete to the first tag the text finds.
+                if let Some((tag, _)) = self.tag_suggestions(&input).first() {
+                    input = tag.clone();
+                }
+            }
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Char(c) => input.push(c),
+            _ => {}
+        }
+        self.mode = Mode::TagFocus { input };
+        Ok(())
+    }
 
     fn edit_filter(&mut self, key: KeyEvent, _db: &Db) -> anyhow::Result<()> {
         match key.code {
@@ -1254,6 +1358,7 @@ impl App {
                 .collect(),
             paths: db.scopes().for_task(seq)?,
             requirements: db.requirements().for_task(seq)?,
+            tags: db.tags().for_task(seq)?,
             conflicts,
             recusals: db.recusals().for_task(seq)?,
             verdicts: db.verdicts().for_task(seq)?,
@@ -1415,6 +1520,88 @@ mod tests {
             .create(PROJECT, title, "body", 0, "cli")
             .unwrap()
             .seq
+    }
+
+    #[test]
+    fn focusing_a_tag_narrows_the_whole_board_and_esc_lets_go() {
+        let (mut app, db) = fixture();
+        let staging = seed(&db, "ship to staging");
+        let prod = seed(&db, "ship to prod");
+        let loose = seed(&db, "loose");
+        db.deps().add(prod, staging, "cli").unwrap();
+        db.tags()
+            .set(staging, &["deploy.staging".into()], "cli")
+            .unwrap();
+        db.tags()
+            .set(prod, &["deploy.prod".into(), "security".into()], "cli")
+            .unwrap();
+        app.refresh(&db).unwrap();
+        assert_eq!(app.tags_in_use.len(), 3);
+
+        // `t` opens the prompt, and the text searches the tags in use live.
+        app.on_key(key(KeyCode::Char('t')), &db).unwrap();
+        type_text(&mut app, &db, "dep");
+        let Mode::TagFocus { input } = &app.mode else {
+            panic!("the t prompt is open: {:?}", app.mode)
+        };
+        let found: Vec<&str> = app
+            .tag_suggestions(input)
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect();
+        assert_eq!(found, vec!["deploy.prod", "deploy.staging"]);
+
+        type_text(&mut app, &db, "loy.*");
+        app.on_key(key(KeyCode::Enter), &db).unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.tag_focus.as_deref(), Some("deploy.*"));
+        let seqs: Vec<i64> = app.tasks.iter().map(|t| t.seq).collect();
+        assert!(!seqs.contains(&loose), "{seqs:?}");
+        assert_eq!(seqs.len(), 2);
+        assert_eq!(app.counts.get(&Status::Open), Some(&2));
+        assert_eq!(app.waves, vec![vec![staging], vec![prod]]);
+        // Every tag stays on offer while one is focused.
+        assert_eq!(app.tags_in_use.len(), 3);
+
+        app.on_key(key(KeyCode::Esc), &db).unwrap();
+        assert_eq!(app.tag_focus, None);
+        assert_eq!(app.tasks.len(), 3);
+    }
+
+    #[test]
+    fn a_tag_prompt_keeps_a_bad_pattern_open_and_tab_completes() {
+        let (mut app, db) = fixture();
+        let seq = seed(&db, "harden");
+        db.tags().set(seq, &["security".into()], "cli").unwrap();
+        app.refresh(&db).unwrap();
+
+        app.on_key(key(KeyCode::Char('t')), &db).unwrap();
+        type_text(&mut app, &db, "two words");
+        app.on_key(key(KeyCode::Enter), &db).unwrap();
+        assert!(
+            matches!(&app.mode, Mode::TagFocus { input } if input == "two words"),
+            "{:?}",
+            app.mode
+        );
+        assert!(app.toast.as_ref().is_some_and(|t| t.is_error));
+        assert_eq!(app.tag_focus, None);
+
+        for _ in 0.."two words".len() {
+            app.on_key(key(KeyCode::Backspace), &db).unwrap();
+        }
+        type_text(&mut app, &db, "cur");
+        app.on_key(key(KeyCode::Tab), &db).unwrap();
+        assert!(matches!(&app.mode, Mode::TagFocus { input } if input == "security"));
+        app.on_key(key(KeyCode::Enter), &db).unwrap();
+        assert_eq!(app.tag_focus.as_deref(), Some("security"));
+
+        // An empty Enter lets go of the tag.
+        app.on_key(key(KeyCode::Char('t')), &db).unwrap();
+        for _ in 0.."security".len() {
+            app.on_key(key(KeyCode::Backspace), &db).unwrap();
+        }
+        app.on_key(key(KeyCode::Enter), &db).unwrap();
+        assert_eq!(app.tag_focus, None);
     }
 
     #[test]

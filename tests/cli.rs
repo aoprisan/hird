@@ -2943,3 +2943,39 @@ fn tags_can_be_searched_by_wildcard_or_by_part_of_their_name() {
     let err = sandbox.run_failing(&["ls", "--tag", "*"]);
     assert!(err.contains("at least one letter"), "{err}");
 }
+
+#[test]
+fn the_graph_can_be_cut_to_a_tag_in_every_format() {
+    let sandbox = Sandbox::new();
+    sandbox.run(&["add", "ship to staging", "--tag", "deploy.staging"]);
+    sandbox.run(&[
+        "add",
+        "ship to prod",
+        "--tag",
+        "deploy.prod",
+        "--needs",
+        "1",
+    ]);
+    sandbox.run(&["add", "loose end"]);
+
+    let waves = sandbox.run(&["graph", "--tag", "deploy.*"]);
+    assert!(
+        waves.contains("ship to staging") && waves.contains("ship to prod"),
+        "{waves}"
+    );
+    assert!(!waves.contains("loose end"), "{waves}");
+    let mermaid = sandbox.run(&["graph", "--tag", "deploy.prod", "--mermaid"]);
+    assert!(
+        mermaid.contains("ship to prod") && !mermaid.contains("staging"),
+        "{mermaid}"
+    );
+
+    let json: serde_json::Value =
+        serde_json::from_str(&sandbox.run(&["graph", "--json", "--tag", "deploy.*"])).unwrap();
+    assert_eq!(json["tag"], "deploy.*");
+    assert_eq!(json["tasks"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        json["tasks"][0]["tags"],
+        serde_json::json!(["deploy.staging"])
+    );
+}

@@ -695,6 +695,10 @@ pub struct GraphArgs {
     /// Only the tasks in this group or any group under it, e.g. v1.2.
     #[arg(long, value_name = "PATH", conflicts_with = "plan")]
     pub group: Option<String>,
+    /// Only the tasks with this tag, and the dependencies between them. `*`
+    /// searches: `deploy.*`. Combines with --plan or --group.
+    #[arg(long, value_name = "TAG")]
+    pub tag: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -1037,6 +1041,7 @@ pub fn run(cli: &Cli, out: &mut impl Write) -> anyhow::Result<()> {
                 let lens = crate::graph::Lens {
                     plan,
                     group: args.group.as_deref(),
+                    tag: args.tag.as_deref(),
                     clearance: config.clearance(),
                 };
                 let snapshot = crate::graph::Snapshot::live(&db, &scope, &lens)?;
@@ -1046,10 +1051,24 @@ pub fn run(cli: &Cli, out: &mut impl Write) -> anyhow::Result<()> {
                 if args.group.is_some() && scope.is_all() {
                     anyhow::bail!("--group names a group in this project; drop --all-projects");
                 }
-                let only = match &args.group {
+                let mut only = match &args.group {
                     Some(path) => Some(db.groups().tasks_under(&project, path)?),
                     None => None,
                 };
+                if let Some(raw) = &args.tag {
+                    let pattern = crate::repo::TagPattern::parse(raw)?;
+                    let tagged: std::collections::BTreeSet<i64> = db
+                        .tasks()
+                        .list(&scope, None)?
+                        .into_iter()
+                        .filter(|t| pattern.matches_any(&t.tags))
+                        .map(|t| t.seq)
+                        .collect();
+                    only = Some(match only {
+                        Some(under) => under.intersection(&tagged).copied().collect(),
+                        None => tagged,
+                    });
+                }
                 if args.dot || args.mermaid {
                     graph_render(&db, &scope, plan, only.as_ref(), args.mermaid, out)
                 } else {
