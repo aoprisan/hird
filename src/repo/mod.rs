@@ -21,6 +21,7 @@ mod recusal;
 mod requirements;
 mod scope;
 mod tasks;
+mod usage;
 mod verdict;
 mod witness;
 
@@ -41,6 +42,7 @@ pub use recusal::Recusals;
 pub use requirements::Requirements;
 pub use scope::{OnConflict, Scopes};
 pub use tasks::{Claim, Dispatch, Finished, Subtask, SweepOutcome, Tasks};
+pub use usage::{Usage, UsageReport};
 pub use verdict::{Delivered, Verdicts};
 pub use witness::{Baseline, FileTouch, Witnessed};
 

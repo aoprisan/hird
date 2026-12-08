@@ -1889,14 +1889,14 @@ adds four of its own, on that server only: see
 | Tool | Purpose |
 |---|---|
 | `task_list` | What work exists, optionally filtered by status — marking the ones your harness cannot claim. |
-| `task_get` | One task in full: dependencies, file scope, recent history. |
+| `task_get` | One task in full: dependencies, file scope, recent history, tokens reported against it. |
 | `task_next` | **Be handed the next compatible, workable task, already claimed.** |
 | `task_claim` | Take a named task. Atomic; fails if held, blocked, recused or capability-incompatible. |
 | `task_scope` | Say which files you will change; find out who else is in them. |
-| `task_update` | Record progress and renew the lease; optionally set the task's `branch`, `worktree` and `pr_url`. Holder only. |
+| `task_update` | Record progress and renew the lease; optionally set the task's `branch`, `worktree` and `pr_url`, and report tokens spent (`input_tokens`, `output_tokens`). Holder only. |
 | `task_split` | Break a task into pieces the other agents can work. Holder only. |
-| `task_complete` | Finish, with a summary. Holder only. |
-| `task_fail` | Give up, with a reason. Holder only. |
+| `task_complete` | Finish, with a summary; optionally report tokens spent. Holder only. |
+| `task_fail` | Give up, with a reason; optionally report tokens spent. Holder only. |
 | `task_release` | Hand the task back unfinished; with `question`, park it until `hird answer`. Holder only. |
 | `mem_store` | Record one durable fact — or, said again word for word, confirm one. |
 | `mem_search` | Find facts recorded earlier, by anyone, each marked with whether its code has moved since. |

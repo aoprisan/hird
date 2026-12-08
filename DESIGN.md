@@ -2831,3 +2831,44 @@ elsewhere is let go on the next poll.
 
 The help overlay folded `?` and `q` into one row so the Groups keys fit
 the short terminal the help box is tested against.
+
+## 37. (v3.8) The usage — the tokens a task cost
+
+A task's cost in tokens is something only the harness running the model
+can count. hird cannot measure it and does not try; it lets the holder say.
+
+### Reported, by the holder
+
+`task_update`, `task_complete` and `task_fail` each take two optional
+numbers, `input_tokens` and `output_tokens`: what was spent *since the
+last report*, not a running total. Deltas make every report independent —
+a harness that reports at each check-in and one that reports once at the
+end arrive at the same sum, and a lost report loses its own share and no
+more. A report is accepted only from the holder, under the same check as
+the check-in itself, so nobody can charge tokens to work they are not
+doing. On `task_complete` and `task_fail` it is recorded before the task
+finishes, while there is still a holder to charge it to. Numbers are
+checked before any transaction opens; a report of nothing records nothing.
+
+### Migration 17
+
+`task_usage` is one append-only row per report: task, holder, the model the
+connection declared (`HIRD_MODEL`, the same source as the audit's stamp),
+the two counts and the time. Triggers refuse UPDATE and DELETE, as on
+`task_attempts`. Totals are never stored: a task reclaimed by three agents
+in turn sums to one figure and still says, per holder and model, who spent
+what.
+
+### Where it shows
+
+`task_get` carries a `usage` block — totals, the number of reports and a
+row per holder — when anyone has reported; a check-in that reported echoes
+the task's new totals. Nothing else changes, and there is no thirteenth
+tool.
+
+### What it is not
+
+Self-reported numbers are an account, not a measurement. hird checks who
+may report and that the numbers are sane; it cannot check that they are
+true. The reliable source is a harness hook that reads the model's own
+usage and passes it through, not a model estimating its own spend.

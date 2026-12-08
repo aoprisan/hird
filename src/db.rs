@@ -426,6 +426,25 @@ CREATE TABLE task_group_members (
 );
 CREATE INDEX task_group_members_group ON task_group_members(group_id);
 "#,
+    // 17 — usage: the tokens each holder reports spending on a task. One row
+    //      per report, append-only; a task's total is the sum, never stored.
+    r#"
+CREATE TABLE task_usage (
+  id            TEXT PRIMARY KEY,
+  task_id       TEXT NOT NULL REFERENCES tasks(id),
+  holder        TEXT NOT NULL,
+  model         TEXT NOT NULL DEFAULT '',
+  input_tokens  INTEGER NOT NULL CHECK (input_tokens >= 0),
+  output_tokens INTEGER NOT NULL CHECK (output_tokens >= 0),
+  at            TEXT NOT NULL
+);
+CREATE INDEX idx_task_usage_task ON task_usage(task_id);
+
+CREATE TRIGGER task_usage_no_update BEFORE UPDATE ON task_usage
+BEGIN SELECT RAISE(ABORT, 'task_usage is append-only'); END;
+CREATE TRIGGER task_usage_no_delete BEFORE DELETE ON task_usage
+BEGIN SELECT RAISE(ABORT, 'task_usage is append-only'); END;
+"#,
 ];
 
 /// An open connection to the hird database.
@@ -563,6 +582,11 @@ impl Db {
     /// Groups of tasks — a release, a feature — and which task is in which.
     pub fn groups(&self) -> crate::repo::Groups<'_> {
         crate::repo::Groups::new(&self.conn)
+    }
+
+    /// Tokens each holder reported spending on a task.
+    pub fn usage(&self) -> crate::repo::Usage<'_> {
+        crate::repo::Usage::new(&self.conn)
     }
 
     /// The primitives a policy layer composes its transitions from.

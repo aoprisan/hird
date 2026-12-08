@@ -1769,3 +1769,70 @@ fn an_agent_groups_the_work_and_the_human_sees_the_same_tree() {
     assert!(shown.contains("group     v1.2/serde"), "{shown}");
     assert!(shown.contains("joined group v1.2/serde"), "{shown}");
 }
+
+#[test]
+fn an_agent_reports_the_tokens_it_spent_and_the_task_keeps_the_sum() {
+    let sandbox = Sandbox::new();
+    let seq: i64 = sandbox
+        .run(&["add", "write the parser"])
+        .trim()
+        .parse()
+        .expect("add prints the seq");
+    let mut session = McpSession::start_running(&sandbox, "claude-code", "model-x");
+    session.call("task_claim", json!({"seq": seq})).unwrap();
+
+    let updated = session
+        .call(
+            "task_update",
+            json!({"seq": seq, "note": "lexer reads",
+                   "input_tokens": 1200, "output_tokens": 300}),
+        )
+        .unwrap();
+    assert_eq!(updated["usage"]["input_tokens"], 1200);
+    assert_eq!(updated["usage"]["output_tokens"], 300);
+
+    let plain = session
+        .call("task_update", json!({"seq": seq, "note": "still going"}))
+        .unwrap();
+    assert!(plain.get("usage").is_none(), "{plain}");
+
+    session
+        .call(
+            "task_complete",
+            json!({"seq": seq, "result": "parser lands",
+                   "input_tokens": 800, "output_tokens": 200}),
+        )
+        .unwrap();
+
+    let fetched = session.call("task_get", json!({"seq": seq})).unwrap();
+    let usage = &fetched["usage"];
+    assert_eq!(usage["input_tokens"], 2000, "{fetched}");
+    assert_eq!(usage["output_tokens"], 500);
+    assert_eq!(usage["reports"], 2);
+    assert_eq!(usage["by_holder"][0]["model"], "model-x");
+    assert!(usage["by_holder"][0]["holder"]
+        .as_str()
+        .unwrap()
+        .starts_with("claude-code:"));
+
+    session.shutdown();
+}
+
+#[test]
+fn only_the_holder_can_report_tokens_against_a_task() {
+    let sandbox = Sandbox::new();
+    let seq: i64 = sandbox
+        .run(&["add", "write the parser"])
+        .trim()
+        .parse()
+        .expect("add prints the seq");
+    let mut session = McpSession::start(&sandbox, "claude-code");
+    let refused = session.call(
+        "task_update",
+        json!({"seq": seq, "note": "not mine", "input_tokens": 5}),
+    );
+    assert!(refused.is_err(), "{refused:?}");
+    let fetched = session.call("task_get", json!({"seq": seq})).unwrap();
+    assert!(fetched.get("usage").is_none(), "{fetched}");
+    session.shutdown();
+}

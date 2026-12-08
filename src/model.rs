@@ -1007,6 +1007,38 @@ pub struct Attempt {
     pub at: String,
 }
 
+/// The tokens spent on a task, as its holders reported them.
+///
+/// Totals are sums over append-only reports and are never stored, so a
+/// task held by several agents in turn keeps each one's share apart.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskUsage {
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    /// How many reports the totals are made of.
+    pub reports: i64,
+    /// One row per holder and model, in the order each first reported.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub by_holder: Vec<HolderUsage>,
+}
+
+impl TaskUsage {
+    /// Whether nobody has reported anything.
+    pub fn is_empty(&self) -> bool {
+        self.reports == 0
+    }
+}
+
+/// One holder's share of a task's [`TaskUsage`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HolderUsage {
+    pub holder: String,
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub model: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+}
+
 /// A task whose worker is barred from working another one.
 ///
 /// Carries who that is, so a refusal can name them without a second lookup —
