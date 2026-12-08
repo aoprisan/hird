@@ -245,17 +245,17 @@ code:
 3. **Pictures**: TUI grouped board and web tree selector.
 4. **Agent context**: `group` on MCP results and the `task_list` filter.
 
-## Open questions for the owner
+## Decisions
 
-1. **One group per task, or many?** This assessment chooses one, because one is
-   what makes it a tree and keeps rollups free of double counting. Cross-cutting
-   labels would be task tags, as a separate small feature. Is that the right
-   split?
-2. **Should a group carry a "definition of done"?** The `body` column allows
-   prose. A checkable form, such as "all leaves done *and* every review upheld",
-   is very close to the factory's gates and could reuse them. Prose is enough to
-   start with.
-3. **Closing a group.** Should a finished release be markable as *closed*, so
-   that filing into it is refused? That is a stored flag on the group, not a
-   derived one, so it is the one place where a group would gain state. Leaving
-   it out of the first version seems right.
+Settled with the owner after the assessment:
+
+1. **One group per task.** Membership forms a tree, so rollups never double
+   count. Labels that cut across the tree (`security`, `perf`) are a separate,
+   smaller feature: tags on tasks.
+2. **A group's definition of done is prose.** It goes in the `body` column. A
+   checkable form, reusing the factory's gates, can come later if prose proves
+   too loose.
+3. **No closing groups in the first version.** A finished release stays open
+   to filing, and a group has no stored state of its own. A *closed* flag can
+   be added later if filing into finished releases turns out to be a real
+   problem.
