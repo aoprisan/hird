@@ -1,7 +1,8 @@
 # Assessment: grouping tasks into features and releases
 
 > **Status.** Step 1 is built (v3.5, DESIGN.md §34): groups, membership,
-> inheritance by split pieces, reviews and plans, `hird group` and
+> inheritance by split pieces, reviews and plans, `hird group` (including
+> `mv`) and
 > `hird ls --group`. Steps 2–4 are not built yet.
 >
 > **Question.** Could hird group tasks into logical components — a feature, a

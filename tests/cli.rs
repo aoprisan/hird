@@ -2720,6 +2720,20 @@ fn tasks_are_grouped_into_a_tree_and_listed_at_the_level_asked_for() {
     assert!(events.contains("joined group v1.2/serde"), "{events}");
     assert!(events.contains("left group v1.2/serde"), "{events}");
 
+    // A group moves with what is in it.
+    let moved = sandbox.run(&["group", "mv", "v1.2/docs", "v1.3/docs", "--parents"]);
+    assert!(
+        moved.contains("group v1.2/docs is now v1.3/docs"),
+        "{moved}"
+    );
+    let show = sandbox.run(&["show", loader]);
+    assert!(show.contains("group     v1.3/docs"), "{show}");
+    assert!(
+        show.contains("group v1.2/docs moved to v1.3/docs"),
+        "{show}"
+    );
+    assert!(sandbox.run(&["ls", "--group", "v1.3"]).contains("loader"));
+
     // Only an empty group can go.
     assert!(sandbox
         .run_failing(&["group", "rm", "v1.2"])

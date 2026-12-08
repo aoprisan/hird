@@ -291,6 +291,105 @@ impl<'a> Groups<'a> {
         Ok(left)
     }
 
+    /// Move or rename the group at `from` so it sits at `to`, taking every
+    /// group and task under it along. `to`'s parent must exist unless
+    /// `parents` is set; `to` itself must not, and may not be inside `from`.
+    ///
+    /// Membership rows do not change — they point at the group, not its
+    /// path — but every task whose group path changed gets a `grouped` event
+    /// saying so, so the trail can still say where a task was at any moment.
+    pub fn move_to(
+        &self,
+        project: &str,
+        from: &str,
+        to: &str,
+        actor: &str,
+        parents: bool,
+    ) -> Result<Group> {
+        let from = normalize_path(from)?;
+        let to = normalize_path(to)?;
+        if from == to {
+            return Err(Error::invalid(format!("group {from} is already at {to}")));
+        }
+        if to.starts_with(&format!("{from}/")) {
+            return Err(Error::invalid(format!(
+                "group {from} cannot move to {to}: that is inside it, and a group \
+                 cannot contain itself"
+            )));
+        }
+        let tx = super::immediate_tx(self.conn)?;
+        let id = match resolve(&tx, project, &from)? {
+            Some(id) => id,
+            None => return Err(unknown_group(&tx, project, &from)?),
+        };
+        if resolve(&tx, project, &to)?.is_some() {
+            return Err(Error::invalid(format!(
+                "group {to} already exists; move {from} somewhere free, or move its \
+                 tasks with `hird group put {to} …`"
+            )));
+        }
+        let parent_id = match to.rsplit_once('/') {
+            None => None,
+            Some((parent, _)) => match resolve(&tx, project, parent)? {
+                Some(id) => Some(id),
+                None if parents => Some(ensure_in_tx(&tx, project, parent, actor)?),
+                None => {
+                    return Err(Error::invalid(format!(
+                        "group {parent} does not exist, so {from} cannot move to {to}; \
+                         add {parent} first, or pass --parents"
+                    )))
+                }
+            },
+        };
+
+        // Every task under the group, with the path it has before the move.
+        let mut stmt = tx.prepare(
+            "WITH RECURSIVE sub(id) AS (
+               SELECT ?1
+               UNION ALL
+               SELECT g.id FROM task_groups g JOIN sub ON g.parent_id = sub.id
+             )
+             SELECT m.task_id, m.group_id FROM task_group_members m
+             JOIN sub ON sub.id = m.group_id",
+        )?;
+        let members: Vec<(String, String)> = stmt
+            .query_map([&id], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+        let mut before: BTreeMap<String, String> = BTreeMap::new();
+        for (_, group_id) in &members {
+            if !before.contains_key(group_id) {
+                before.insert(group_id.clone(), path_of_group(&tx, group_id)?);
+            }
+        }
+
+        let slug = to
+            .rsplit('/')
+            .next()
+            .expect("a normalized path has a segment");
+        tx.execute(
+            "UPDATE task_groups SET parent_id = ?1, slug = ?2 WHERE id = ?3",
+            params![parent_id, slug, id],
+        )?;
+
+        let now = now_ts();
+        for (task_id, group_id) in &members {
+            let old = &before[group_id];
+            let new = format!("{to}{}", &old[from.len()..]);
+            insert_event(
+                &tx,
+                task_id,
+                &now,
+                actor,
+                EventKind::Grouped,
+                &format!("group {old} moved to {new}"),
+            )?;
+        }
+        let group = fetch_group(&tx, &id)?;
+        tx.commit()?;
+        Ok(group)
+    }
+
     /// Remove an empty group. A group with tasks or groups under it is
     /// refused, naming what is in the way: removing it would orphan them.
     pub fn remove(&self, project: &str, path: &str) -> Result<()> {
@@ -833,6 +932,81 @@ mod tests {
             .unwrap();
         assert_eq!(map.get(&deep).map(String::as_str), Some("v1/a/deep"));
         assert_eq!(map.get(&loose), None);
+    }
+
+    #[test]
+    fn a_group_moves_with_everything_under_it() {
+        let db = Db::open_in_memory().unwrap();
+        db.groups()
+            .add(P, "v1.2/serde/deep", "", "", "cli", true)
+            .unwrap();
+        db.groups().add(P, "v1.3", "", "", "cli", false).unwrap();
+        let top = db.tasks().create(P, "top", "", 0, "cli").unwrap().seq;
+        let deep = db.tasks().create(P, "deep", "", 0, "cli").unwrap().seq;
+        db.groups().put(P, "v1.2/serde", &[top], "cli").unwrap();
+        db.groups()
+            .put(P, "v1.2/serde/deep", &[deep], "cli")
+            .unwrap();
+
+        // Re-parent and rename in one move.
+        let moved = db
+            .groups()
+            .move_to(P, "v1.2/serde", "v1.3/config", "cli", false)
+            .unwrap();
+        assert_eq!(moved.path, "v1.3/config");
+        assert_eq!(
+            db.groups().of_task(top).unwrap().as_deref(),
+            Some("v1.3/config")
+        );
+        assert_eq!(
+            db.groups().of_task(deep).unwrap().as_deref(),
+            Some("v1.3/config/deep")
+        );
+        assert!(db.groups().tasks_under(P, "v1.2").unwrap().is_empty());
+        assert_eq!(db.groups().tasks_under(P, "v1.3").unwrap().len(), 2);
+        assert_eq!(
+            grouped_events(&db, deep).last().map(String::as_str),
+            Some("group v1.2/serde/deep moved to v1.3/config/deep")
+        );
+
+        // A move to the root, and one that needs --parents.
+        db.groups()
+            .move_to(P, "v1.3/config", "config", "cli", false)
+            .unwrap();
+        assert!(db
+            .groups()
+            .move_to(P, "config", "v2/config", "cli", false)
+            .is_err());
+        db.groups()
+            .move_to(P, "config", "v2/config", "cli", true)
+            .unwrap();
+        assert_eq!(
+            db.groups().of_task(deep).unwrap().as_deref(),
+            Some("v2/config/deep")
+        );
+    }
+
+    #[test]
+    fn a_group_cannot_move_into_itself_or_onto_another() {
+        let db = Db::open_in_memory().unwrap();
+        db.groups().add(P, "a/b", "", "", "cli", true).unwrap();
+        db.groups().add(P, "c", "", "", "cli", false).unwrap();
+        let err = db
+            .groups()
+            .move_to(P, "a", "a/b/a", "cli", true)
+            .unwrap_err();
+        assert!(err.to_string().contains("inside it"), "{err}");
+        assert!(
+            db.groups().list(P).unwrap().len() == 3,
+            "nothing was created"
+        );
+        let err = db
+            .groups()
+            .move_to(P, "a/b", "c", "cli", false)
+            .unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert!(db.groups().move_to(P, "a", "a", "cli", false).is_err());
+        assert!(db.groups().move_to(P, "nope", "x", "cli", false).is_err());
     }
 
     #[test]

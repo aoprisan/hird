@@ -2685,12 +2685,18 @@ group is not recorded on any task's trail, because no task moved.
 
 ### The human surface
 
-`hird group add|ls|put|take|rm` is the only new verb, because it is the one
+`hird group add|ls|put|take|mv|rm` is the only new verb, because it is the one
 that writes. `hird add --group PATH` files a task into a group, and it refuses
 a group that does not exist before it files anything. A plan creates missing
 groups because a plan names where its work goes. A typo on the command line
 creates nothing. `hird group add` refuses a missing parent unless given
-`--parents`. `hird group rm` removes only an empty group. `hird ls --group
+`--parents`. `hird group mv` renames a group, gives it a new parent, or
+both, and takes everything under it along. Membership rows are untouched
+because they point at the group, not at its path, but each task whose path
+changed gets a `grouped` event (`group v1.2/serde moved to v1.3/serde`), so
+the trail still records where a task was at any moment. A group cannot move
+inside itself or onto an existing path. `hird group rm` removes only an
+empty group. `hird ls --group
 PATH` lists a subtree at any depth, each listed row names its group, and
 `hird show` names the group too.
 

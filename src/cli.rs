@@ -512,6 +512,16 @@ pub enum GroupCommand {
         #[arg(required = true)]
         seqs: Vec<i64>,
     },
+    /// Move or rename a group, with every group and task under it.
+    Mv {
+        /// Where the group is now.
+        from: String,
+        /// Where it should be: a new name, a new parent, or both.
+        to: String,
+        /// Create any missing level above the destination, like `mkdir -p`.
+        #[arg(long)]
+        parents: bool,
+    },
     /// Remove an empty group.
     Rm { path: String },
 }
@@ -1411,6 +1421,12 @@ fn group_cmd(
                     None => writeln!(out, "task {seq} was in no group")?,
                 }
             }
+        }
+        GroupCommand::Mv { from, to, parents } => {
+            let group = db
+                .groups()
+                .move_to(project, from, to, ACTOR_CLI, *parents)?;
+            writeln!(out, "group {from} is now {}", group.path)?;
         }
         GroupCommand::Rm { path } => {
             db.groups().remove(project, path)?;

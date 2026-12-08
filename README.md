@@ -636,6 +636,7 @@ hird group add v1.2 --title "Release 1.2"
 hird group add v1.2/serde --title "Port config to serde"
 hird add "Design the schema" --group v1.2/serde
 hird group put v1.2/serde 14 15      # tasks already on the board
+hird group mv v1.2/serde v1.3/serde  # slip a feature to the next release
 
 hird group ls                        # the tree, with how much is in each
 hird ls --group v1.2                 # everything in the release, any depth
