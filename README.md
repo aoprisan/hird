@@ -97,17 +97,41 @@ the Gemini CLI (`~/.gemini/skills/hird`).
 It is optional, can be run separately (`hird --install-skill`), and new agent
 sessions should be started after installing it.
 
-Claude Code users can also opt in to **token reporting**:
-`hird --install-usage-hook` adds a `PreToolUse` hook to
-`~/.claude/settings.json` (everything already there is kept). Before each
-hird `task_update`, `task_complete` and `task_fail` call, the hook reads the
-session's token usage from Claude Code's transcript and adds what was spent
-since its last report as `input_tokens` and `output_tokens`; `task_get` then
-shows the task's totals per holder. Input counts fresh input plus cache
-writes and reads. The hook never blocks a call: when it cannot read a figure
-it trusts — a subagent's call, a transcript format it does not recognise —
-the call goes through unchanged. It does not change your permission settings.
-Remove it with `hird --uninstall-usage-hook`.
+You can also opt in to **token reporting**, one harness at a time:
+
+```sh
+hird --install-usage-hook claude-code   # the default when no harness is named
+hird --install-usage-hook codex
+hird --install-usage-hook gemini
+hird --install-usage-hook opencode
+```
+
+Before each hird `task_update`, `task_complete` and `task_fail` call, the hook
+adds what the session spent since its last report as `input_tokens` and
+`output_tokens`; `task_get` then shows the task's totals per holder. Input
+counts cached input too; output counts reasoning too.
+
+| harness | what is installed | where the figures come from |
+|---|---|---|
+| Claude Code | a `PreToolUse` hook in `~/.claude/settings.json` | the session transcript |
+| Codex | a `PreToolUse` hook in `~/.codex/hooks.json` (`$CODEX_HOME`) | the rollout's running total |
+| Gemini CLI | a `BeforeTool` hook in `~/.gemini/settings.json` | the chat session file |
+| OpenCode | a plugin, `~/.config/opencode/plugins/hird-usage.js` | the session's token totals |
+
+Existing settings are kept, and a file hird cannot parse is left alone. The
+hook never blocks a call: when it cannot read a figure it trusts, the call goes
+through unchanged. Two harness-specific notes:
+
+- **Codex** asks you to review and trust a new hook when it next starts, and
+  accepts changed arguments only together with an approval, so the hook also
+  approves the three hird calls it adds usage to. If your `config.toml`
+  already declares `[hooks]`, the installer prints the entry to add there
+  instead of creating a `hooks.json` beside it.
+- **Copilot** (CLI and VS Code) is not supported: its hooks can change a call's
+  arguments, but nothing a hook can read is documented to hold the session's
+  token counts.
+
+Remove a hook with `hird --uninstall-usage-hook <harness>`.
 
 SQLite is compiled in — there is nothing else to install and nothing to
 configure before first use.

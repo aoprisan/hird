@@ -2866,17 +2866,27 @@ row per holder — when anyone has reported; a check-in that reported echoes
 the task's new totals. Nothing else changes, and there is no thirteenth
 tool.
 
-### The hook, for a harness that knows
+### The hooks, for a harness that knows
 
-Claude Code records each response's usage in its session transcript and
-runs `PreToolUse` hooks before every tool call, including MCP tools. So
-hird ships an optional hook, `hird hook claude-usage`, installed only by
-`hird --install-usage-hook` (and removed by `--uninstall-usage-hook`). It
-matches hird's three reporting tools on a server of any name, sums the
-transcript — each `message.id` once, input counting fresh input plus cache
-writes and reads — subtracts what it already reported for that session
-(kept beside the database in `usage-hook/<session>.json`) and returns the
-call's input with `input_tokens` and `output_tokens` added.
+Most harnesses record each session's usage locally and run a hook before
+every tool call — MCP tools included — that may rewrite its arguments. So
+hird ships optional hooks, installed one harness at a time by
+`hird --install-usage-hook <harness>` and removed by
+`--uninstall-usage-hook <harness>`:
+
+| harness | hook | tool name | figure | reply |
+|---|---|---|---|---|
+| Claude Code | `PreToolUse` → `hird hook claude-usage` | `mcp__<server>__<tool>` | transcript `message.usage`, each `message.id` once; input + cache writes + cache reads | `updatedInput`, whole input, no decision |
+| Codex | `PreToolUse` → `hird hook codex-usage` | `mcp__<server>__<tool>` | last rollout `token_count` → `total_token_usage` (input already includes cached, output reasoning) | `updatedInput` + `permissionDecision: allow` |
+| Gemini CLI | `BeforeTool` → `hird hook gemini-usage` | `mcp_<server>_<tool>` | chat file `tokens` per message, each `id` once; input, output + thoughts | `tool_input` with just the two keys, merged |
+| OpenCode | plugin, `tool` `execute.before` | `<server>_<tool>` | `session.get().tokens`; input + cache, output + reasoning | mutates `event.input` |
+
+The command hooks share one core: check the call is one of hird's three
+reporting tools on a server of any name and carries `seq` but no usage yet;
+read the session's running total; subtract what was already reported for
+that harness and session (kept beside the database in
+`usage-hook/<hook>-<session>.json`); add the difference. The OpenCode plugin
+does the same in JavaScript, keeping its counter in the plugin's storage.
 
 Four choices:
 
@@ -2884,19 +2894,23 @@ Four choices:
   `task_update`, so the holder check still decides who may charge a task
   and the MCP server gains nothing. A hook calling hird on the side would
   have needed to prove it was the holder, which it cannot.
-- **It never blocks.** The transcript format is internal to Claude Code and
-  may change. Anything the hook cannot vouch for — no usage found, a
-  subagent's call (whose transcript is not the one named), an agent that
-  already reported, unreadable input — prints nothing and exits 0, and the
-  call goes through as written.
-- **It decides nothing.** It returns `updatedInput` without a
-  `permissionDecision`, so the human's permission settings still govern
-  the call.
+- **It never blocks.** Transcript formats are internal to each harness and
+  change. Anything the hook cannot vouch for — no usage found, a subagent's
+  call, an agent that already reported, unreadable input — leaves the call
+  as written. In OpenCode a throwing hook rejects the call, so the plugin
+  catches everything.
+- **It decides nothing, where it can.** Claude Code and the Gemini CLI take
+  changed arguments without a permission decision, and get none. Codex
+  refuses changed arguments without `allow`, so there the hook approves the
+  three hird calls it changes; the installer says so, and Codex makes the
+  human trust a new hook before it runs at all.
 - **It errs low.** The counter advances before the call runs, so a call
   that then fails loses its share instead of risking a second charge.
 
-It is a Claude Code hook because that is where the figure is. Other
-harnesses can pass the same two arguments by whatever means they have.
+Copilot is the gap. Its hooks can rewrite arguments, but neither the Copilot
+CLI nor VS Code documents anything a hook can read that holds the session's
+token counts, so `--install-usage-hook copilot` explains that and installs
+nothing. A Copilot agent can still pass the two arguments itself.
 
 ### What it is not
 

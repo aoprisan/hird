@@ -23,8 +23,10 @@ fn main() {
 
 fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let installing =
-        cli.install || cli.install_skill || cli.install_usage_hook || cli.uninstall_usage_hook;
+    let installing = cli.install
+        || cli.install_skill
+        || cli.install_usage_hook.is_some()
+        || cli.uninstall_usage_hook.is_some();
     if installing && cli.command.is_some() {
         anyhow::bail!("installer options cannot be used with a subcommand");
     }
@@ -40,14 +42,16 @@ fn run() -> anyhow::Result<()> {
         hird::install::install_skill(&mut out)?;
         out.flush()?;
     }
-    if cli.install_usage_hook || cli.uninstall_usage_hook {
+    if let Some(target) = cli.install_usage_hook {
         let stdout = std::io::stdout();
         let mut out = std::io::BufWriter::new(stdout.lock());
-        if cli.install_usage_hook {
-            hird::install::install_usage_hook(&mut out)?;
-        } else {
-            hird::install::uninstall_usage_hook(&mut out)?;
-        }
+        hird::install::install_usage_hook(target, &mut out)?;
+        out.flush()?;
+    }
+    if let Some(target) = cli.uninstall_usage_hook {
+        let stdout = std::io::stdout();
+        let mut out = std::io::BufWriter::new(stdout.lock());
+        hird::install::uninstall_usage_hook(target, &mut out)?;
         out.flush()?;
     }
     if installing {

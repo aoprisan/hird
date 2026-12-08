@@ -54,14 +54,25 @@ pub struct Cli {
     #[arg(long)]
     pub install_skill: bool,
 
-    /// Install the optional Claude Code hook that reports the tokens each
-    /// task cost, into ~/.claude/settings.json.
-    #[arg(long)]
-    pub install_usage_hook: bool,
+    /// Install the optional hook that reports the tokens each task cost, for
+    /// one harness: claude-code (the default), codex, gemini or opencode.
+    #[arg(
+        long,
+        value_name = "HARNESS",
+        num_args = 0..=1,
+        default_missing_value = "claude-code"
+    )]
+    pub install_usage_hook: Option<crate::install::UsageHookTarget>,
 
-    /// Remove the Claude Code token-usage hook from ~/.claude/settings.json.
-    #[arg(long)]
-    pub uninstall_usage_hook: bool,
+    /// Remove the token-usage hook for one harness (default claude-code).
+    #[arg(
+        long,
+        value_name = "HARNESS",
+        num_args = 0..=1,
+        default_missing_value = "claude-code",
+        conflicts_with = "install_usage_hook"
+    )]
+    pub uninstall_usage_hook: Option<crate::install::UsageHookTarget>,
 
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -271,6 +282,20 @@ pub enum HookCommand {
     /// Claude Code PreToolUse hook: add the tokens spent since the last
     /// report to hird's task_update, task_complete and task_fail calls.
     ClaudeUsage,
+    /// The same, as a Codex PreToolUse hook.
+    CodexUsage,
+    /// The same, as a Gemini CLI BeforeTool hook.
+    GeminiUsage,
+}
+
+impl HookCommand {
+    fn harness(&self) -> crate::usage_hook::Harness {
+        match self {
+            HookCommand::ClaudeUsage => crate::usage_hook::Harness::ClaudeCode,
+            HookCommand::CodexUsage => crate::usage_hook::Harness::Codex,
+            HookCommand::GeminiUsage => crate::usage_hook::Harness::Gemini,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -837,7 +862,7 @@ pub fn run(cli: &Cli, out: &mut impl Write) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    if let Some(Command::Hook(HookCommand::ClaudeUsage)) = &cli.command {
+    if let Some(Command::Hook(hook)) = &cli.command {
         // Never fails the call it runs before: unreadable input, like any
         // figure the hook cannot vouch for, prints nothing.
         let mut stdin = String::new();
@@ -846,7 +871,7 @@ pub fn run(cli: &Cli, out: &mut impl Write) -> anyhow::Result<()> {
             .parent()
             .map(|dir| dir.join("usage-hook"))
             .unwrap_or_else(|| PathBuf::from("usage-hook"));
-        if let Some(reply) = crate::usage_hook::run(&stdin, &state) {
+        if let Some(reply) = crate::usage_hook::run(hook.harness(), &stdin, &state) {
             writeln!(out, "{reply}")?;
         }
         return Ok(());

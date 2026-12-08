@@ -2853,3 +2853,38 @@ fn the_usage_hook_is_installed_only_when_asked_and_comes_out_cleanly() {
     let text = std::fs::read_to_string(&settings).unwrap();
     assert!(!text.contains("claude-usage"), "{text}");
 }
+
+#[test]
+fn each_harness_gets_its_own_usage_hook_where_it_looks_for_one() {
+    let sandbox = Sandbox::new();
+    let home = sandbox.dir.path();
+
+    sandbox.run(&["--install-usage-hook", "codex"]);
+    let codex = std::fs::read_to_string(home.join(".codex/hooks.json")).unwrap();
+    assert!(codex.contains("hook codex-usage"), "{codex}");
+    assert!(codex.contains("PreToolUse"), "{codex}");
+
+    sandbox.run(&["--install-usage-hook", "gemini"]);
+    let gemini = std::fs::read_to_string(home.join(".gemini/settings.json")).unwrap();
+    assert!(gemini.contains("hook gemini-usage"), "{gemini}");
+    assert!(gemini.contains("BeforeTool"), "{gemini}");
+
+    let out = sandbox.run(&["--install-usage-hook", "opencode"]);
+    assert!(out.contains("OpenCode"), "{out}");
+    let plugin = home.join("config/opencode/plugins/hird-usage.js");
+    assert!(std::fs::read_to_string(&plugin)
+        .unwrap()
+        .contains("execute.before"));
+
+    let err = sandbox.run_failing(&["--install-usage-hook", "copilot"]);
+    assert!(err.contains("Copilot has no token-usage hook"), "{err}");
+
+    sandbox.run(&["--uninstall-usage-hook", "codex"]);
+    sandbox.run(&["--uninstall-usage-hook", "gemini"]);
+    sandbox.run(&["--uninstall-usage-hook", "opencode"]);
+    let codex = std::fs::read_to_string(home.join(".codex/hooks.json")).unwrap();
+    assert!(!codex.contains("codex-usage"), "{codex}");
+    let gemini = std::fs::read_to_string(home.join(".gemini/settings.json")).unwrap();
+    assert!(!gemini.contains("gemini-usage"), "{gemini}");
+    assert!(!plugin.exists());
+}
