@@ -740,6 +740,11 @@ impl HirdMcp {
              5. `task_complete` with a result summary, or `task_fail` with a reason. \
              Only the lease holder may do either.\n\
              \n\
+             Token usage: `task_update`, `task_complete` and `task_fail` take optional \
+             `input_tokens` and `output_tokens` — what you spent since your last report, \
+             not a running total. Pass them only when your harness gives you real figures; \
+             never estimate. Leave them off otherwise.\n\
+             \n\
              When a task turns out to be bigger than one job, `task_split` files the pieces \
              as real tasks, makes the original wait for them, and puts it back in the pool — \
              so the other agents can work the pieces in parallel while it waits. When you \

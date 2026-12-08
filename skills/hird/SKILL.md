@@ -114,6 +114,10 @@ dispatch instead.
   redoes the work — they will not see your session. Do not fix reviewed work
   inside the review.
 - Call `task_fail` only when the task itself failed.
+- If your harness tells you how many tokens you used, pass `input_tokens` and
+  `output_tokens` on `task_update`, `task_complete` or `task_fail`: what you
+  spent since your last report, not a running total. Never estimate them —
+  leave them off when you have no real figures.
 - Call `task_release` when you cannot continue but the task remains valid. If
   no agent can continue until the human decides or supplies something, include
   one precise `question`; hird will keep the task out of dispatch until the
