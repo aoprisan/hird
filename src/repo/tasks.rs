@@ -8,13 +8,21 @@ use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 
 use super::links::LinkChange;
 use super::scope::OnConflict;
-use super::{deps, new_id, questions, recusal, requirements, scope, ProjectScope};
+use super::{deps, new_id, questions, recusal, requirements, scope, tags, ProjectScope};
 use crate::error::{Error, Result};
 use crate::gate::{Finish, Gate};
 use crate::model::{
     fmt_ts, now_ts, Clearance, Conflict, EventKind, Ground, Question, Status, Task, TaskEvent,
     TaskLinks, TaskSummary, Transition,
 };
+
+/// A `group_concat` list back into its parts.
+fn split_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
 
 /// Columns selected for a full [`Task`], in the order [`row_to_task`] expects.
 const TASK_COLUMNS: &str = "id, seq, project, title, body, status, priority, \
@@ -59,6 +67,8 @@ pub struct Claim {
     pub attempts: Vec<crate::model::Attempt>,
     /// The group this task is part of — a feature, a release — if any.
     pub group: Option<String>,
+    /// The task's tags. Read-only context: they played no part in the claim.
+    pub tags: Vec<String>,
 }
 
 /// The outcome of asking the queue for whatever should be worked next.
@@ -213,6 +223,9 @@ impl<'a> Tasks<'a> {
         let now = now_ts();
         let tx = self.immediate_tx()?;
         let parent = require_holder(&tx, seq, actor)?;
+        // Pieces of tagged work are that work: a split of a `security` fix
+        // is still security work, so each piece carries the parent's tags.
+        let parent_tags = tags::for_id(&tx, &parent.id)?;
 
         let mut children = Vec::with_capacity(subtasks.len());
         for ((sub, paths), required) in subtasks.iter().zip(scopes).zip(requirements) {
@@ -225,6 +238,7 @@ impl<'a> Tasks<'a> {
                 actor,
             )?;
             requirements::set_in_tx(&tx, &child.id, &required, actor, &now_ts())?;
+            tags::set_in_tx(&tx, &child.id, &parent_tags, actor, &now_ts())?;
             if !paths.is_empty() {
                 scope::declare_in_tx(&tx, child.seq, &paths, actor, OnConflict::Report)?;
             }
@@ -351,7 +365,10 @@ impl<'a> Tasks<'a> {
             "SELECT seq, project, title, status, priority, claimed_by, lease_expires_at, updated_at,
                     COALESCE((SELECT group_concat(capability, ',') FROM
                         (SELECT capability FROM task_requirements r
-                         WHERE r.task_id = tasks.id ORDER BY capability)), '')
+                         WHERE r.task_id = tasks.id ORDER BY capability)), ''),
+                    COALESCE((SELECT group_concat(tag, ',') FROM
+                        (SELECT tag FROM task_tags g
+                         WHERE g.task_id = tasks.id ORDER BY tag)), '')
              FROM tasks WHERE {project_clause}"
         );
         if status.is_some() {
@@ -378,6 +395,7 @@ impl<'a> Tasks<'a> {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), |row| {
             let raw_requirements: String = row.get(8)?;
+            let raw_tags: String = row.get(9)?;
             Ok(TaskSummary {
                 seq: row.get(0)?,
                 project: row.get(1)?,
@@ -387,11 +405,8 @@ impl<'a> Tasks<'a> {
                 claimed_by: row.get(5)?,
                 lease_expires_at: row.get(6)?,
                 updated_at: row.get(7)?,
-                requirements: raw_requirements
-                    .split(',')
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect(),
+                requirements: split_list(&raw_requirements),
+                tags: split_list(&raw_tags),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -1379,6 +1394,7 @@ fn claim_in_tx(
     let questions = questions::history_for_id(tx, &id)?;
     let attempts = super::attempts::for_id(tx, &id)?;
     let group = super::groups::path_of_task(tx, &id)?;
+    let tags = tags::for_id(tx, &id)?;
 
     let task = fetch_task_by_seq(tx, seq)?.expect("claimed row exists");
     Ok(Claim {
@@ -1390,6 +1406,7 @@ fn claim_in_tx(
         questions,
         attempts,
         group,
+        tags,
     })
 }
 

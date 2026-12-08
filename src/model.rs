@@ -239,6 +239,8 @@ pub enum EventKind {
     Linked,
     /// The task joined, left or moved between groups (a feature, a release).
     Grouped,
+    /// The task's tags changed.
+    Tagged,
 }
 
 impl EventKind {
@@ -269,6 +271,7 @@ impl EventKind {
             EventKind::Merged => "merged",
             EventKind::Linked => "linked",
             EventKind::Grouped => "grouped",
+            EventKind::Tagged => "tagged",
         }
     }
 }
@@ -309,6 +312,7 @@ impl FromStr for EventKind {
             "merged" => Ok(EventKind::Merged),
             "linked" => Ok(EventKind::Linked),
             "grouped" => Ok(EventKind::Grouped),
+            "tagged" => Ok(EventKind::Tagged),
             other => Err(format!("unknown event kind {other:?}")),
         }
     }
@@ -357,6 +361,9 @@ pub struct TaskSummary {
     pub updated_at: String,
     /// Capabilities a claimant must advertise before this task is workable.
     pub requirements: Vec<String>,
+    /// Free-form labels, sorted. They decide nothing about dispatch.
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 /// One entry in a task's audit trail.

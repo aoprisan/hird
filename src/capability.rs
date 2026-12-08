@@ -17,15 +17,26 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
+    normalize_tokens(labels, "capability")
+}
+
+/// The token grammar capability labels and task tags share: lowercase,
+/// at most 48 characters of letters, numbers, `.`, `-` and `_`, sorted and
+/// deduplicated. `noun` names the token in refusals.
+pub(crate) fn normalize_tokens<I, S>(labels: I, noun: &str) -> Result<Vec<String>>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
     let mut normalized = BTreeSet::new();
     for raw in labels {
         let label = raw.as_ref().trim().to_ascii_lowercase();
         if label.is_empty() {
-            return Err(Error::invalid("a capability label must not be empty"));
+            return Err(Error::invalid(format!("a {noun} must not be empty")));
         }
         if label.len() > 48 {
             return Err(Error::invalid(format!(
-                "capability {label:?} is too long; keep labels to 48 characters"
+                "{noun} {label:?} is too long; keep it to 48 characters"
             )));
         }
         if !label
@@ -33,7 +44,7 @@ where
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         {
             return Err(Error::invalid(format!(
-                "capability {label:?} contains an unsupported character; use letters, numbers, '.', '-' or '_'"
+                "{noun} {label:?} contains an unsupported character; use letters, numbers, '.', '-' or '_'"
             )));
         }
         normalized.insert(label);

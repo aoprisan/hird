@@ -2888,3 +2888,154 @@ fn each_harness_gets_its_own_usage_hook_where_it_looks_for_one() {
     assert!(!gemini.contains("gemini-usage"), "{gemini}");
     assert!(!plugin.exists());
 }
+
+#[test]
+fn tasks_are_tagged_by_hand_and_listed_by_tag() {
+    let sandbox = Sandbox::new();
+    // A bad tag is refused before anything is filed.
+    let err = sandbox.run_failing(&["add", "lost", "--tag", "two words"]);
+    assert!(err.contains("tag \"two words\""), "{err}");
+    assert!(sandbox.run(&["ls"]).contains("no tasks"));
+
+    let login = sandbox.run(&["add", "harden the login", "--tag", "Security,auth"]);
+    let cache = sandbox.run(&["add", "cache the index", "--tag", "perf"]);
+    sandbox.run(&["add", "untagged chore"]);
+    let (login, cache) = (login.trim(), cache.trim());
+
+    let all = sandbox.run(&["ls"]);
+    assert!(all.contains("tags auth,security"), "{all}");
+    let security = sandbox.run(&["ls", "--tag", "security"]);
+    assert!(security.contains("harden the login"), "{security}");
+    assert!(!security.contains("cache the index"), "{security}");
+    // Several tags narrow: a task must carry every one named.
+    let both = sandbox.run(&["ls", "--tag", "security,perf"]);
+    assert!(both.contains("no tasks tagged security and perf"), "{both}");
+
+    assert_eq!(sandbox.run(&["tag", login]), "auth\nsecurity\n");
+    assert_eq!(
+        sandbox.run(&["tag", cache, "security", "--rm", "perf"]),
+        "security\n"
+    );
+    let err = sandbox.run_failing(&["tag", cache, "--rm", "perf"]);
+    assert!(err.contains("has no tag \"perf\""), "{err}");
+
+    let used = sandbox.run(&["tag"]);
+    assert!(used.contains("auth      1 task, 1 unfinished"), "{used}");
+    assert!(used.contains("security  2 tasks, 2 unfinished"), "{used}");
+
+    let show = sandbox.run(&["show", cache]);
+    assert!(show.contains("tags      security"), "{show}");
+    assert!(show.contains("tagged security; untagged perf"), "{show}");
+
+    assert_eq!(
+        sandbox.run(&["tag", login, "--clear"]),
+        format!("task {login} has no tags\n")
+    );
+}
+
+#[test]
+fn a_plan_files_tags_and_the_export_writes_them_back() {
+    let sandbox = Sandbox::new();
+    sandbox.write_file(
+        "plan.toml",
+        r#"
+plan = "hardening"
+
+[[task]]
+name = "login"
+title = "Harden the login"
+tags = ["security", "auth"]
+
+[[task]]
+name = "docs"
+title = "Document the threat model"
+needs = ["login"]
+"#,
+    );
+    sandbox.run(&["plan", "apply", "plan.toml"]);
+    assert!(sandbox
+        .run(&["ls", "--tag", "auth"])
+        .contains("Harden the login"));
+
+    let exported = sandbox.run(&["plan", "export", "--plan", "hardening"]);
+    assert!(
+        exported.contains("tags = [\n    \"auth\",\n    \"security\",\n]"),
+        "{exported}"
+    );
+    assert_eq!(exported.matches("tags =").count(), 1, "{exported}");
+}
+
+#[test]
+fn tags_can_be_searched_by_wildcard_or_by_part_of_their_name() {
+    let sandbox = Sandbox::new();
+    sandbox.run(&["add", "ship to staging", "--tag", "deploy.staging"]);
+    sandbox.run(&["add", "ship to prod", "--tag", "deploy.prod,security"]);
+    sandbox.run(&["add", "audit secrets", "--tag", "infosec"]);
+
+    let deploys = sandbox.run(&["ls", "--tag", "deploy.*"]);
+    assert!(
+        deploys.contains("ship to staging") && deploys.contains("ship to prod"),
+        "{deploys}"
+    );
+    assert!(!deploys.contains("audit secrets"), "{deploys}");
+    // Patterns narrow like tags do: every one must match.
+    let both = sandbox.run(&["ls", "--tag", "deploy.*,sec*"]);
+    assert!(
+        both.contains("ship to prod") && !both.contains("staging"),
+        "{both}"
+    );
+    let none = sandbox.run(&["ls", "--tag", "*.dev"]);
+    assert!(none.contains("no tasks tagged *.dev"), "{none}");
+
+    // A bare word finds every tag containing it.
+    let found = sandbox.run(&["tag", "--match", "sec"]);
+    assert!(
+        found.contains("infosec") && found.contains("security"),
+        "{found}"
+    );
+    assert!(!found.contains("deploy"), "{found}");
+    let prefixed = sandbox.run(&["tag", "--match", "deploy.*"]);
+    assert!(prefixed.contains("deploy.prod"), "{prefixed}");
+    assert!(!prefixed.contains("security"), "{prefixed}");
+    let missing = sandbox.run(&["tag", "--match", "gpu"]);
+    assert!(missing.contains("no tags match *gpu*"), "{missing}");
+
+    let err = sandbox.run_failing(&["ls", "--tag", "*"]);
+    assert!(err.contains("at least one letter"), "{err}");
+}
+
+#[test]
+fn the_graph_can_be_cut_to_a_tag_in_every_format() {
+    let sandbox = Sandbox::new();
+    sandbox.run(&["add", "ship to staging", "--tag", "deploy.staging"]);
+    sandbox.run(&[
+        "add",
+        "ship to prod",
+        "--tag",
+        "deploy.prod",
+        "--needs",
+        "1",
+    ]);
+    sandbox.run(&["add", "loose end"]);
+
+    let waves = sandbox.run(&["graph", "--tag", "deploy.*"]);
+    assert!(
+        waves.contains("ship to staging") && waves.contains("ship to prod"),
+        "{waves}"
+    );
+    assert!(!waves.contains("loose end"), "{waves}");
+    let mermaid = sandbox.run(&["graph", "--tag", "deploy.prod", "--mermaid"]);
+    assert!(
+        mermaid.contains("ship to prod") && !mermaid.contains("staging"),
+        "{mermaid}"
+    );
+
+    let json: serde_json::Value =
+        serde_json::from_str(&sandbox.run(&["graph", "--json", "--tag", "deploy.*"])).unwrap();
+    assert_eq!(json["tag"], "deploy.*");
+    assert_eq!(json["tasks"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        json["tasks"][0]["tags"],
+        serde_json::json!(["deploy.staging"])
+    );
+}

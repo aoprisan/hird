@@ -11,7 +11,7 @@ use rusqlite::Connection;
 use crate::error::Result;
 use crate::repo::{
     Bookmarks, Deps, Events, Footings, Memory, Plans, Questions, Recall, Recesses, Recusals,
-    Requirements, Scopes, Tasks, Verdicts, Witnessed,
+    Requirements, Scopes, Tags, Tasks, Verdicts, Witnessed,
 };
 
 /// Numbered migrations, applied in order and recorded in `meta.schema_version`.
@@ -426,7 +426,18 @@ CREATE TABLE task_group_members (
 );
 CREATE INDEX task_group_members_group ON task_group_members(group_id);
 "#,
-    // 17 — usage: the tokens each holder reports spending on a task. One row
+    // 17 — tags: free-form labels that cut across groups (`security`, `perf`).
+    //      A tag decides nothing about who works what; it is for finding and
+    //      reading work. Changes land on the trail as `tagged` events.
+    r#"
+CREATE TABLE task_tags (
+  task_id  TEXT NOT NULL REFERENCES tasks(id),
+  tag      TEXT NOT NULL,
+  PRIMARY KEY (task_id, tag)
+);
+CREATE INDEX task_tags_tag ON task_tags(tag, task_id);
+"#,
+    // 18 — usage: the tokens each holder reports spending on a task. One row
     //      per report, append-only; a task's total is the sum, never stored.
     r#"
 CREATE TABLE task_usage (
@@ -522,6 +533,11 @@ impl Db {
     /// Capabilities a worker must advertise before claiming a task.
     pub fn requirements(&self) -> Requirements<'_> {
         Requirements::new(&self.conn)
+    }
+
+    /// Free-form labels on tasks, for finding work across groups.
+    pub fn tags(&self) -> Tags<'_> {
+        Tags::new(&self.conn)
     }
 
     /// The event trail read across tasks, in the order things happened.

@@ -231,6 +231,48 @@ fn the_graph_can_be_narrowed_to_a_group_and_carries_the_rollups() {
 }
 
 #[test]
+fn the_graph_can_be_narrowed_to_a_tag_pattern_and_lists_the_tags_in_use() {
+    let sb = Sandbox::new();
+    sb.run(&["add", "Ship to staging", "--tag", "deploy.staging"]);
+    sb.run(&[
+        "add",
+        "Ship to prod",
+        "--tag",
+        "deploy.prod,security",
+        "--needs",
+        "1",
+    ]);
+    sb.run(&["add", "Loose end"]);
+    let viewer = Viewer::start(&sb);
+
+    let whole = viewer.json("/api/graph");
+    let tags: Vec<&str> = whole["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["tag"].as_str().unwrap())
+        .collect();
+    assert_eq!(tags, vec!["deploy.prod", "deploy.staging", "security"]);
+    assert_eq!(
+        whole["tasks"][1]["tags"],
+        serde_json::json!(["deploy.prod", "security"])
+    );
+
+    let cut = viewer.json("/api/graph?tag=deploy.*");
+    assert_eq!(cut["tag"], "deploy.*");
+    assert_eq!(cut["tasks"].as_array().unwrap().len(), 2);
+    assert_eq!(cut["edges"].as_array().unwrap().len(), 1);
+    assert_eq!(cut["tags"].as_array().unwrap().len(), 3);
+
+    let (status, _, body) = viewer.get("/api/graph?tag=two%20words");
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("tag"), "{body}");
+
+    let (_, _, page) = viewer.get("/");
+    assert!(page.contains("id=\"tag\""), "the page has a tag box");
+}
+
+#[test]
 fn the_feed_streams_what_happens_after_the_page_opened() {
     let sb = Sandbox::new();
     sb.run(&["add", "Already there"]);
