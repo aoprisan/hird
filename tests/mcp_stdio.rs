@@ -52,6 +52,12 @@ fn tools_list_returns_exactly_the_designed_tools() {
     assert_eq!(
         names,
         [
+            "group_add",
+            "group_list",
+            "group_move",
+            "group_put",
+            "group_remove",
+            "group_take",
             "mem_search",
             "mem_store",
             "task_claim",
@@ -1734,4 +1740,32 @@ fn task_get_has_no_links_until_some_are_set() {
     let got = session.call("task_get", json!({"seq": 1})).unwrap();
     assert!(got.get("links").is_none(), "{got}");
     session.shutdown();
+}
+
+#[test]
+fn an_agent_groups_the_work_and_the_human_sees_the_same_tree() {
+    let sandbox = Sandbox::new();
+    let seq: i64 = sandbox
+        .run(&["add", "Design the schema"])
+        .trim()
+        .parse()
+        .unwrap();
+    let mut session = McpSession::start(&sandbox, "claude-code");
+
+    session
+        .call("group_add", json!({"path": "v1.2/serde", "parents": true}))
+        .unwrap();
+    session
+        .call("group_put", json!({"path": "v1.2/serde", "seqs": [seq]}))
+        .unwrap();
+    let listed = session.call("group_list", json!({"depth": 1})).unwrap();
+    assert_eq!(listed["count"], 1);
+    assert_eq!(listed["groups"][0]["path"], "v1.2");
+    assert_eq!(listed["groups"][0]["state"], "ready");
+    session.shutdown();
+
+    // The CLI reads the same rows, and the trail names the agent that moved it.
+    let shown = sandbox.run(&["show", &seq.to_string()]);
+    assert!(shown.contains("group     v1.2/serde"), "{shown}");
+    assert!(shown.contains("joined group v1.2/serde"), "{shown}");
 }

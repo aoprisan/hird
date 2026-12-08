@@ -12,7 +12,7 @@
 //! its merge. Roles come from whoever serves the connection — `hird-server`
 //! reads them from the operator's roster — and are enforced two ways:
 //!
-//! - [`FactoryGate`] sits in front of the twelve core tools, inside the
+//! - [`FactoryGate`] sits in front of the core tools, inside the
 //!   transactions that claim and finish work.
 //! - [`Factory`] performs the moves no core tool offers — a CI report, a merge,
 //!   a human's decision — each in one `IMMEDIATE` transaction that checks the

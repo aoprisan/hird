@@ -237,6 +237,8 @@ pub enum EventKind {
     Merged,
     /// The task's branch, worktree or pull request link was set or cleared.
     Linked,
+    /// The task joined, left or moved between groups (a feature, a release).
+    Grouped,
 }
 
 impl EventKind {
@@ -266,6 +268,7 @@ impl EventKind {
             EventKind::Reported => "reported",
             EventKind::Merged => "merged",
             EventKind::Linked => "linked",
+            EventKind::Grouped => "grouped",
         }
     }
 }
@@ -305,6 +308,7 @@ impl FromStr for EventKind {
             "reported" => Ok(EventKind::Reported),
             "merged" => Ok(EventKind::Merged),
             "linked" => Ok(EventKind::Linked),
+            "grouped" => Ok(EventKind::Grouped),
             other => Err(format!("unknown event kind {other:?}")),
         }
     }
@@ -386,6 +390,43 @@ impl TaskLinks {
     /// Whether every link has been cleared.
     pub fn is_empty(&self) -> bool {
         self.branch.is_none() && self.worktree.is_none() && self.pr_url.is_none()
+    }
+}
+
+/// A named group of tasks — a release, a feature — in a tree of groups.
+///
+/// A group is not a task: it is never claimed, leased or handed out, and it
+/// has no status of its own. What state it has is read off the tasks under
+/// it. Groups are addressed by path, `v1.2/serde-migration`, scoped to one
+/// project; how many levels there are, and what each level means, is the
+/// user's call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Group {
+    #[serde(skip)]
+    pub id: String,
+    pub project: String,
+    /// The full path, root first: `v1.2/serde-migration`.
+    pub path: String,
+    /// The last segment of the path.
+    pub slug: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    /// What "done" means for this group, in prose.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub body: String,
+    pub created_by: String,
+    pub created_at: String,
+}
+
+impl Group {
+    /// The path of the group above this one, if it is not a root.
+    pub fn parent_path(&self) -> Option<&str> {
+        self.path.rsplit_once('/').map(|(parent, _)| parent)
+    }
+
+    /// How many groups stand above this one; a root is at depth 0.
+    pub fn depth(&self) -> usize {
+        self.path.matches('/').count()
     }
 }
 

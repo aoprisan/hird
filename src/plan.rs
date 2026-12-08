@@ -66,6 +66,10 @@ pub struct Plan {
     /// What this plan is called. Names the set of tasks it files, so applying
     /// the same plan twice recognizes its own work instead of duplicating it.
     pub plan: String,
+    /// The group every task in this plan is filed into, e.g. `v1.2/serde`,
+    /// unless a task names its own. Missing groups are created on apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     /// The tasks, in the order they were written.
     #[serde(default, rename = "task")]
     pub tasks: Vec<PlanTask>,
@@ -103,6 +107,16 @@ pub struct PlanTask {
     /// commit next to the code.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub review: bool,
+    /// The group this task is filed into, overriding the plan's `group`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+}
+
+impl PlanTask {
+    /// The group this task files into: its own, else the plan's.
+    pub fn group_in<'p>(&'p self, plan: &'p Plan) -> Option<&'p str> {
+        self.group.as_deref().or(plan.group.as_deref())
+    }
 }
 
 fn is_default_priority(priority: &i64) -> bool {
@@ -159,8 +173,15 @@ impl Plan {
             )));
         }
 
+        if let Some(group) = &self.group {
+            crate::repo::normalize_group_path(group)?;
+        }
         let mut seen: BTreeSet<&str> = BTreeSet::new();
         for task in &self.tasks {
+            if let Some(group) = &task.group {
+                crate::repo::normalize_group_path(group)
+                    .map_err(|e| Error::invalid(format!("task {:?}: {e}", task.name)))?;
+            }
             check_name(&task.name)?;
             if !seen.insert(task.name.as_str()) {
                 return Err(Error::invalid(format!(

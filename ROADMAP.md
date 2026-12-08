@@ -39,12 +39,14 @@ specification. This file is only about what is not built yet.
 These are the constraints the design has held through thirty-three sections,
 and a roadmap item that breaks one is a different project:
 
-- **Twelve MCP tools, six statuses.** Everything an agent is told without
-  asking rides along on calls it already makes. A feature that needs a
-  thirteenth tool needs a better design first. The factory's four tools
-  (v3.4, §33) are served only by a `hird-server` whose roster grants roles.
-  The local queue still has twelve, and the factory's stages are derived
-  from the six statuses rather than added to them.
+- **Six statuses, and a small tool surface.** Everything an agent is told
+  without asking rides along on calls it already makes. A new tool has to
+  be something an agent *does* that no existing call covers. The twelve
+  held from v1.1 to v3.5. v3.6 (§35) added six `group_*` tools, because
+  agents arranging their own work into features and releases is an action,
+  not a reading. The factory's four tools (v3.4, §33) are served only by a
+  `hird-server` whose roster grants roles, and the factory's stages are
+  derived from the six statuses rather than added to them.
 - **Pull, not push.** `task_next` is a tool an agent chooses to call. The
   dispatch hook wakes workers; nothing in hird assigns, routes or schedules.
   hird has no worker roster and chooses nobody — a hook, such as the herdr
@@ -68,8 +70,8 @@ and a roadmap item that breaks one is a different project:
 
 ## Next
 
-**Consolidation before features.** The agent surface has held at twelve
-tools; v3.3 (§32) brought the human one back into line by folding seven
+**Consolidation before features.** The agent surface held at twelve tools
+until groups (§35) added six; v3.3 (§32) brought the human one back into line by folding seven
 readings into the commands they were questions about, taking `hird --help`
 from thirty-one commands to twenty-four. The old names still answer, unlisted.
 What remains is to drop them at the next breaking release, and to hold the

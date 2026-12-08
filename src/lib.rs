@@ -43,6 +43,7 @@ pub mod model;
 pub mod plan;
 pub mod register;
 pub mod repo;
+pub mod rollup;
 pub mod tui;
 pub mod web;
 pub mod witness;

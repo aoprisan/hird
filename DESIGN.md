@@ -261,7 +261,7 @@ to the human, and one that says "no work" is not.
 
 stdio transport. Instructions string (returned from `server/discover`, and from `initialize` for clients still handshaking) must tell the model: how tasks are referenced (by `seq`), that it must claim before working, must call `task_update` at least every ~10 minutes to keep the lease, and should store assertions for durable facts it learns.
 
-### Tools (exactly these twelve — eight from v1, four from v1.1)
+### Tools (eight from v1, four from v1.1, six from v3.6)
 
 | Tool | Input | Behavior |
 |---|---|---|
@@ -277,6 +277,12 @@ stdio transport. Instructions string (returned from `server/discover`, and from 
 | `task_release` | `seq`, `reason`, `question?` **(v2.5)** | **(v1.1)** Holder-only. → `open`, clears lease; with `question`, waits for `hird answer` before becoming claimable. |
 | `mem_store` | `content`, `tags?`, `task_seq?` | Insert assertion with actor + project provenance. |
 | `mem_search` | `query`, `limit? (20)`, `all_projects?`, `include_superseded? (false)` | FTS5 `MATCH`; fall back to `LIKE` if the query fails FTS syntax. Results include id, content, tags, actor, created_at. |
+| `group_list` | `path?`, `depth?` | **(v3.6)** Every group in the project, or one subtree, rolled up (§35). |
+| `group_add` | `path`, `title?`, `body?`, `parents?` | **(v3.6)** Create a group. |
+| `group_put` | `path`, `seqs` | **(v3.6)** Put tasks in a group, moving them from another. All or nothing. |
+| `group_take` | `seqs` | **(v3.6)** Take tasks out of their group. |
+| `group_move` | `from`, `to`, `parents?` | **(v3.6)** Move or rename a group with its subtree. |
+| `group_remove` | `path` | **(v3.6)** Remove an empty group. |
 
 **(v1.1)** The server's instructions gain the swarm protocol: ask for work
 with `task_next` when no number was named, declare files with `task_scope` as
@@ -2596,3 +2602,232 @@ same way.
   trail) are there locally all the same.
 - **No CI integration.** CI is a role with a token. It reports what it ran
   and records merges, and how it learns about work is its own business.
+
+## 34. (v3.5) The group — a feature, a release, tracked at any depth
+
+A board of two hundred tasks answers "what is open" and not "how far along is
+release 1.2". A plan name was the nearest thing, and it covers only what the
+plan file filed: split pieces, reviews and tasks added by hand belong to no
+plan, and a plan cannot contain another plan. [HIERARCHY.md](HIERARCHY.md)
+compared the options. This section records the one that was built: a tree of
+named groups, with each task in at most one of them.
+
+### Migration 16
+
+```sql
+CREATE TABLE task_groups (
+  id         TEXT PRIMARY KEY,
+  project    TEXT NOT NULL,
+  parent_id  TEXT REFERENCES task_groups(id),   -- NULL: a root
+  slug       TEXT NOT NULL,
+  title      TEXT NOT NULL DEFAULT '',
+  body       TEXT NOT NULL DEFAULT '',          -- what "done" means, in prose
+  created_by TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX task_groups_path
+  ON task_groups(project, COALESCE(parent_id, ''), slug);
+
+CREATE TABLE task_group_members (
+  task_id  TEXT PRIMARY KEY REFERENCES tasks(id),   -- one group per task
+  group_id TEXT NOT NULL REFERENCES task_groups(id),
+  actor    TEXT NOT NULL,
+  at       TEXT NOT NULL
+);
+```
+
+The uniqueness rule is an expression index rather than a table `UNIQUE`,
+because SQLite treats NULLs as distinct and two roots could otherwise share a
+name. Both tables are sparse. A board that never uses groups has no rows in
+them and reads exactly as it did before.
+
+### A group is not a task
+
+This is the decision the rest follows from. A container stored as a task
+would need one of the six statuses, or a seventh one, and every reader that
+hands out work would need a filter to keep from handing it out. Those readers
+include `task_next`, the lease sweep, collision checks, recall, the herald and
+the factory's gates. A separate table is invisible to all of them by
+construction. A group has no status. Whatever state it has comes from the
+tasks under it, in the same way §11 makes *blocked* derived rather than
+stored, so a reopened task is simply no longer done and nothing has to be
+kept in step. If a feature does have a final unit of work, that is a task
+which depends on the others, and `task_split` already builds exactly that.
+
+One group per task is what makes membership a tree. A task in
+`v1.2/serde` is in `v1.2` because `serde` sits under `v1.2`, not because of a
+second membership row, so counting a subtree never counts a task twice. Labels
+that cut across the tree are a separate and smaller feature, not more parents.
+Groups are addressed by path and stored by parent id, so moving a group moves
+its whole subtree without touching any membership row. Each level is a slug,
+a letter or digit followed by letters, digits, `.`, `-` or `_`, and a path is
+at most eight levels deep. Levels carry no type. hird knows only "contains",
+and the user decides what each level means.
+
+### Inheritance
+
+Agents create work while a plan is running, and a group has to keep track of
+that work too, or the feature it describes will look finished early.
+
+- **`task_split`**: each piece joins the group of the task it was split from.
+- **Recusal (§15)**: a review joins the group of the work it reviews, so a
+  release is not done while one of its reviews is still open.
+- **Plans (§13)**: a plan file may name `group = "…"` at the top and override
+  it per task. Applying the plan creates missing groups along the path. This
+  stays within §13's rule that a plan holds nothing which is not stored task
+  state, because group membership is now stored task state. `hird plan export`
+  writes membership back out, at the top of the plan when every task shares
+  one group. Re-applying a plan does not move a task that someone has since
+  moved by hand. It reports the difference as a `group` drift, in the same way
+  it reports a changed title.
+
+### The trail
+
+Membership is current state, and each change to it also lands on the task's
+append-only trail as a `grouped` event: `joined group v1.2/serde`,
+`moved from group v1.2/serde to group v1.2/docs`, `left group v1.2/docs`, or
+`joined group v1.2/serde (with task 14)` for an inherited join. Creating a
+group is not recorded on any task's trail, because no task moved.
+
+### The human surface
+
+`hird group add|ls|put|take|mv|rm` is the only new verb, because it is the one
+that writes. `hird add --group PATH` files a task into a group, and it refuses
+a group that does not exist before it files anything. A plan creates missing
+groups because a plan names where its work goes. A typo on the command line
+creates nothing. `hird group add` refuses a missing parent unless given
+`--parents`. `hird group mv` renames a group, gives it a new parent, or
+both, and takes everything under it along. Membership rows are untouched
+because they point at the group, not at its path, but each task whose path
+changed gets a `grouped` event (`group v1.2/serde moved to v1.3/serde`), so
+the trail still records where a task was at any moment. A group cannot move
+inside itself or onto an existing path. `hird group rm` removes only an
+empty group. `hird ls --group
+PATH` lists a subtree at any depth, each listed row names its group, and
+`hird show` names the group too.
+
+### Still twelve tools, six statuses, and no effect on dispatch
+
+Nothing about claiming, readiness, priority or `task_next` reads a group.
+There is no group priority that passes down to its tasks, and no edge
+between groups. Ordering between features is ordering between their tasks,
+and dependencies already express that. The reading side planned in
+HIERARCHY.md followed in v3.6 (§35), and with it the end of "still twelve
+tools".
+
+## 35. (v3.6) The rollup — and the agents' hands on the tree
+
+§34 gave the queue groups and left them nearly silent: a group could be
+filled and listed, but not read as a whole. Agents could not see groups at
+all. This section adds both, and in doing so ends a rule that had held since
+v1.1.
+
+### Twelve tools was a rule about readings
+
+Every "still twelve tools" in this document was the same argument: what an
+agent needs to *know* rides along on calls it already makes, so a new
+reading never earns a new tool. That argument still stands, and the group
+on task results follows it. `task_list`, `task_get`, `task_claim` and
+`task_next` now carry the task's `group`, and `task_list` takes `group` to
+list one subtree.
+
+Arranging a tree is not a reading. It is something an agent *does*: making
+the feature it is about to split work into, putting the tasks it filed
+there, slipping a feature to the next release when the user says so. No
+existing call has room for that, short of an `action` argument on some
+unrelated tool. So the owner lifted the limit, and six tools were added:
+`group_list`, `group_add`, `group_put`, `group_take`, `group_move` and
+`group_remove`. The rule that replaces "twelve" is narrower and closer to the
+original reasoning: a new tool has to be an action no existing call covers.
+
+What did not change: there is still no tool that files arbitrary new work.
+Agents split what they hold, and everything else is filed by the human.
+Group tools move tasks between groups and never create them. On
+`hird-server`, the factory gate governs claims and finishes, and a group
+tool does neither, so any roster member may arrange groups. That is
+deliberate. A group decides nothing about who works what.
+
+### The rollup
+
+`src/rollup.rs` computes a group's state from every task in its subtree, on
+every read, from readings the board already makes. Nothing is stored.
+
+- **counts** by status, and **progress** as done out of the tasks still in
+  scope. A cancelled task is out of scope, not unfinished.
+- **waves to go**: `dispatch_waves` over the subtree's unfinished tasks. This
+  is the longest chain left, which says more than a percentage. Work the
+  group waits for outside itself is not counted in the waves. It is listed in
+  `waits_outside`, because an honest count cannot include another group's
+  rounds.
+- **ready**, **blocked**, **active** (with holders), and **attention**: a
+  failed task, one that awaits a human answer, or one a review sent back.
+- **state**: one word, most urgent first: `empty`, `done`, `cancelled`,
+  `needs attention`, `active`, `ready` or `blocked`.
+
+A reopened task makes its group unfinished again on the next read, with no
+event for it, because there was never anything to update.
+
+### Where it is read
+
+- `hird show <path>`: a path that names a group shows the group, as a
+  number shows a task. `./path` still reaches a file of that name, as `./42`
+  always has. The view lists the group's state, progress, prose definition of
+  done, its child groups one line each, then the tasks that need attention,
+  are active, are ready, are blocked, or are waited for outside it.
+- `hird ls --rollup`: one row per top-level group, with `--depth N` for more
+  levels and `--group` to start lower down.
+- `hird graph --group`: waves, DOT or Mermaid, cut to a subtree.
+- `group_list` over MCP returns the same rollups as JSON.
+
+The TUI board and the web viewer drawn by group, and `graph --json` cut to a
+group, are step 3; §36 builds them.
+
+## 36. (v3.7) The pictures — the board drawn by group
+
+§35 made a group readable as text. This section draws it, in the three
+places the board is already drawn, from the same snapshot and the same
+rollup. Nothing here stores anything: a picture of a group is a reading.
+
+### One lens for every snapshot
+
+`Snapshot::live` and `Snapshot::at` took a plan and a clearance as loose
+arguments. They now take a `Lens { plan, group, clearance }`. The group cut
+is applied after the plan cut and keeps the tasks in the subtree and the
+edges between them; work the subtree waits for outside itself stays named
+in `waits_for`, as it does for a plan. A group needs one project: asking for
+one over every project is an error, as `hird ls --group` already was.
+
+Every node carries its `group`. A live snapshot of one project also carries
+`groups` (path, title, depth: the whole tree, so a picture can offer it) and
+`rollups` (§35's rollups, every group in the project). A replay
+(`Snapshot::at`) carries neither: membership and rollups are present-day
+facts, and drawing them over a past board would say something that was not
+true then. `hird graph --json --group <path>` prints the cut snapshot;
+`--group` and `--plan` cannot be combined.
+
+### The web viewer
+
+The header gets a group selector beside the plan selector, indented by
+depth, and the two clear each other. `?group=` selects it in the URL, so a
+release has a link. Under the header a strip of chips shows the top-level
+groups, or the selected group and its children, each with its state and
+`done/of`. A chip selects its group; the selected one steps up a level. A
+node's tooltip names its group. The API answers `?group=` with 400 for a
+path that is malformed or names no group.
+
+### The TUI
+
+A fifth screen, **Groups**, after Graph: the tree on the left, one row per
+group with its state, a progress bar and `done/of`; the selected group's
+rollup on the right, with the same sections as `hird show <group>`.
+
+`Enter` there *focuses* the board: Queue, Swarm and Graph all narrow to
+the group's subtree, the status bar says `in <path> (Esc: all)`, and `Esc`
+on any screen lets go. Focus is a view setting, like the project filter,
+and not a filter on a single screen, because "how is v1.2 going" is a
+question about the whole board. Showing every project (`p`) clears the
+focus, since groups belong to one project, and a focused group removed
+elsewhere is let go on the next poll.
+
+The help overlay folded `?` and `q` into one row so the Groups keys fit
+the short terminal the help box is tested against.

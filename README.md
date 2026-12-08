@@ -625,6 +625,69 @@ parallel, and task 1 becomes workable again the moment they are both done.
 
 Pass `sequential: true` when the pieces genuinely have to happen in order.
 
+### Features and releases: groups
+
+A plan, a split and a dozen hand-filed tasks can all be part of one feature,
+and several features can make up one release. Groups track that while the
+agents keep working the tasks as before:
+
+```sh
+hird group add v1.2 --title "Release 1.2"
+hird group add v1.2/serde --title "Port config to serde"
+hird add "Design the schema" --group v1.2/serde
+hird group put v1.2/serde 14 15      # tasks already on the board
+hird group mv v1.2/serde v1.3/serde  # slip a feature to the next release
+
+hird group ls                        # the tree, with how much is in each
+hird ls --group v1.2                 # everything in the release, any depth
+hird ls --group v1.2/serde           # just the feature
+```
+
+```
+$ hird group ls
+v1.2  Release 1.2  (3 tasks, 0 here)
+  docs  (1 task)
+  serde  Port config to serde  (2 tasks)
+```
+
+A group is not a task. Nothing claims it and it has no status: it is a
+name for a set of tasks, and whatever state it has comes from them. So
+dispatch, dependencies and the status machine are untouched. A task is in at
+most one group. You decide how many levels there are and what each one means.
+
+Work that agents file partway through stays in the group without anyone
+filing it there. The pieces of a `task_split` join the group of the task
+they came from. A review filed for a task joins that task's group, so a
+release does not look finished while one of its reviews is still open. A plan
+file can name the group its tasks go into, with `group = "v1.2/serde"` at the
+top or per task, and applying it creates any group that is missing. Moving a
+task between groups lands on its history, like every other change. The
+design is in [HIERARCHY.md](HIERARCHY.md).
+
+Reading a group rolls up everything under it. The rollup is worked out from
+the tasks each time, and nothing is stored:
+
+```
+$ hird ls --rollup --depth 2
+v1.2     ready            0/3 done (0%)  2 waves to go  — Release 1.2
+  docs   blocked          0/1 done (0%)  1 wave to go
+  serde  ready            0/2 done (0%)  2 waves to go  — Port config to serde
+```
+
+`hird show v1.2` gives the whole picture for one group: its state, its
+progress, how many rounds of work are left, its feature groups one line
+each, and which tasks need attention, are being worked, are ready, or are
+blocked. Use `./v1.2` to show a file with that name instead. `hird graph
+--group v1.2` draws the subtree's waves, and `--json` with it gives the cut
+board as one object. The TUI has a Groups screen that focuses the whole board
+on one group, and `hird web` has a group selector with the rollup as chips.
+
+Agents see the same tree. Every task they list, read or claim carries its
+`group`, and `task_list` takes `group` to list one subtree. The `group_*`
+tools let an agent read the rollup and arrange the tree itself: create a
+feature, put its work there, or move it to the next release when you say
+so.
+
 ## What actually happened
 
 Everything above is what an agent *said*. A task's status is its holder's claim
@@ -1232,7 +1295,7 @@ hird dep rm  <seq> --needs <seq>,…
 hird plan apply <file> [--dry-run] [--project <path>]
 hird plan lint <file> [--project <path>]
 hird plan export [--plan <name>] [--name <name>] [--all] [--project <path>]
-hird graph [--all-projects] [--plan <name>] [--dot | --mermaid | --json]
+hird graph [--all-projects] [--plan <name> | --group <path>] [--dot | --mermaid | --json]
 hird scope <seq> [--path <glob>]… [--clear]
 hird require <seq> [--capability <name>]… [--clear]
 hird agents [--record [--by harness|person]] [--all-projects]
@@ -1265,7 +1328,7 @@ declared — and say plainly when the answer is "nothing".
 hird tui
 ```
 
-Four screens, `Tab` between them (`Shift-Tab` goes back). The board polls every
+Five screens, `Tab` between them (`Shift-Tab` goes back). The board polls every
 500 ms, so claims from other harnesses appear as they happen.
 
 The **Swarm** screen is the one to watch while several agents are running: every
@@ -1312,6 +1375,18 @@ moving under them.
 | `j` `k` | move within a wave |
 | `h` `l` | previous / next wave |
 | `Enter` | open the selected task |
+
+| Key | Groups |
+|---|---|
+| `j` `k` | move through the tree |
+| `Enter` | focus the whole board on that group |
+| `Esc` | let go of the focus (on any screen) |
+
+The **Groups** screen is the tree of [groups](#features-and-releases-groups):
+each with its state, a progress bar and how many tasks are done, and on the
+right the selected group's rollup, as `hird show <group>` prints it. `Enter`
+focuses the board on that group: the queue, swarm and graph screens show
+only its subtree until `Esc`.
 
 The **Graph** screen is the plan laid out the way the queue will run it: one
 column per dispatch wave, with the finished work live tasks still build on in
@@ -1439,7 +1514,8 @@ ground on the left, and on each node its holder, lease countdown, what it
 waits for and what it requires. Nodes light up as harnesses claim them, and
 the trail streams underneath as it lands. Click a node and the panel beside
 the graph answers `hird show` and `hird show --why` for it. Narrow the picture to
-one plan from the header, and drag the **replay** slider to see the board as
+one plan or one group from the header (a group also shows its progress and
+its child groups as chips), and drag the **replay** slider to see the board as
 it stood at any moment since the trail began — the same fold `hird ls --at`
 prints, drawn.
 
@@ -1459,6 +1535,7 @@ The picture is drawn from data you can have as well:
 ```sh
 hird graph --json            # nodes, edges, waves, holders, plan names — one object
 hird graph --plan serde-migration --mermaid
+hird graph --group v1.2 --json  # one release, with its rollup
 ```
 
 `--json` is what the page is served, and what anything else that wants to
@@ -1466,7 +1543,9 @@ draw the board should read: every unfinished task with its wave, every
 finished one that live work still builds on, `waits_for` and `feeds` on each,
 the plan and node name it was filed under, and the recess if one stands.
 `--plan <name>` narrows any rendering — waves, DOT, Mermaid or JSON — to the
-tasks one plan filed and the dependencies between them.
+tasks one plan filed and the dependencies between them. `--group <path>`
+does the same for a group's subtree. A live snapshot of one project also
+carries the group tree and every group's rollup.
 
 ## Two people, one queue
 
@@ -1659,7 +1738,7 @@ harness = "ci"
 roles = ["ci"]
 ```
 
-Roles come from the roster and nowhere else. The twelve tools obey them inside
+Roles come from the roster and nowhere else. The core tools obey them inside
 the same transaction that claims or finishes:
 
 - A builder's token cannot take a review.
@@ -1668,7 +1747,7 @@ the same transaction that claims or finishes:
 - Every completion files a review, even though the server never sees the
   working tree.
 
-Four more tools appear beside the twelve, on this server only:
+Four more tools appear beside the core ones, on this server only:
 
 | Tool | Who | What |
 |---|---|---|
@@ -1802,8 +1881,10 @@ more room.
 
 ## MCP tools
 
-Twelve, and no more. A factory roster on `hird-server` adds four of its own,
-on that server only: see [the factory](#the-factory-roles-on-the-central-queue).
+Twelve that work the queue and remember, and six that arrange it into
+[groups](#features-and-releases-groups). A factory roster on `hird-server`
+adds four of its own, on that server only: see
+[the factory](#the-factory-roles-on-the-central-queue).
 
 | Tool | Purpose |
 |---|---|
@@ -1819,6 +1900,12 @@ on that server only: see [the factory](#the-factory-roles-on-the-central-queue).
 | `task_release` | Hand the task back unfinished; with `question`, park it until `hird answer`. Holder only. |
 | `mem_store` | Record one durable fact — or, said again word for word, confirm one. |
 | `mem_search` | Find facts recorded earlier, by anyone, each marked with whether its code has moved since. |
+| `group_list` | How far each group of tasks — a release, its features — has got: progress, who holds what, what is ready, what needs attention. |
+| `group_add` | Create a group, e.g. `v1.2` or `v1.2/serde`. A group is tracked, never claimed. |
+| `group_put` | Put tasks into a group, moving any that were in another. All or nothing. |
+| `group_take` | Take tasks out of whatever group they are in. |
+| `group_move` | Move or rename a group, with every group and task under it. |
+| `group_remove` | Remove an empty group. |
 
 Results are compact JSON. Failures come back as `isError` text rather than
 protocol errors, so a model can relay them to you as-is instead of reporting

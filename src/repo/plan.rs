@@ -46,8 +46,8 @@ pub struct Placed {
 pub struct Drift {
     pub name: String,
     pub seq: i64,
-    /// Which part differs: `"title"`, `"body"`, `"priority"` or
-    /// `"requirements"`.
+    /// Which part differs: `"title"`, `"body"`, `"priority"`,
+    /// `"requirements"` or `"group"`.
     pub field: &'static str,
 }
 
@@ -111,6 +111,17 @@ impl<'a> Plans<'a> {
                     let field = drifted_field(&existing, task).or_else(|| {
                         (existing_requirements != planned_requirements).then_some("requirements")
                     });
+                    // Membership is not rewritten either: the task may have
+                    // been moved by hand since, and the queue's answer stands.
+                    let planned_group = task
+                        .group_in(plan)
+                        .map(super::groups::normalize_path)
+                        .transpose()?;
+                    let current_group = super::groups::path_of_task(&tx, &existing.id)?;
+                    let field = field.or_else(|| {
+                        (planned_group.is_some() && current_group != planned_group)
+                            .then_some("group")
+                    });
                     if let Some(field) = field {
                         applied.drifted.push(Drift {
                             name: task.name.clone(),
@@ -143,6 +154,10 @@ impl<'a> Plans<'a> {
                         EventKind::Note,
                         &format!("filed from plan {:?} as {:?}", plan.plan, task.name),
                     )?;
+                    if let Some(group) = task.group_in(plan) {
+                        let group_id = super::groups::ensure_in_tx(&tx, project, group, actor)?;
+                        super::groups::join_in_tx(&tx, &created.id, &group_id, actor, &now, None)?;
+                    }
                     applied.created.push(Placed {
                         name: task.name.clone(),
                         seq: created.seq,
@@ -364,6 +379,78 @@ mod tests {
     const PROJECT: &str = "/tmp/project";
     const ACTOR: &str = "cli";
     const TTL: Duration = Duration::from_secs(900);
+
+    #[test]
+    fn a_plan_files_its_tasks_into_groups_it_creates() {
+        let db = Db::open_in_memory().unwrap();
+        let parsed = plan::parse(
+            r#"
+plan = "serde"
+group = "v1.2/serde"
+
+[[task]]
+name = "schema"
+title = "Design the schema"
+
+[[task]]
+name = "docs"
+title = "Document it"
+group = "v1.2/docs"
+"#,
+        )
+        .unwrap();
+        let applied = db.plans().apply(PROJECT, &parsed, ACTOR).unwrap();
+        let seq = |name: &str| applied.created.iter().find(|p| p.name == name).unwrap().seq;
+        assert_eq!(
+            db.groups().of_task(seq("schema")).unwrap().as_deref(),
+            Some("v1.2/serde")
+        );
+        assert_eq!(
+            db.groups().of_task(seq("docs")).unwrap().as_deref(),
+            Some("v1.2/docs")
+        );
+        assert_eq!(db.groups().tasks_under(PROJECT, "v1.2").unwrap().len(), 2);
+
+        // Re-applying changes nothing; a task moved by hand since keeps the
+        // queue's group, and the difference is reported, not reconciled.
+        db.groups()
+            .put(PROJECT, "v1.2/docs", &[seq("schema")], ACTOR)
+            .unwrap();
+        let again = db.plans().apply(PROJECT, &parsed, ACTOR).unwrap();
+        assert!(again.is_empty());
+        assert_eq!(
+            again
+                .drifted
+                .iter()
+                .map(|d| (d.name.as_str(), d.field))
+                .collect::<Vec<_>>(),
+            vec![("schema", "group")]
+        );
+        assert_eq!(
+            db.groups().of_task(seq("schema")).unwrap().as_deref(),
+            Some("v1.2/docs")
+        );
+    }
+
+    #[test]
+    fn a_plan_with_a_bad_group_path_is_refused_before_filing() {
+        let err = plan::parse(
+            r#"
+plan = "p"
+
+[[task]]
+name = "a"
+title = "A"
+group = "v1//x"
+"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains(r#"task "a""#), "{err}");
+        assert!(plan::parse(
+            "plan = \"p\"\ngroup = \"-x\"\n[[task]]\nname = \"a\"\ntitle = \"A\"\n"
+        )
+        .is_err());
+    }
 
     const SAMPLE: &str = r#"
 plan = "serde-migration"

@@ -25,7 +25,9 @@ use crate::identity::{self, Axis, ACTOR_CLI};
 use crate::model::{Footprint, Standing, Status, TaskSummary};
 use crate::plan;
 use crate::register::{self, Registration};
-use crate::repo::{dispatch_waves, Called, MemoryQuery, NewAssertion, OnConflict, ProjectScope};
+use crate::repo::{
+    dispatch_waves, Called, MemoryQuery, NewAssertion, OnConflict, Placement, ProjectScope,
+};
 use crate::witness;
 
 /// Coordinate AI coding agents across harnesses through a shared work queue
@@ -187,6 +189,10 @@ pub enum Command {
     /// File a whole dependency graph from a plan file, or read it first.
     #[command(subcommand)]
     Plan(PlanCommand),
+    /// Group tasks into a tree — a release, the features in it — to track the
+    /// whole at whatever level you choose. Agents still work the tasks.
+    #[command(subcommand)]
+    Group(GroupCommand),
     /// Print the queue as dispatch waves: what can be worked now, and what
     /// each later wave is waiting for.
     Graph(GraphArgs),
@@ -407,6 +413,10 @@ pub struct AddArgs {
     /// them.
     #[arg(long)]
     pub review: bool,
+    /// The group to file it in, e.g. v1.2/serde-migration. The group must
+    /// exist: `hird group add` makes one.
+    #[arg(long, value_name = "PATH")]
+    pub group: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -468,6 +478,52 @@ pub enum PlanCommand {
         #[arg(long, value_name = "PATH")]
         project: Option<PathBuf>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GroupCommand {
+    /// Create a group. A path names where it sits: `v1.2` is a root,
+    /// `v1.2/serde-migration` sits under it.
+    Add {
+        /// The group's path, e.g. v1.2 or v1.2/serde-migration.
+        path: String,
+        /// What to call it on the board.
+        #[arg(long, default_value = "")]
+        title: String,
+        /// What "done" means for this group, in prose.
+        #[arg(long, default_value = "")]
+        body: String,
+        /// Create any missing level above it too, like `mkdir -p`.
+        #[arg(long)]
+        parents: bool,
+    },
+    /// List this project's groups as a tree, with how many tasks each holds.
+    Ls,
+    /// Put tasks into a group, moving any that were in another.
+    Put {
+        /// The group to put them in.
+        path: String,
+        /// The tasks. All of them move, or none do.
+        #[arg(required = true)]
+        seqs: Vec<i64>,
+    },
+    /// Take tasks out of whatever group they are in.
+    Take {
+        #[arg(required = true)]
+        seqs: Vec<i64>,
+    },
+    /// Move or rename a group, with every group and task under it.
+    Mv {
+        /// Where the group is now.
+        from: String,
+        /// Where it should be: a new name, a new parent, or both.
+        to: String,
+        /// Create any missing level above the destination, like `mkdir -p`.
+        #[arg(long)]
+        parents: bool,
+    },
+    /// Remove an empty group.
+    Rm { path: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -629,6 +685,9 @@ pub struct GraphArgs {
     /// Only the tasks one plan filed, and the dependencies between them.
     #[arg(long, value_name = "NAME")]
     pub plan: Option<String>,
+    /// Only the tasks in this group or any group under it, e.g. v1.2.
+    #[arg(long, value_name = "PATH", conflicts_with = "plan")]
+    pub group: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -658,6 +717,18 @@ pub struct LsArgs {
     /// List tasks from every project.
     #[arg(long)]
     pub all_projects: bool,
+    /// Only tasks in this group or any group under it, e.g. v1.2.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["at", "all_projects"])]
+    pub group: Option<String>,
+    /// One row per group instead of per task: progress, rounds of work left,
+    /// and what needs attention. Top-level groups only, unless --depth says
+    /// more; with --group, that group and the levels below it.
+    #[arg(long, conflicts_with_all = ["at", "all_projects", "status"])]
+    pub rollup: bool,
+    /// How many levels of groups --rollup shows: 1 is the top level, 2 adds
+    /// the level under it, and so on.
+    #[arg(long, value_name = "N", requires = "rollup", value_parser = clap::value_parser!(u64).range(1..))]
+    pub depth: Option<u64>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -785,6 +856,7 @@ pub fn run(cli: &Cli, out: &mut impl Write) -> anyhow::Result<()> {
             all_projects,
             ..
         }) => replay(&db, &scope_of(&project, &config, *all_projects), when, out),
+        Command::Ls(args) if args.rollup => ls_rollup(&db, &project, &config, args, out),
         Command::Ls(args) => {
             // The listing now says whether each task has changed anything, and
             // a stale answer to that is worse than none: a task that has been
@@ -798,6 +870,13 @@ pub fn run(cli: &Cli, out: &mut impl Write) -> anyhow::Result<()> {
                     anyhow::bail!(
                         "--why, --recall and --brief ask about a task; {path:?} is not a task number"
                     );
+                }
+                // A path that names a group is the group, the way a number is
+                // a task; `./v1.2` still reaches a file of that name.
+                if !path.starts_with("./") {
+                    if let Ok(Some(group)) = db.groups().get(&project, path) {
+                        return group_show(&db, &project, &config, &group.path, out);
+                    }
                 }
                 look(&db, &config, &project);
                 blame(&db, &config, &project, path, out)
@@ -909,17 +988,32 @@ pub fn run(cli: &Cli, out: &mut impl Write) -> anyhow::Result<()> {
         Command::Mem(cmd) => mem(&db, &project, &config, cmd, out),
         Command::Dep(cmd) => dep(&db, &config, herald.as_ref(), cmd, out),
         Command::Plan(cmd) => plan_cmd(&db, &project, &config, herald.as_ref(), cmd, out),
+        Command::Group(cmd) => group_cmd(&db, &project, cmd, out),
         Command::Graph(args) => {
             let scope = scope_of(&project, &config, args.scope.all_projects);
             let plan = args.plan.as_deref();
             if args.json {
-                let snapshot = crate::graph::Snapshot::live(&db, &scope, plan)?;
+                let lens = crate::graph::Lens {
+                    plan,
+                    group: args.group.as_deref(),
+                    clearance: config.clearance(),
+                };
+                let snapshot = crate::graph::Snapshot::live(&db, &scope, &lens)?;
                 writeln!(out, "{}", serde_json::to_string_pretty(&snapshot)?)?;
                 Ok(())
-            } else if args.dot || args.mermaid {
-                graph_render(&db, &scope, plan, args.mermaid, out)
             } else {
-                graph(&db, &scope, plan, out)
+                if args.group.is_some() && scope.is_all() {
+                    anyhow::bail!("--group names a group in this project; drop --all-projects");
+                }
+                let only = match &args.group {
+                    Some(path) => Some(db.groups().tasks_under(&project, path)?),
+                    None => None,
+                };
+                if args.dot || args.mermaid {
+                    graph_render(&db, &scope, plan, only.as_ref(), args.mermaid, out)
+                } else {
+                    graph(&db, &scope, plan, only.as_ref(), out)
+                }
             }
         }
         Command::Blame { path } => {
@@ -1256,9 +1350,18 @@ fn add(db: &Db, project: &str, args: &AddArgs, out: &mut impl Write) -> anyhow::
         Some(explicit) => identity::canonical_project(explicit),
         None => project.to_string(),
     };
+    // The group is checked before anything is filed: a typo in it is a
+    // mistake about where the work goes, not a detail to fix up afterwards.
+    let group = match &args.group {
+        Some(path) => Some(db.groups().require(&project, path)?.path),
+        None => None,
+    };
     let task = db
         .tasks()
         .create(&project, &args.title, &body, args.priority, ACTOR_CLI)?;
+    if let Some(path) = &group {
+        db.groups().put(&project, path, &[task.seq], ACTOR_CLI)?;
+    }
     // Dependencies and scope go on after creation, so a bad `--needs` leaves a
     // real task behind rather than losing the title the human just typed.
     for needed in &args.needs {
@@ -1277,6 +1380,300 @@ fn add(db: &Db, project: &str, args: &AddArgs, out: &mut impl Write) -> anyhow::
     }
     writeln!(out, "{}", task.seq)?;
     Ok(task.seq)
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 {
+        ""
+    } else {
+        "s"
+    }
+}
+
+/// `hird ls --rollup`: one row per group.
+fn ls_rollup(
+    db: &Db,
+    project: &str,
+    config: &Config,
+    args: &LsArgs,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    let path = match &args.group {
+        Some(p) => Some(db.groups().require(project, p)?.path),
+        None => None,
+    };
+    let all = crate::rollup::rollups(db, project, config.clearance())?;
+    let depth = Some(args.depth.unwrap_or(1) as usize);
+    let rows = crate::rollup::select(all, path.as_deref(), depth);
+    if rows.is_empty() {
+        writeln!(
+            out,
+            "no groups in this project; `hird group add v1.2` makes one"
+        )?;
+        return Ok(());
+    }
+    let base = rows.iter().map(|r| r.depth).min().unwrap_or(0);
+    let labels: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            let level = r.depth - base;
+            let name = if level == 0 {
+                r.path.as_str()
+            } else {
+                r.path.rsplit('/').next().unwrap_or(&r.path)
+            };
+            format!("{}{name}", "  ".repeat(level))
+        })
+        .collect();
+    let width = labels.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+    for (label, row) in labels.iter().zip(&rows) {
+        writeln!(out, "{}", rollup_line(label, width, row))?;
+    }
+    Ok(())
+}
+
+/// One `hird ls --rollup` row. Extracted so its layout can be tested.
+fn rollup_line(label: &str, width: usize, row: &crate::rollup::Rollup) -> String {
+    let mut line = format!(
+        "{label:<width$}  {state:<15}  {progress}",
+        state = row.state.as_str(),
+        progress = row.progress(),
+    );
+    if row.waves_to_go > 0 {
+        line.push_str(&format!(
+            "  {} wave{} to go",
+            row.waves_to_go,
+            plural(row.waves_to_go)
+        ));
+    }
+    if !row.active.is_empty() {
+        line.push_str(&format!("  {} active", row.active.len()));
+    }
+    if !row.attention.is_empty() {
+        let n = row.attention.len();
+        line.push_str(&format!(
+            "  {n} need{} attention",
+            if n == 1 { "s" } else { "" }
+        ));
+    }
+    if !row.title.is_empty() {
+        line.push_str(&format!("  — {}", fmt::truncate(&row.title, 40)));
+    }
+    line
+}
+
+/// `hird show <group>`: the group, rolled up.
+fn group_show(
+    db: &Db,
+    project: &str,
+    config: &Config,
+    path: &str,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    let all = crate::rollup::rollups(db, project, config.clearance())?;
+    let Some(group) = all.iter().find(|r| r.path == path).cloned() else {
+        anyhow::bail!("no group {path} in this project");
+    };
+    let titles: BTreeMap<i64, String> = db
+        .tasks()
+        .list(&ProjectScope::Only(project.to_string()), None)?
+        .into_iter()
+        .map(|t| (t.seq, t.title))
+        .collect();
+    let named = |seq: &i64| {
+        format!(
+            "#{seq} {}",
+            titles
+                .get(seq)
+                .map(|t| fmt::truncate(t, 48))
+                .unwrap_or_default()
+        )
+    };
+
+    match group.title.as_str() {
+        "" => writeln!(out, "{}", group.path)?,
+        title => writeln!(out, "{}  {title}", group.path)?,
+    }
+    writeln!(out, "state     {}", group.state.as_str())?;
+    let mut progress = group.progress();
+    if group.waves_to_go > 0 {
+        progress.push_str(&format!(
+            ", {} wave{} to go",
+            group.waves_to_go,
+            plural(group.waves_to_go)
+        ));
+    }
+    writeln!(out, "progress  {progress}")?;
+    let c = group.counts;
+    let counted: Vec<String> = [
+        (c.open, "open"),
+        (c.claimed, "claimed"),
+        (c.in_progress, "in progress"),
+        (c.done, "done"),
+        (c.failed, "failed"),
+        (c.cancelled, "cancelled"),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, what)| format!("{n} {what}"))
+    .collect();
+    if !counted.is_empty() {
+        writeln!(out, "tasks     {}", counted.join(" · "))?;
+    }
+    if !group.body.is_empty() {
+        writeln!(out, "done when {}", group.body.trim())?;
+    }
+
+    let prefix = format!("{path}/");
+    let children: Vec<&crate::rollup::Rollup> = all
+        .iter()
+        .filter(|r| r.depth == group.depth + 1 && r.path.starts_with(&prefix))
+        .collect();
+    if !children.is_empty() {
+        writeln!(out)?;
+        writeln!(out, "groups")?;
+        let width = children
+            .iter()
+            .map(|r| r.path.len() - prefix.len())
+            .max()
+            .unwrap_or(0);
+        for child in children {
+            writeln!(
+                out,
+                "  {}",
+                rollup_line(&child.path[prefix.len()..], width, child)
+            )?;
+        }
+    }
+    let sections: [(&str, Vec<String>); 5] = [
+        (
+            "needs attention",
+            group
+                .attention
+                .iter()
+                .map(|a| format!("{}  {}", named(&a.seq), a.why))
+                .collect(),
+        ),
+        (
+            "active",
+            group
+                .active
+                .iter()
+                .map(|h| format!("{}  [{}]", named(&h.seq), h.holder))
+                .collect(),
+        ),
+        ("ready", group.ready.iter().map(named).collect()),
+        ("blocked", group.blocked.iter().map(named).collect()),
+        (
+            "waits on work outside the group",
+            group.waits_outside.iter().map(named).collect(),
+        ),
+    ];
+    for (name, lines) in sections {
+        if lines.is_empty() {
+            continue;
+        }
+        writeln!(out)?;
+        writeln!(out, "{name}")?;
+        for line in lines {
+            writeln!(out, "  {line}")?;
+        }
+    }
+    writeln!(out)?;
+    if group.total == 0 {
+        writeln!(
+            out,
+            "no tasks yet; `hird add … --group {path}` files one here"
+        )?;
+    } else {
+        writeln!(
+            out,
+            "`hird ls --group {path}` lists all {} task{}",
+            group.total,
+            plural(group.total)
+        )?;
+    }
+    Ok(())
+}
+
+fn group_cmd(
+    db: &Db,
+    project: &str,
+    cmd: &GroupCommand,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    match cmd {
+        GroupCommand::Add {
+            path,
+            title,
+            body,
+            parents,
+        } => {
+            let group = db
+                .groups()
+                .add(project, path, title, body, ACTOR_CLI, *parents)?;
+            writeln!(out, "group {} created", group.path)?;
+        }
+        GroupCommand::Ls => {
+            let groups = db.groups().list(project)?;
+            if groups.is_empty() {
+                writeln!(
+                    out,
+                    "no groups in this project; `hird group add v1.2` makes one"
+                )?;
+            }
+            for summary in groups {
+                let group = &summary.group;
+                let indent = "  ".repeat(group.depth());
+                let mut line = format!("{indent}{}", group.slug);
+                if !group.title.is_empty() {
+                    line.push_str(&format!("  {}", group.title));
+                }
+                let counted = if summary.total == summary.direct {
+                    format!("{} task{}", summary.total, plural(summary.total))
+                } else {
+                    format!(
+                        "{} task{}, {} here",
+                        summary.total,
+                        plural(summary.total),
+                        summary.direct
+                    )
+                };
+                writeln!(out, "{line}  ({counted})")?;
+            }
+        }
+        GroupCommand::Put { path, seqs } => {
+            for (seq, placement) in db.groups().put(project, path, seqs, ACTOR_CLI)? {
+                match placement {
+                    Placement::Joined => writeln!(out, "task {seq} is now in {path}")?,
+                    Placement::Moved { from } => {
+                        writeln!(out, "task {seq} moved from {from} to {path}")?
+                    }
+                    Placement::Already => writeln!(out, "task {seq} was already in {path}")?,
+                }
+            }
+        }
+        GroupCommand::Take { seqs } => {
+            let left = db.groups().take(seqs, ACTOR_CLI)?;
+            for seq in seqs {
+                match left.iter().find(|(s, _)| s == seq) {
+                    Some((_, from)) => writeln!(out, "task {seq} left {from}")?,
+                    None => writeln!(out, "task {seq} was in no group")?,
+                }
+            }
+        }
+        GroupCommand::Mv { from, to, parents } => {
+            let group = db
+                .groups()
+                .move_to(project, from, to, ACTOR_CLI, *parents)?;
+            writeln!(out, "group {from} is now {}", group.path)?;
+        }
+        GroupCommand::Rm { path } => {
+            db.groups().remove(project, path)?;
+            writeln!(out, "group {path} removed")?;
+        }
+    }
+    Ok(())
 }
 
 fn dep(
@@ -1676,8 +2073,17 @@ fn plan_export(
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| "board".to_string())
         });
+    // Groups go on each task, and are hoisted to the plan's own `group` when
+    // every exported task shares one — the shape a person would have written.
+    let membership = db.groups().membership(&scope)?;
+    let groups: Vec<Option<&String>> = tasks.iter().map(|t| membership.get(&t.seq)).collect();
+    let shared = match groups.first() {
+        Some(Some(first)) if groups.iter().all(|g| *g == Some(*first)) => Some((*first).clone()),
+        _ => None,
+    };
     let mut exported = plan::Plan {
         plan: plan_name,
+        group: shared.clone(),
         tasks: Vec::new(),
     };
     for summary in &tasks {
@@ -1691,6 +2097,10 @@ fn plan_export(
             requires: db.requirements().for_task(task.seq)?,
             needs: needs.remove(&task.seq).unwrap_or_default(),
             review: task.review,
+            group: match shared {
+                Some(_) => None,
+                None => membership.get(&task.seq).cloned(),
+            },
         });
     }
     let toml = exported.to_toml();
@@ -1750,10 +2160,11 @@ fn graph_render(
     db: &Db,
     scope: &ProjectScope,
     plan: Option<&str>,
+    only: Option<&std::collections::BTreeSet<i64>>,
     mermaid: bool,
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
-    let (tasks, edges) = graph_inputs(db, scope, plan)?;
+    let (tasks, edges) = graph_inputs(db, scope, plan, only)?;
     let waves = dispatch_waves(&tasks, &edges);
     let by_seq: BTreeMap<i64, &TaskSummary> = tasks.iter().map(|t| (t.seq, t)).collect();
     let pending: std::collections::BTreeSet<i64> = waves.iter().flatten().copied().collect();
@@ -2058,6 +2469,9 @@ fn handoff(db: &Db, config: &Config, seq: i64, out: &mut impl Write) -> anyhow::
     }
     if task.priority != 0 {
         facts.push(format!("**priority** {}", task.priority));
+    }
+    if let Some(path) = db.groups().of_task(seq)? {
+        facts.push(format!("**group** {path}"));
     }
     let requires = db.requirements().for_task(seq)?;
     if !requires.is_empty() {
@@ -2502,9 +2916,18 @@ type GraphInputs = (Vec<TaskSummary>, Vec<(i64, i64)>);
 /// waits for work outside the plan reads as workable here; `--json` keeps the
 /// queue's own waves, since it exists for readers that want the truth rather
 /// than the picture.
-fn graph_inputs(db: &Db, scope: &ProjectScope, plan: Option<&str>) -> anyhow::Result<GraphInputs> {
+fn graph_inputs(
+    db: &Db,
+    scope: &ProjectScope,
+    plan: Option<&str>,
+    only: Option<&std::collections::BTreeSet<i64>>,
+) -> anyhow::Result<GraphInputs> {
     let mut tasks = db.tasks().list(scope, None)?;
     let mut edges = db.deps().edges(scope)?;
+    if let Some(members) = only {
+        tasks.retain(|t| members.contains(&t.seq));
+        edges.retain(|(t, on)| members.contains(t) && members.contains(on));
+    }
     if let Some(name) = plan {
         let members: std::collections::BTreeSet<i64> = tasks
             .iter()
@@ -2534,9 +2957,10 @@ fn graph(
     db: &Db,
     scope: &ProjectScope,
     plan: Option<&str>,
+    only: Option<&std::collections::BTreeSet<i64>>,
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
-    let (tasks, edges) = graph_inputs(db, scope, plan)?;
+    let (tasks, edges) = graph_inputs(db, scope, plan, only)?;
     let waves = dispatch_waves(&tasks, &edges);
     let questions = db.questions().unanswered_map(scope)?;
     // "Workable now" is not true while a recess stands, and this is the view
@@ -2703,7 +3127,12 @@ fn ls(
         None => None,
     };
     let scope = ProjectScope::resolve(project, config.all_projects(Some(args.all_projects)));
-    let tasks = db.tasks().list(&scope, status)?;
+    let mut tasks = db.tasks().list(&scope, status)?;
+    if let Some(path) = &args.group {
+        let under = db.groups().tasks_under(project, path)?;
+        tasks.retain(|t| under.contains(&t.seq));
+    }
+    let membership = db.groups().membership(&scope)?;
 
     // The recess leads the listing, because every row below it is a row
     // nobody is being handed. Only in the single-project view: a recess is
@@ -2714,7 +3143,10 @@ fn ls(
         }
     }
     if tasks.is_empty() {
-        writeln!(out, "no tasks")?;
+        match &args.group {
+            Some(path) => writeln!(out, "no tasks in group {path}")?,
+            None => writeln!(out, "no tasks")?,
+        }
         return Ok(());
     }
     let unmet = db.deps().unmet_map(&scope, config.clearance())?;
@@ -2732,19 +3164,19 @@ fn ls(
         let blocked = unmet.get(&task.seq).map(Vec::as_slice).unwrap_or(&[]);
         let question = questions.get(&task.seq).map(|q| q.question.as_str());
         let footprint = footprints.get(&task.seq).copied().unwrap_or_default();
-        writeln!(
-            out,
-            "{}",
-            ls_line(
-                task,
-                width,
-                scope.is_all(),
-                now,
-                blocked,
-                question,
-                footprint,
-            )
-        )?;
+        let mut line = ls_line(
+            task,
+            width,
+            scope.is_all(),
+            now,
+            blocked,
+            question,
+            footprint,
+        );
+        if let Some(path) = membership.get(&task.seq) {
+            line.push_str(&format!("  in {path}"));
+        }
+        writeln!(out, "{line}")?;
     }
     Ok(())
 }
@@ -2993,6 +3425,9 @@ pub(crate) fn show(db: &Db, seq: i64, config: &Config, out: &mut impl Write) -> 
         writeln!(out, "held by   {holder}{lease}")?;
     }
     writeln!(out, "created   {}", fmt::age_phrase(&task.created_at, now))?;
+    if let Some(path) = db.groups().of_task(seq)? {
+        writeln!(out, "group     {path}")?;
+    }
     if let Some(links) = db.links().for_task(seq)? {
         write_links(out, &links)?;
     }

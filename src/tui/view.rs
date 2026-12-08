@@ -29,6 +29,7 @@ pub fn render(frame: &mut Frame, app: &App, now: DateTime<Utc>) {
         Screen::Memory => render_memory(frame, body, app, now),
         Screen::Swarm => render_swarm(frame, body, app, now),
         Screen::Graph => render_graph(frame, body, app, now),
+        Screen::Groups => render_groups(frame, body, app),
     }
     render_status_bar(frame, status, app, now);
 
@@ -67,9 +68,215 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
         tab("Memory", app.screen == Screen::Memory),
         tab("Swarm", app.screen == Screen::Swarm),
         tab("Graph", app.screen == Screen::Graph),
+        tab("Groups", app.screen == Screen::Groups),
         Span::styled("  Tab switches · ? help · q quit", theme::dim_style()),
     ]);
     frame.render_widget(Paragraph::new(line), area);
+}
+
+// ---------------------------------------------------------------------- groups
+
+fn render_groups(frame: &mut Frame, area: Rect, app: &App) {
+    let [left, right] =
+        Layout::horizontal([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)]).areas(area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(theme::focus_style())
+        .title(Span::styled(
+            format!(" Groups ({}) ", app.rollups.len()),
+            theme::focus_style(),
+        ));
+    if app.rollups.is_empty() {
+        let hint = if app.all_projects {
+            "groups belong to one project; press p to show this one"
+        } else {
+            "no groups yet — hird group add v1.2 makes one, and agents can with group_add"
+        };
+        frame.render_widget(
+            Paragraph::new(hint)
+                .style(theme::dim_style())
+                .wrap(Wrap { trim: true })
+                .block(block),
+            area,
+        );
+        return;
+    }
+
+    let width = left.width.saturating_sub(4) as usize;
+    let items: Vec<ListItem> = app
+        .rollups
+        .iter()
+        .map(|r| ListItem::new(group_row(r, width, app.group_focus.as_deref())))
+        .collect();
+    let mut state = ListState::default();
+    state.select(Some(app.group_selected.min(app.rollups.len() - 1)));
+    frame.render_stateful_widget(
+        List::new(items)
+            .block(block)
+            .highlight_style(theme::selection_style()),
+        left,
+        &mut state,
+    );
+    if let Some(rollup) = app.selected_rollup() {
+        render_group_detail(frame, right, app, rollup);
+    }
+}
+
+/// The style a group's one-word state wears: the colour of the task status
+/// it most resembles, so the tree reads like the board.
+fn group_state_style(state: crate::rollup::GroupState) -> Style {
+    use crate::rollup::GroupState;
+    match state {
+        GroupState::Done => Style::default().fg(theme::status_color(Status::Done)),
+        GroupState::NeedsAttention => Style::default().fg(theme::status_color(Status::Failed)),
+        GroupState::Active => Style::default().fg(theme::status_color(Status::InProgress)),
+        GroupState::Ready => Style::default().fg(theme::status_color(Status::Open)),
+        GroupState::Blocked => theme::blocked_style(),
+        GroupState::Empty | GroupState::Cancelled => theme::dim_style(),
+    }
+}
+
+/// A text progress bar `width` cells wide.
+fn progress_bar(percent: Option<u8>, width: usize) -> String {
+    let filled = percent.map(|p| p as usize * width / 100).unwrap_or(0);
+    format!("{}{}", "█".repeat(filled), "░".repeat(width - filled))
+}
+
+/// One row of the tree: indented name, state, a bar and the count.
+fn group_row(r: &crate::rollup::Rollup, width: usize, focus: Option<&str>) -> Line<'static> {
+    let name = if r.depth == 0 {
+        r.path.clone()
+    } else {
+        r.path.rsplit('/').next().unwrap_or(&r.path).to_string()
+    };
+    let label = format!("{}{name}", "  ".repeat(r.depth));
+    let count = if r.of > 0 {
+        format!(" {}/{}", r.done, r.of)
+    } else {
+        String::new()
+    };
+    let state = r.state.as_str();
+    // Name, state and count are kept; the bar takes what width is left.
+    let fixed = label.chars().count() + 2 + state.len() + 1 + count.len() + 2;
+    let bar = width.saturating_sub(fixed).min(16);
+    let mut spans = vec![
+        Span::styled(
+            // `truncate` trims, so the indent goes on after it.
+            format!(
+                "{}{}",
+                "  ".repeat(r.depth),
+                fmt::truncate(&name, width.saturating_sub(4 + 2 * r.depth))
+            ),
+            if focus == Some(r.path.as_str()) {
+                theme::focus_style()
+            } else {
+                Style::default()
+            },
+        ),
+        Span::raw("  "),
+        Span::styled(state.to_string(), group_state_style(r.state)),
+        Span::raw(" "),
+    ];
+    if bar >= 4 {
+        spans.push(Span::styled(
+            progress_bar(r.percent, bar),
+            Style::default().fg(theme::status_color(Status::Done)),
+        ));
+    }
+    spans.push(Span::styled(count, theme::dim_style()));
+    Line::from(spans)
+}
+
+fn render_group_detail(frame: &mut Frame, area: Rect, app: &App, r: &crate::rollup::Rollup) {
+    let named = |seq: &i64| match app.titles.get(seq) {
+        Some(title) => format!("#{seq} {}", fmt::truncate(title, 40)),
+        None => format!("#{seq}"),
+    };
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if !r.title.is_empty() {
+        lines.push(Line::from(Span::styled(
+            r.title.clone(),
+            theme::focus_style(),
+        )));
+    }
+    lines.push(Line::from(vec![
+        Span::styled("state     ", theme::dim_style()),
+        Span::styled(r.state.as_str().to_string(), group_state_style(r.state)),
+    ]));
+    let mut progress = r.progress();
+    if r.waves_to_go > 0 {
+        progress.push_str(&format!(
+            ", {} wave{} to go",
+            r.waves_to_go,
+            if r.waves_to_go == 1 { "" } else { "s" }
+        ));
+    }
+    lines.push(Line::from(vec![
+        Span::styled("progress  ", theme::dim_style()),
+        Span::raw(progress),
+    ]));
+    if !r.body.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled("done when ", theme::dim_style()),
+            Span::raw(r.body.trim().to_string()),
+        ]));
+    }
+    let mut section = |title: &str, rows: Vec<String>, style: Style| {
+        if rows.is_empty() {
+            return;
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(title.to_string(), style)));
+        for row in rows {
+            lines.push(Line::from(format!("  {row}")));
+        }
+    };
+    section(
+        "needs attention",
+        r.attention
+            .iter()
+            .map(|a| format!("{}  {}", named(&a.seq), a.why))
+            .collect(),
+        Style::default().fg(theme::status_color(Status::Failed)),
+    );
+    section(
+        "active",
+        r.active
+            .iter()
+            .map(|h| format!("{}  [{}]", named(&h.seq), h.holder))
+            .collect(),
+        Style::default().fg(theme::status_color(Status::InProgress)),
+    );
+    section(
+        "ready",
+        r.ready.iter().map(named).collect(),
+        Style::default().fg(theme::status_color(Status::Open)),
+    );
+    section(
+        "blocked",
+        r.blocked.iter().map(named).collect(),
+        theme::blocked_style(),
+    );
+    section(
+        "waits on work outside",
+        r.waits_outside.iter().map(named).collect(),
+        theme::dim_style(),
+    );
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Enter focuses the board on this group",
+        theme::dim_style(),
+    )));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(theme::dim_style())
+        .title(Span::styled(format!(" {} ", r.path), theme::focus_style()));
+    frame.render_widget(
+        Paragraph::new(Text::from(lines))
+            .wrap(Wrap { trim: false })
+            .block(block),
+        area,
+    );
 }
 
 // ----------------------------------------------------------------- queue board
@@ -833,6 +1040,14 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App, now: DateTime<Utc
         ),
         Span::styled(format!("{scope}  "), Style::default().cyan()),
     ];
+    // A focused board shows a fraction of the work, and every count after
+    // this is that fraction's — so the bar says which, first.
+    if let Some(path) = &app.group_focus {
+        spans.push(Span::styled(
+            format!("in {path} (Esc: all)  "),
+            theme::focus_style(),
+        ));
+    }
     spans.extend(counts);
     spans.push(Span::styled(
         format!("· {ready} ready  "),
@@ -898,8 +1113,7 @@ fn render_help(frame: &mut Frame, app: &App) {
         ("Tab", "next screen (Shift-Tab for the previous one)"),
         ("p", "toggle project filter (current / all)"),
         ("/", "filter or search"),
-        ("?", "this help"),
-        ("q", "quit"),
+        ("? / q", "this help / quit"),
     ];
     let queue: &[(&str, &str)] = &[
         ("j / k", "move down / up"),
@@ -921,9 +1135,10 @@ fn render_help(frame: &mut Frame, app: &App) {
     // list of agents and the graph's columns of waves are both walked with
     // j/k, and the graph adds h/l to step between waves.
     let swarm: &[(&str, &str)] = &[
-        ("j / k", "move between agents, or within a wave"),
+        ("j / k", "move between agents, within a wave, or groups"),
         ("h / l", "previous / next wave (Graph)"),
-        ("Enter", "open the task under the cursor"),
+        ("Enter", "open the task; on Groups, focus the board on it"),
+        ("Esc", "let go of a focused group (on any screen)"),
     ];
 
     let mut lines = Vec::new();
@@ -949,7 +1164,7 @@ fn render_help(frame: &mut Frame, app: &App) {
     section("Anywhere", common, &mut lines);
     section("Queue board", queue, &mut lines);
     section("Memory browser", memory, &mut lines);
-    section("Swarm · Graph", swarm, &mut lines);
+    section("Swarm · Graph · Groups", swarm, &mut lines);
     // No separator before the note: it is dim and reads as a footer already,
     // and the row it would cost is a row the box does not have on a short
     // terminal.
@@ -1472,6 +1687,57 @@ mod tests {
         );
         app.refresh(db).unwrap();
         app
+    }
+
+    #[test]
+    fn the_groups_screen_draws_the_tree_and_the_selected_rollup() {
+        let db = Db::open_in_memory().unwrap();
+        db.groups()
+            .add(
+                PROJECT,
+                "v1.2",
+                "Release 1.2",
+                "changelog written",
+                "cli",
+                false,
+            )
+            .unwrap();
+        db.groups()
+            .add(PROJECT, "v1.2/serde", "", "", "cli", false)
+            .unwrap();
+        let seq = db
+            .tasks()
+            .create(PROJECT, "Port the loader", "", 0, "cli")
+            .unwrap()
+            .seq;
+        db.groups()
+            .put(PROJECT, "v1.2/serde", &[seq], "cli")
+            .unwrap();
+        let mut app = app_with(&db);
+        app.screen = Screen::Groups;
+        let out = screen(&app);
+        assert!(out.contains("Groups (2)"), "{out}");
+        assert!(out.contains("v1.2  ready"), "{out}");
+        assert!(out.contains("  serde  ready"), "{out}");
+        assert!(out.contains("Release 1.2"), "{out}");
+        assert!(
+            out.contains("progress  0/1 done (0%), 1 wave to go"),
+            "{out}"
+        );
+        assert!(out.contains("done when changelog written"), "{out}");
+        assert!(out.contains("#1 Port the loader"), "{out}");
+
+        app.group_focus = Some("v1.2".into());
+        let out = screen(&app);
+        assert!(out.contains("in v1.2 (Esc: all)"), "{out}");
+    }
+
+    #[test]
+    fn the_groups_screen_says_how_to_start_when_there_are_none() {
+        let db = Db::open_in_memory().unwrap();
+        let mut app = app_with(&db);
+        app.screen = Screen::Groups;
+        assert!(screen(&app).contains("hird group add v1.2"));
     }
 
     #[test]

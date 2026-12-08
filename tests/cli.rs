@@ -2660,3 +2660,171 @@ fn link_refuses_a_bad_value_and_a_call_that_names_nothing() {
     assert!(err.contains('9'), "{err}");
     assert!(!sandbox.run(&["show", "1"]).contains("branch "));
 }
+
+#[test]
+fn tasks_are_grouped_into_a_tree_and_listed_at_the_level_asked_for() {
+    let sandbox = Sandbox::new();
+    sandbox.run(&["group", "add", "v1.2", "--title", "Release 1.2"]);
+    let err = sandbox.run_failing(&["group", "add", "v1.2/serde/deep"]);
+    assert!(err.contains("--parents"), "{err}");
+    sandbox.run(&["group", "add", "v1.2/serde", "--title", "Port to serde"]);
+    sandbox.run(&["group", "add", "v1.2/docs"]);
+
+    // An unknown group is refused before anything is filed.
+    let err = sandbox.run_failing(&["add", "lost", "--group", "v1.2/serd"]);
+    assert!(err.contains("no group v1.2/serd"), "{err}");
+    assert!(err.contains("v1.2/serde"), "{err}");
+    assert!(sandbox.run(&["ls"]).contains("no tasks"));
+
+    let schema = sandbox.run(&["add", "schema", "--group", "v1.2/serde"]);
+    let loader = sandbox.run(&["add", "loader", "--group", "v1.2/serde"]);
+    sandbox.run(&["add", "readme", "--group", "v1.2/docs"]);
+    sandbox.run(&["add", "unrelated"]);
+    let (schema, loader) = (schema.trim(), loader.trim());
+
+    let all = sandbox.run(&["ls"]);
+    assert!(all.contains("schema") && all.contains("unrelated"), "{all}");
+    assert!(all.contains("in v1.2/serde"), "{all}");
+
+    // A release lists every task under it, at any depth; a feature only its own.
+    let release = sandbox.run(&["ls", "--group", "v1.2"]);
+    assert!(
+        release.contains("readme") && release.contains("loader"),
+        "{release}"
+    );
+    assert!(!release.contains("unrelated"), "{release}");
+    let feature = sandbox.run(&["ls", "--group", "v1.2/serde"]);
+    assert!(
+        feature.contains("schema") && !feature.contains("readme"),
+        "{feature}"
+    );
+
+    let tree = sandbox.run(&["group", "ls"]);
+    assert!(
+        tree.contains("v1.2  Release 1.2  (3 tasks, 0 here)"),
+        "{tree}"
+    );
+    assert!(tree.contains("  serde  Port to serde  (2 tasks)"), "{tree}");
+
+    let show = sandbox.run(&["show", schema]);
+    assert!(show.contains("group     v1.2/serde"), "{show}");
+
+    let moved = sandbox.run(&["group", "put", "v1.2/docs", loader]);
+    assert!(
+        moved.contains("moved from v1.2/serde to v1.2/docs"),
+        "{moved}"
+    );
+    let left = sandbox.run(&["group", "take", schema]);
+    assert!(left.contains("left v1.2/serde"), "{left}");
+    let events = sandbox.run(&["show", schema]);
+    assert!(events.contains("joined group v1.2/serde"), "{events}");
+    assert!(events.contains("left group v1.2/serde"), "{events}");
+
+    // A group moves with what is in it.
+    let moved = sandbox.run(&["group", "mv", "v1.2/docs", "v1.3/docs", "--parents"]);
+    assert!(
+        moved.contains("group v1.2/docs is now v1.3/docs"),
+        "{moved}"
+    );
+    let show = sandbox.run(&["show", loader]);
+    assert!(show.contains("group     v1.3/docs"), "{show}");
+    assert!(
+        show.contains("group v1.2/docs moved to v1.3/docs"),
+        "{show}"
+    );
+    assert!(sandbox.run(&["ls", "--group", "v1.3"]).contains("loader"));
+
+    // Only an empty group can go.
+    assert!(sandbox
+        .run_failing(&["group", "rm", "v1.2"])
+        .contains("not empty"));
+    sandbox.run(&["group", "rm", "v1.2/serde"]);
+    assert!(sandbox
+        .run_failing(&["ls", "--group", "v1.2/serde"])
+        .contains("no group v1.2/serde"));
+}
+
+#[test]
+fn a_plan_names_its_group_and_the_export_writes_it_back() {
+    let sandbox = Sandbox::new();
+    sandbox.write_file(
+        "plan.toml",
+        r#"
+plan = "serde"
+group = "v1.2/serde"
+
+[[task]]
+name = "schema"
+title = "Design the schema"
+
+[[task]]
+name = "loader"
+title = "Port the loader"
+needs = ["schema"]
+"#,
+    );
+    sandbox.run(&["plan", "apply", "plan.toml"]);
+    let tree = sandbox.run(&["group", "ls"]);
+    assert!(tree.contains("v1.2  (2 tasks, 0 here)"), "{tree}");
+
+    let exported = sandbox.run(&["plan", "export", "--plan", "serde"]);
+    assert!(exported.contains("group = \"v1.2/serde\""), "{exported}");
+    // Hoisted to the plan, so it appears once rather than on every task.
+    assert_eq!(exported.matches("group =").count(), 1, "{exported}");
+}
+
+#[test]
+fn a_release_is_tracked_at_the_level_asked_for() {
+    let sandbox = Sandbox::new();
+    sandbox.run(&[
+        "group",
+        "add",
+        "v1.2",
+        "--title",
+        "Release 1.2",
+        "--body",
+        "changelog written",
+    ]);
+    sandbox.run(&["group", "add", "v1.2/serde"]);
+    sandbox.run(&["group", "add", "v1.2/docs"]);
+    let schema = sandbox.run(&["add", "schema", "--group", "v1.2/serde"]);
+    let schema = schema.trim();
+    sandbox.run(&["add", "loader", "--group", "v1.2/serde", "--needs", schema]);
+    sandbox.run(&["add", "readme", "--group", "v1.2/docs"]);
+
+    let top = sandbox.run(&["ls", "--rollup"]);
+    assert!(top.contains("v1.2  ready"), "{top}");
+    assert!(top.contains("0/3 done (0%)  2 waves to go"), "{top}");
+    assert!(!top.contains("serde"), "the top level only: {top}");
+
+    let deeper = sandbox.run(&["ls", "--rollup", "--depth", "2"]);
+    assert!(deeper.contains("  serde"), "{deeper}");
+    assert!(deeper.contains("  docs"), "{deeper}");
+
+    let feature = sandbox.run(&["ls", "--rollup", "--group", "v1.2/serde"]);
+    assert!(feature.starts_with("v1.2/serde"), "{feature}");
+
+    let shown = sandbox.run(&["show", "v1.2"]);
+    assert!(
+        shown.contains("progress  0/3 done (0%), 2 waves to go"),
+        "{shown}"
+    );
+    assert!(shown.contains("done when changelog written"), "{shown}");
+    assert!(shown.contains("\nready\n"), "{shown}");
+    assert!(shown.contains("\nblocked\n  #2 loader"), "{shown}");
+
+    // A file named like a group is still reachable.
+    sandbox.write_file("v1.2", "not a group\n");
+    let file = sandbox.run(&["show", "./v1.2"]);
+    assert!(!file.contains("progress"), "{file}");
+
+    let graph = sandbox.run(&["graph", "--group", "v1.2/serde"]);
+    assert!(
+        graph.contains("schema") && !graph.contains("readme"),
+        "{graph}"
+    );
+
+    assert!(sandbox
+        .run_failing(&["ls", "--depth", "2"])
+        .contains("--rollup"));
+}

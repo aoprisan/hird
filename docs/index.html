@@ -1715,7 +1715,7 @@ hird dep rm  &lt;seq&gt; --needs &lt;seq&gt;,…
 hird plan apply &lt;file&gt; [--dry-run] [--project &lt;path&gt;]
 hird plan lint &lt;file&gt; [--project &lt;path&gt;]
 hird plan export [--plan &lt;name&gt;] [--name &lt;name&gt;] [--all] [--project &lt;path&gt;]
-hird graph [--all-projects] [--plan &lt;name&gt;] [--dot | --mermaid | --json]
+hird graph [--all-projects] [--plan &lt;name&gt; | --group &lt;path&gt;] [--dot | --mermaid | --json]
 hird scope &lt;seq&gt; [--path &lt;glob&gt;]… [--clear]
 hird require &lt;seq&gt; [--capability &lt;name&gt;]… [--clear]
 hird agents [--record [--by harness|person]] [--all-projects]
@@ -1748,7 +1748,7 @@ hird db-path</code></pre>
     <tr><td><code>recess</code> / <code>resume</code></td><td>Stand this project's queue down and lift it again — <a href="#recess">the recess</a>. While it stands nothing is handed out and the dispatch hook is quiet; work already claimed continues. Resuming announces everything that waited.</td></tr>
     <tr><td><code>dep</code></td><td>Add or remove "must wait for" edges after the fact.</td></tr>
     <tr><td><code>plan</code></td><td>File a whole graph from a <a href="#plan-files">plan file</a>, in one transaction. <code>--dry-run</code> reads it out — waves, overlaps and all — and writes nothing. <code>lint</code> reads the same file for the trouble it can carry while still filing cleanly: unordered tasks on the same files, tasks the collision radar cannot see, reviews that will never be filed or that nobody present could claim. <code>export</code> is the round trip: the board written back out as the TOML <code>apply</code> reads, unfinished tasks by default and everything with <code>--all</code>, tasks keeping the names their plan gave them.</td></tr>
-    <tr><td><code>graph</code></td><td>The plan as dispatch waves: workable now, and what each later wave waits for. <code>--dot</code> and <code>--mermaid</code> draw it; <code>--json</code> is the board as one object, for anything that draws it; <code>--plan</code> narrows any of them to one plan's tasks.</td></tr>
+    <tr><td><code>graph</code></td><td>The plan as dispatch waves: workable now, and what each later wave waits for. <code>--dot</code> and <code>--mermaid</code> draw it; <code>--json</code> is the board as one object, for anything that draws it; <code>--plan</code> narrows any of them to one plan's tasks, <code>--group</code> to one group's subtree.</td></tr>
     <tr><td><code>scope</code></td><td>Show or set the files a task is expected to touch. Warns about overlaps.</td></tr>
     <tr><td><code>require</code></td><td>Show or set the <a href="#capabilities">capabilities</a> a task's worker must have. Supplying any replaces the set; <code>--clear</code> empties it, which a review only needing its diff sometimes wants.</td></tr>
     <tr><td><code>agents</code></td><td>Who is working what, what has moved under each of them, and a <code>!!</code> line wherever two agents are in the same files. <code>--record</code> reads each harness's track record under <a href="#verdict">review</a> instead: work upheld, work sent back, first-pass rate, and the verdicts it has handed out.</td></tr>
@@ -1780,7 +1780,7 @@ hird db-path</code></pre>
 <pre><code><span class="k">hird</span> tui</code></pre>
 
 <p>
-  Four screens, <kbd>Tab</kbd> between them (<kbd>Shift-Tab</kbd> goes back).
+  Five screens, <kbd>Tab</kbd> between them (<kbd>Shift-Tab</kbd> goes back).
   The board polls every 500&nbsp;ms, so claims from other harnesses appear as
   they happen.
 </p>
@@ -1844,6 +1844,15 @@ hird db-path</code></pre>
 <tr><td><kbd>Enter</kbd></td><td>open the selected task</td></tr>
 </tbody></table></div>
 </div>
+
+<div class="card">
+<h4>Groups</h4>
+<div class="table-wrap"><table><tbody>
+<tr><td><kbd>j</kbd> <kbd>k</kbd></td><td>move through the tree</td></tr>
+<tr><td><kbd>Enter</kbd></td><td>focus the whole board on that group</td></tr>
+<tr><td><kbd>Esc</kbd></td><td>let go of the focus (on any screen)</td></tr>
+</tbody></table></div>
+</div>
 </div>
 
 <p>
@@ -1853,6 +1862,13 @@ hird db-path</code></pre>
   what it feeds, and selecting one lights up its neighbours. Edges are said
   rather than drawn — a terminal is a poor medium for a dozen crossing arrows,
   which is what <a href="#web"><code>hird web</code></a> is for.
+</p>
+
+<p>
+  The <strong>Groups</strong> screen is the tree of groups, each with its
+  state and progress, and the selected group's rollup beside it.
+  <kbd>Enter</kbd> focuses the queue, swarm and graph screens on that group
+  until <kbd>Esc</kbd>.
 </p>
 
 <p>
@@ -1963,13 +1979,15 @@ hird web: http://127.0.0.1:7473/</code></pre>
   name it was filed under, and the recess if one stands — and <code>hird
   graph --plan &lt;name&gt;</code> narrows any rendering, waves, DOT, Mermaid
   or JSON, to the tasks one plan filed and the dependencies between them.
+  <code>--group &lt;path&gt;</code> does the same for a group's subtree, and
+  the page has a group selector that shows the rollup as chips.
 </p>
 </section>
 
 <section id="mcp">
 <h2>MCP tools</h2>
 
-<p>Twelve, and no more.</p>
+<p>Twelve that work the queue and remember, and six that arrange it into groups &mdash; a release, the features in it.</p>
 
 <div class="table-wrap">
 <table>
@@ -1987,6 +2005,12 @@ hird web: http://127.0.0.1:7473/</code></pre>
     <tr><td><code>task_release</code></td><td>Hand the task back unfinished; with <code>question</code>, park it until <code>hird answer</code>. Holder only.</td></tr>
     <tr><td><code>mem_store</code></td><td>Record one durable fact — or, said again word for word, confirm one.</td></tr>
     <tr><td><code>mem_search</code></td><td>Find facts recorded earlier, by anyone, each marked with whether its code has moved since.</td></tr>
+    <tr><td><code>group_list</code></td><td>How far each group of tasks &mdash; a release, its features &mdash; has got: progress, who holds what, what is ready, what needs attention.</td></tr>
+    <tr><td><code>group_add</code></td><td>Create a group, e.g. <code>v1.2</code> or <code>v1.2/serde</code>. A group is tracked, never claimed.</td></tr>
+    <tr><td><code>group_put</code></td><td>Put tasks into a group, moving any that were in another.</td></tr>
+    <tr><td><code>group_take</code></td><td>Take tasks out of whatever group they are in.</td></tr>
+    <tr><td><code>group_move</code></td><td>Move or rename a group, with everything under it.</td></tr>
+    <tr><td><code>group_remove</code></td><td>Remove an empty group.</td></tr>
   </tbody>
 </table>
 </div>
