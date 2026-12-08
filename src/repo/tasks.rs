@@ -57,6 +57,8 @@ pub struct Claim {
     /// judge said. Handed over so the claimant starts where the last attempt
     /// was stopped.
     pub attempts: Vec<crate::model::Attempt>,
+    /// The group this task is part of — a feature, a release — if any.
+    pub group: Option<String>,
 }
 
 /// The outcome of asking the queue for whatever should be worked next.
@@ -1376,6 +1378,7 @@ fn claim_in_tx(
     let ground = deps::ground_for(tx, &id)?;
     let questions = questions::history_for_id(tx, &id)?;
     let attempts = super::attempts::for_id(tx, &id)?;
+    let group = super::groups::path_of_task(tx, &id)?;
 
     let task = fetch_task_by_seq(tx, seq)?.expect("claimed row exists");
     Ok(Claim {
@@ -1386,6 +1389,7 @@ fn claim_in_tx(
         ground,
         questions,
         attempts,
+        group,
     })
 }
 

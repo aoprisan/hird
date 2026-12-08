@@ -48,6 +48,22 @@ agents and a human may be using it at the same time.
 5. Use `mem_search` before repeating investigation. Use `mem_store` for durable,
    factual findings that will help another session; link them to `task_seq`.
 
+## Features and releases
+
+Tasks can sit in a tree of groups named by path, such as `v1.2/serde` (the
+serde feature in release 1.2). A task's `group` field says which one.
+
+- When the user asks how a feature or release is going, call `group_list`
+  with its `path`. Report its `state`, its progress, and anything under
+  `attention`. Do not count the tasks yourself.
+- `task_list` with `group` lists one subtree.
+- When you file or split work that belongs to a feature, keep it there.
+  Split pieces and reviews inherit their task's group automatically. Use
+  `group_put` for anything else.
+- Arrange groups (`group_add`, `group_move`, `group_remove`) when the user
+  asks, or when the plan you were given names them. A group is for tracking
+  only: you claim and finish tasks, never groups.
+
 ## Summoned by the queue
 
 - If a prompt tells you a hird task is ready or claimable (it may name

@@ -1,6 +1,6 @@
-//! The factory's tools, served beside the twelve.
+//! The factory's tools, served beside the core ones.
 //!
-//! Core `hird mcp` serves exactly twelve tools and keeps them. A factory needs
+//! Core `hird mcp` serves its own fixed set of tools and keeps them. A factory needs
 //! four more that no local agent has a use for — CI reporting, a merge, a
 //! human's decision, the board — so they live here, in the binary that has a
 //! roster to say who may call them. [`FactoryMcp`] wraps a connection's

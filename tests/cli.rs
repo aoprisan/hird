@@ -2772,3 +2772,59 @@ needs = ["schema"]
     // Hoisted to the plan, so it appears once rather than on every task.
     assert_eq!(exported.matches("group =").count(), 1, "{exported}");
 }
+
+#[test]
+fn a_release_is_tracked_at_the_level_asked_for() {
+    let sandbox = Sandbox::new();
+    sandbox.run(&[
+        "group",
+        "add",
+        "v1.2",
+        "--title",
+        "Release 1.2",
+        "--body",
+        "changelog written",
+    ]);
+    sandbox.run(&["group", "add", "v1.2/serde"]);
+    sandbox.run(&["group", "add", "v1.2/docs"]);
+    let schema = sandbox.run(&["add", "schema", "--group", "v1.2/serde"]);
+    let schema = schema.trim();
+    sandbox.run(&["add", "loader", "--group", "v1.2/serde", "--needs", schema]);
+    sandbox.run(&["add", "readme", "--group", "v1.2/docs"]);
+
+    let top = sandbox.run(&["ls", "--rollup"]);
+    assert!(top.contains("v1.2  ready"), "{top}");
+    assert!(top.contains("0/3 done (0%)  2 waves to go"), "{top}");
+    assert!(!top.contains("serde"), "the top level only: {top}");
+
+    let deeper = sandbox.run(&["ls", "--rollup", "--depth", "2"]);
+    assert!(deeper.contains("  serde"), "{deeper}");
+    assert!(deeper.contains("  docs"), "{deeper}");
+
+    let feature = sandbox.run(&["ls", "--rollup", "--group", "v1.2/serde"]);
+    assert!(feature.starts_with("v1.2/serde"), "{feature}");
+
+    let shown = sandbox.run(&["show", "v1.2"]);
+    assert!(
+        shown.contains("progress  0/3 done (0%), 2 waves to go"),
+        "{shown}"
+    );
+    assert!(shown.contains("done when changelog written"), "{shown}");
+    assert!(shown.contains("\nready\n"), "{shown}");
+    assert!(shown.contains("\nblocked\n  #2 loader"), "{shown}");
+
+    // A file named like a group is still reachable.
+    sandbox.write_file("v1.2", "not a group\n");
+    let file = sandbox.run(&["show", "./v1.2"]);
+    assert!(!file.contains("progress"), "{file}");
+
+    let graph = sandbox.run(&["graph", "--group", "v1.2/serde"]);
+    assert!(
+        graph.contains("schema") && !graph.contains("readme"),
+        "{graph}"
+    );
+
+    assert!(sandbox
+        .run_failing(&["ls", "--depth", "2"])
+        .contains("--rollup"));
+}

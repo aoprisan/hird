@@ -1969,7 +1969,7 @@ hird web: http://127.0.0.1:7473/</code></pre>
 <section id="mcp">
 <h2>MCP tools</h2>
 
-<p>Twelve, and no more.</p>
+<p>Twelve that work the queue and remember, and six that arrange it into groups &mdash; a release, the features in it.</p>
 
 <div class="table-wrap">
 <table>
@@ -1987,6 +1987,12 @@ hird web: http://127.0.0.1:7473/</code></pre>
     <tr><td><code>task_release</code></td><td>Hand the task back unfinished; with <code>question</code>, park it until <code>hird answer</code>. Holder only.</td></tr>
     <tr><td><code>mem_store</code></td><td>Record one durable fact — or, said again word for word, confirm one.</td></tr>
     <tr><td><code>mem_search</code></td><td>Find facts recorded earlier, by anyone, each marked with whether its code has moved since.</td></tr>
+    <tr><td><code>group_list</code></td><td>How far each group of tasks &mdash; a release, its features &mdash; has got: progress, who holds what, what is ready, what needs attention.</td></tr>
+    <tr><td><code>group_add</code></td><td>Create a group, e.g. <code>v1.2</code> or <code>v1.2/serde</code>. A group is tracked, never claimed.</td></tr>
+    <tr><td><code>group_put</code></td><td>Put tasks into a group, moving any that were in another.</td></tr>
+    <tr><td><code>group_take</code></td><td>Take tasks out of whatever group they are in.</td></tr>
+    <tr><td><code>group_move</code></td><td>Move or rename a group, with everything under it.</td></tr>
+    <tr><td><code>group_remove</code></td><td>Remove an empty group.</td></tr>
   </tbody>
 </table>
 </div>

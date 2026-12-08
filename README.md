@@ -664,6 +664,28 @@ top or per task, and applying it creates any group that is missing. Moving a
 task between groups lands on its history, like every other change. The
 design is in [HIERARCHY.md](HIERARCHY.md).
 
+Reading a group rolls up everything under it. The rollup is worked out from
+the tasks each time, and nothing is stored:
+
+```
+$ hird ls --rollup --depth 2
+v1.2     ready            0/3 done (0%)  2 waves to go  — Release 1.2
+  docs   blocked          0/1 done (0%)  1 wave to go
+  serde  ready            0/2 done (0%)  2 waves to go  — Port config to serde
+```
+
+`hird show v1.2` gives the whole picture for one group: its state, its
+progress, how many rounds of work are left, its feature groups one line
+each, and which tasks need attention, are being worked, are ready, or are
+blocked. Use `./v1.2` to show a file with that name instead. `hird graph
+--group v1.2` draws the subtree's waves.
+
+Agents see the same tree. Every task they list, read or claim carries its
+`group`, and `task_list` takes `group` to list one subtree. The `group_*`
+tools let an agent read the rollup and arrange the tree itself: create a
+feature, put its work there, or move it to the next release when you say
+so.
+
 ## What actually happened
 
 Everything above is what an agent *said*. A task's status is its holder's claim
@@ -1698,7 +1720,7 @@ harness = "ci"
 roles = ["ci"]
 ```
 
-Roles come from the roster and nowhere else. The twelve tools obey them inside
+Roles come from the roster and nowhere else. The core tools obey them inside
 the same transaction that claims or finishes:
 
 - A builder's token cannot take a review.
@@ -1707,7 +1729,7 @@ the same transaction that claims or finishes:
 - Every completion files a review, even though the server never sees the
   working tree.
 
-Four more tools appear beside the twelve, on this server only:
+Four more tools appear beside the core ones, on this server only:
 
 | Tool | Who | What |
 |---|---|---|
@@ -1841,8 +1863,10 @@ more room.
 
 ## MCP tools
 
-Twelve, and no more. A factory roster on `hird-server` adds four of its own,
-on that server only: see [the factory](#the-factory-roles-on-the-central-queue).
+Twelve that work the queue and remember, and six that arrange it into
+[groups](#features-and-releases-groups). A factory roster on `hird-server`
+adds four of its own, on that server only: see
+[the factory](#the-factory-roles-on-the-central-queue).
 
 | Tool | Purpose |
 |---|---|
@@ -1858,6 +1882,12 @@ on that server only: see [the factory](#the-factory-roles-on-the-central-queue).
 | `task_release` | Hand the task back unfinished; with `question`, park it until `hird answer`. Holder only. |
 | `mem_store` | Record one durable fact — or, said again word for word, confirm one. |
 | `mem_search` | Find facts recorded earlier, by anyone, each marked with whether its code has moved since. |
+| `group_list` | How far each group of tasks — a release, its features — has got: progress, who holds what, what is ready, what needs attention. |
+| `group_add` | Create a group, e.g. `v1.2` or `v1.2/serde`. A group is tracked, never claimed. |
+| `group_put` | Put tasks into a group, moving any that were in another. All or nothing. |
+| `group_take` | Take tasks out of whatever group they are in. |
+| `group_move` | Move or rename a group, with every group and task under it. |
+| `group_remove` | Remove an empty group. |
 
 Results are compact JSON. Failures come back as `isError` text rather than
 protocol errors, so a model can relay them to you as-is instead of reporting

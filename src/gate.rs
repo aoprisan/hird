@@ -2,7 +2,7 @@
 //! the queue's own transitions.
 //!
 //! Core hird has no roles and wants none. A factory does — builders, reviewers,
-//! CI, humans — and its rules have to bind the twelve tools agents already
+//! CI, humans — and its rules have to bind the core tools agents already
 //! call, or a builder could take a review through plain `task_claim`. So core
 //! offers one seam: a [`Gate`] consulted *inside* the transactions that claim
 //! and finish work, after every core check has passed and before anything is

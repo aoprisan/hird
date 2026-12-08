@@ -261,7 +261,7 @@ to the human, and one that says "no work" is not.
 
 stdio transport. Instructions string (returned from `server/discover`, and from `initialize` for clients still handshaking) must tell the model: how tasks are referenced (by `seq`), that it must claim before working, must call `task_update` at least every ~10 minutes to keep the lease, and should store assertions for durable facts it learns.
 
-### Tools (exactly these twelve — eight from v1, four from v1.1)
+### Tools (eight from v1, four from v1.1, six from v3.6)
 
 | Tool | Input | Behavior |
 |---|---|---|
@@ -277,6 +277,12 @@ stdio transport. Instructions string (returned from `server/discover`, and from 
 | `task_release` | `seq`, `reason`, `question?` **(v2.5)** | **(v1.1)** Holder-only. → `open`, clears lease; with `question`, waits for `hird answer` before becoming claimable. |
 | `mem_store` | `content`, `tags?`, `task_seq?` | Insert assertion with actor + project provenance. |
 | `mem_search` | `query`, `limit? (20)`, `all_projects?`, `include_superseded? (false)` | FTS5 `MATCH`; fall back to `LIKE` if the query fails FTS syntax. Results include id, content, tags, actor, created_at. |
+| `group_list` | `path?`, `depth?` | **(v3.6)** Every group in the project, or one subtree, rolled up (§35). |
+| `group_add` | `path`, `title?`, `body?`, `parents?` | **(v3.6)** Create a group. |
+| `group_put` | `path`, `seqs` | **(v3.6)** Put tasks in a group, moving them from another. All or nothing. |
+| `group_take` | `seqs` | **(v3.6)** Take tasks out of their group. |
+| `group_move` | `from`, `to`, `parents?` | **(v3.6)** Move or rename a group with its subtree. |
+| `group_remove` | `path` | **(v3.6)** Remove an empty group. |
 
 **(v1.1)** The server's instructions gain the swarm protocol: ask for work
 with `task_next` when no number was named, declare files with `task_scope` as
@@ -2706,7 +2712,72 @@ Nothing about claiming, readiness, priority or `task_next` reads a group.
 There is no group priority that passes down to its tasks, and no edge
 between groups. Ordering between features is ordering between their tasks,
 and dependencies already express that. The reading side planned in
-HIERARCHY.md is not built yet: per-group rollups (progress, what needs
-attention, waves to go), the TUI and web views drawn by group, and the group
-named on MCP task results. Each of those will be a reading of these two
-tables and nothing more.
+HIERARCHY.md followed in v3.6 (§35), and with it the end of "still twelve
+tools".
+
+## 35. (v3.6) The rollup — and the agents' hands on the tree
+
+§34 gave the queue groups and left them nearly silent: a group could be
+filled and listed, but not read as a whole. Agents could not see groups at
+all. This section adds both, and in doing so ends a rule that had held since
+v1.1.
+
+### Twelve tools was a rule about readings
+
+Every "still twelve tools" in this document was the same argument: what an
+agent needs to *know* rides along on calls it already makes, so a new
+reading never earns a new tool. That argument still stands, and the group
+on task results follows it. `task_list`, `task_get`, `task_claim` and
+`task_next` now carry the task's `group`, and `task_list` takes `group` to
+list one subtree.
+
+Arranging a tree is not a reading. It is something an agent *does*: making
+the feature it is about to split work into, putting the tasks it filed
+there, slipping a feature to the next release when the user says so. No
+existing call has room for that, short of an `action` argument on some
+unrelated tool. So the owner lifted the limit, and six tools were added:
+`group_list`, `group_add`, `group_put`, `group_take`, `group_move` and
+`group_remove`. The rule that replaces "twelve" is narrower and closer to the
+original reasoning: a new tool has to be an action no existing call covers.
+
+What did not change: there is still no tool that files arbitrary new work.
+Agents split what they hold, and everything else is filed by the human.
+Group tools move tasks between groups and never create them. On
+`hird-server`, the factory gate governs claims and finishes, and a group
+tool does neither, so any roster member may arrange groups. That is
+deliberate. A group decides nothing about who works what.
+
+### The rollup
+
+`src/rollup.rs` computes a group's state from every task in its subtree, on
+every read, from readings the board already makes. Nothing is stored.
+
+- **counts** by status, and **progress** as done out of the tasks still in
+  scope. A cancelled task is out of scope, not unfinished.
+- **waves to go**: `dispatch_waves` over the subtree's unfinished tasks. This
+  is the longest chain left, which says more than a percentage. Work the
+  group waits for outside itself is not counted in the waves. It is listed in
+  `waits_outside`, because an honest count cannot include another group's
+  rounds.
+- **ready**, **blocked**, **active** (with holders), and **attention**: a
+  failed task, one that awaits a human answer, or one a review sent back.
+- **state**: one word, most urgent first: `empty`, `done`, `cancelled`,
+  `needs attention`, `active`, `ready` or `blocked`.
+
+A reopened task makes its group unfinished again on the next read, with no
+event for it, because there was never anything to update.
+
+### Where it is read
+
+- `hird show <path>`: a path that names a group shows the group, as a
+  number shows a task. `./path` still reaches a file of that name, as `./42`
+  always has. The view lists the group's state, progress, prose definition of
+  done, its child groups one line each, then the tasks that need attention,
+  are active, are ready, are blocked, or are waited for outside it.
+- `hird ls --rollup`: one row per top-level group, with `--depth N` for more
+  levels and `--group` to start lower down.
+- `hird graph --group`: waves, DOT or Mermaid, cut to a subtree.
+- `group_list` over MCP returns the same rollups as JSON.
+
+The TUI board and the web viewer drawn by group, and `graph --json` cut to a
+group, are step 3 in HIERARCHY.md and not built yet.

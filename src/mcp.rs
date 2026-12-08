@@ -40,7 +40,7 @@ use crate::model::{
 };
 use crate::repo::{
     Claim, Claimable, Delivered, Dispatch, Finished, LinkChange, MemoryQuery, NewAssertion,
-    ProjectScope, Recalled, Subtask,
+    Placement, ProjectScope, Recalled, Subtask,
 };
 use crate::witness::{self, Witness};
 
@@ -759,6 +759,15 @@ impl HirdMcp {
              you learned it working a task. `mem_search` before exploring from scratch; \
              another agent may already have found the answer.\n\
              \n\
+             Groups: tasks can sit in a tree of groups — a release, the features in it — \
+             named by path like `v1.2/serde`. A task's `group` says which. `group_list` \
+             shows how far each group has got and what in it needs attention; \
+             `task_list` takes `group` to list one subtree. When you file or split work \
+             that belongs to a feature, keep it there: split pieces and reviews inherit \
+             their task's group on their own, and `group_put` places anything else. A \
+             group is a label for tracking, never a task — you claim and finish tasks, \
+             not groups.\n\
+             \n\
              Recall: a claimed task comes back with `recalled` — facts earlier agents \
              recorded while working the same files, each with a `why` saying where it came \
              from. Read those before you start; they are the reason to declare your paths \
@@ -841,6 +850,76 @@ pub struct TaskListArgs {
     /// Include tasks from every project rather than just the current one.
     #[serde(default)]
     pub all_projects: Option<bool>,
+    /// Only tasks in this group or any group under it, e.g. "v1.2". Groups
+    /// are per project, so this cannot be combined with `all_projects`.
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+/// `group_list`'s input.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GroupListArgs {
+    /// Only this group and the groups under it, e.g. "v1.2". Omit for every
+    /// group in the project.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// How many levels to include: 1 is just the named group (or just the
+    /// roots), 2 adds the level below, and so on. Omit for all of them.
+    #[serde(default)]
+    pub depth: Option<usize>,
+}
+
+/// `group_add`'s input.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GroupAddArgs {
+    /// Where the new group sits: "v1.2" is a root, "v1.2/serde" sits under
+    /// v1.2. Each level is letters, digits, '.', '-' or '_'.
+    pub path: String,
+    /// What to call it on the board.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// What "done" means for this group, in prose.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Create any missing level above it too. Without this, a missing parent
+    /// is refused.
+    #[serde(default)]
+    pub parents: Option<bool>,
+}
+
+/// `group_put`'s input.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GroupPutArgs {
+    /// The group to put the tasks in. It must exist.
+    pub path: String,
+    /// The task numbers. All of them move, or none do.
+    pub seqs: Vec<i64>,
+}
+
+/// `group_take`'s input.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GroupTakeArgs {
+    /// The task numbers to take out of whatever group they are in.
+    pub seqs: Vec<i64>,
+}
+
+/// `group_move`'s input.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GroupMoveArgs {
+    /// The group's path now.
+    pub from: String,
+    /// Its new path: a new name, a new parent, or both.
+    pub to: String,
+    /// Create any missing level above the destination.
+    #[serde(default)]
+    pub parents: Option<bool>,
+}
+
+/// `group_remove`'s input.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GroupPathArgs {
+    /// The group's path, e.g. "v1.2/serde".
+    pub path: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1004,6 +1083,37 @@ pub struct MemSearchArgs {
 // -------------------------------------------------------------------- results
 
 #[derive(Debug, Serialize)]
+struct GroupListResult<'a> {
+    project: &'a str,
+    count: usize,
+    groups: Vec<crate::rollup::Rollup>,
+}
+
+#[derive(Debug, Serialize)]
+struct GroupPutResult {
+    group: String,
+    placed: Vec<PlacedRow>,
+}
+
+#[derive(Debug, Serialize)]
+struct GroupTakeResult {
+    left: Vec<PlacedRow>,
+    /// Tasks that were in no group, so nothing changed for them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    not_grouped: Vec<i64>,
+}
+
+/// What happened to one task: `joined`, `moved`, `already` or `left`.
+#[derive(Debug, Serialize)]
+struct PlacedRow {
+    seq: i64,
+    placement: &'static str,
+    /// The group it was in before, for `moved` and `left`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    from: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
 struct TaskListResult<'a> {
     project: &'a str,
     all_projects: bool,
@@ -1048,6 +1158,9 @@ struct TaskRow {
     /// nobody has judged it — or a round of review is still under way.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     upheld: bool,
+    /// The group this task is part of, e.g. "v1.2/serde".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group: Option<String>,
 }
 
 impl TaskRow {
@@ -1075,6 +1188,7 @@ impl TaskRow {
             blocked_by,
             awaiting_answer: awaiting_answer.map(|q| q.question),
             recused_from_you: recused.map(|r| r.describe()),
+            group: None,
         }
     }
 }
@@ -1099,6 +1213,9 @@ struct TaskDetail {
     /// Where the work lives: branch, worktree, pull request.
     #[serde(skip_serializing_if = "Option::is_none")]
     links: Option<TaskLinks>,
+    /// The group this task is part of — a feature, a release — if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group: Option<String>,
     /// Questions earlier holders asked, including the answer that resumed
     /// each completed round and the current unanswered one, when present.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1219,6 +1336,7 @@ struct TaskContext {
     questions: Vec<Question>,
     requirements: Vec<String>,
     links: Option<TaskLinks>,
+    group: Option<String>,
 }
 
 impl TaskDetail {
@@ -1235,6 +1353,7 @@ impl TaskDetail {
             lease_expires_at: task.lease_expires_at,
             result: task.result,
             links: context.links,
+            group: context.group,
             questions: context
                 .questions
                 .into_iter()
@@ -1399,6 +1518,9 @@ struct ClaimResult {
     body: String,
     priority: i64,
     project: String,
+    /// The group this task is part of — the feature or release it serves.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group: Option<String>,
     /// Capabilities this session proved it had when the claim landed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     requires: Vec<String>,
@@ -1521,6 +1643,7 @@ impl ClaimResult {
             body: claim.task.body,
             priority: claim.task.priority,
             project: claim.task.project,
+            group: claim.group,
             requires: claim.requirements,
             paths: claim.paths,
             overlaps,
@@ -2132,6 +2255,25 @@ impl HirdMcp {
         };
         let scope = self.scope(args.all_projects);
         let show_project = scope.is_all();
+        let group = args
+            .group
+            .as_deref()
+            .map(str::trim)
+            .filter(|g| !g.is_empty());
+        if group.is_some() && scope.is_all() {
+            return Err(
+                "`group` and `all_projects` do not combine: groups belong to one project"
+                    .to_string(),
+            );
+        }
+        let (under, membership) = self
+            .with_db(|db| {
+                let under = group
+                    .map(|g| db.groups().tasks_under(&self.session.project, g))
+                    .transpose()?;
+                Ok::<_, Error>((under, db.groups().membership(&scope)?))
+            })
+            .map_err(stringify)?;
 
         let actor = self.actor();
         let (released, dispatched, tasks, unmet, questions, recused, standing) =
@@ -2178,7 +2320,10 @@ impl HirdMcp {
                 )
             });
         self.announce(&dispatched);
-        let tasks = tasks.map_err(stringify)?;
+        let mut tasks = tasks.map_err(stringify)?;
+        if let Some(under) = &under {
+            tasks.retain(|t| under.contains(&t.seq));
+        }
 
         json(&TaskListResult {
             project: &self.session.project,
@@ -2191,7 +2336,8 @@ impl HirdMcp {
                     let question = questions.get(&t.seq).cloned();
                     let barred = recused.get(&t.seq).cloned();
                     let verdict = standing.get(&t.seq).copied();
-                    TaskRow::from_summary(
+                    let group = membership.get(&t.seq).cloned();
+                    let mut row = TaskRow::from_summary(
                         t,
                         show_project,
                         blocked,
@@ -2199,7 +2345,9 @@ impl HirdMcp {
                         barred,
                         verdict,
                         &self.session.capabilities,
-                    )
+                    );
+                    row.group = group;
+                    row
                 })
                 .collect(),
             released,
@@ -2238,6 +2386,7 @@ impl HirdMcp {
                     questions: db.questions().for_task(args.seq)?,
                     requirements: db.requirements().for_task(args.seq)?,
                     links: db.links().for_task(args.seq)?,
+                    group: db.groups().of_task(args.seq)?,
                 },
             ))
         });
@@ -2710,6 +2859,172 @@ impl HirdMcp {
         ))
     }
 
+    /// See how far each group of tasks has got — a release, the features in
+    /// it. Each group is rolled up from every task under it: progress, who is
+    /// working on what, what is ready, and what needs a human.
+    #[tool(name = "group_list")]
+    async fn group_list(
+        &self,
+        Parameters(args): Parameters<GroupListArgs>,
+    ) -> Result<String, String> {
+        self.sweep_announcing();
+        let clearance = self.shared.config.clearance();
+        let path = args
+            .path
+            .as_deref()
+            .map(crate::repo::normalize_group_path)
+            .transpose()
+            .map_err(stringify)?;
+        let groups = self
+            .with_db(|db| {
+                if let Some(p) = &path {
+                    db.groups().require(&self.session.project, p)?;
+                }
+                crate::rollup::rollups(db, &self.session.project, clearance)
+            })
+            .map_err(stringify)?;
+        let groups = crate::rollup::select(groups, path.as_deref(), args.depth);
+        json(&GroupListResult {
+            project: &self.session.project,
+            count: groups.len(),
+            groups,
+        })
+    }
+
+    /// Create a group to track a release or a feature, e.g. "v1.2" or
+    /// "v1.2/serde". A group is a label for tracking, not work: nobody claims
+    /// it. Put tasks in it with `group_put`.
+    #[tool(name = "group_add")]
+    async fn group_add(
+        &self,
+        Parameters(args): Parameters<GroupAddArgs>,
+    ) -> Result<String, String> {
+        let actor = self.actor();
+        let group = self
+            .with_db(|db| {
+                db.groups().add(
+                    &self.session.project,
+                    &args.path,
+                    args.title.as_deref().unwrap_or(""),
+                    args.body.as_deref().unwrap_or(""),
+                    &actor,
+                    args.parents.unwrap_or(false),
+                )
+            })
+            .map_err(stringify)?;
+        json(&group)
+    }
+
+    /// Put tasks into a group, moving any that were in another. All of them
+    /// move, or none do.
+    #[tool(name = "group_put")]
+    async fn group_put(
+        &self,
+        Parameters(args): Parameters<GroupPutArgs>,
+    ) -> Result<String, String> {
+        if args.seqs.is_empty() {
+            return Err("name at least one task in `seqs`".to_string());
+        }
+        let actor = self.actor();
+        let placed = self
+            .with_db(|db| {
+                db.groups()
+                    .put(&self.session.project, &args.path, &args.seqs, &actor)
+            })
+            .map_err(stringify)?;
+        let group = crate::repo::normalize_group_path(&args.path).map_err(stringify)?;
+        json(&GroupPutResult {
+            group,
+            placed: placed
+                .into_iter()
+                .map(|(seq, placement)| match placement {
+                    Placement::Joined => PlacedRow {
+                        seq,
+                        placement: "joined",
+                        from: None,
+                    },
+                    Placement::Moved { from } => PlacedRow {
+                        seq,
+                        placement: "moved",
+                        from: Some(from),
+                    },
+                    Placement::Already => PlacedRow {
+                        seq,
+                        placement: "already",
+                        from: None,
+                    },
+                })
+                .collect(),
+        })
+    }
+
+    /// Take tasks out of whatever group they are in.
+    #[tool(name = "group_take")]
+    async fn group_take(
+        &self,
+        Parameters(args): Parameters<GroupTakeArgs>,
+    ) -> Result<String, String> {
+        if args.seqs.is_empty() {
+            return Err("name at least one task in `seqs`".to_string());
+        }
+        let actor = self.actor();
+        let left = self
+            .with_db(|db| db.groups().take(&args.seqs, &actor))
+            .map_err(stringify)?;
+        let not_grouped = args
+            .seqs
+            .iter()
+            .copied()
+            .filter(|seq| !left.iter().any(|(s, _)| s == seq))
+            .collect();
+        json(&GroupTakeResult {
+            left: left
+                .into_iter()
+                .map(|(seq, from)| PlacedRow {
+                    seq,
+                    placement: "left",
+                    from: Some(from),
+                })
+                .collect(),
+            not_grouped,
+        })
+    }
+
+    /// Move or rename a group, taking every group and task under it along —
+    /// e.g. slip "v1.2/serde" to "v1.3/serde".
+    #[tool(name = "group_move")]
+    async fn group_move(
+        &self,
+        Parameters(args): Parameters<GroupMoveArgs>,
+    ) -> Result<String, String> {
+        let actor = self.actor();
+        let group = self
+            .with_db(|db| {
+                db.groups().move_to(
+                    &self.session.project,
+                    &args.from,
+                    &args.to,
+                    &actor,
+                    args.parents.unwrap_or(false),
+                )
+            })
+            .map_err(stringify)?;
+        json(&group)
+    }
+
+    /// Remove an empty group. A group that still holds tasks or groups is
+    /// refused: take or move them out first.
+    #[tool(name = "group_remove")]
+    async fn group_remove(
+        &self,
+        Parameters(args): Parameters<GroupPathArgs>,
+    ) -> Result<String, String> {
+        self.with_db(|db| db.groups().remove(&self.session.project, &args.path))
+            .map_err(stringify)?;
+        let removed = crate::repo::normalize_group_path(&args.path).map_err(stringify)?;
+        json(&serde_json::json!({ "removed": removed }))
+    }
+
     /// Record one durable fact so other agents and sessions can find it later.
     #[tool(name = "mem_store")]
     async fn mem_store(
@@ -2931,7 +3246,7 @@ mod tests {
             .seq
     }
 
-    /// Refuses every claim, so a test can see the twelve tools obey a gate.
+    /// Refuses every claim, so a test can see the core tools obey a gate.
     struct Closed;
 
     impl crate::gate::Gate for Closed {
@@ -3105,6 +3420,136 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_agent_can_build_a_release_and_track_it() {
+        let s = server();
+        let schema = seed(&s, "Design the schema", "");
+        let loader = seed(&s, "Port the loader", "");
+        s.with_db(|db| db.deps().add(loader, schema, "cli"))
+            .unwrap();
+
+        let added = parse(
+            s.group_add(Parameters(GroupAddArgs {
+                path: "v1.2/serde".into(),
+                title: Some("Port config to serde".into()),
+                body: None,
+                parents: Some(true),
+            }))
+            .await,
+        );
+        assert_eq!(added["path"], "v1.2/serde");
+        assert!(added.get("id").is_none(), "ids stay internal");
+
+        let put = parse(
+            s.group_put(Parameters(GroupPutArgs {
+                path: "v1.2/serde".into(),
+                seqs: vec![schema, loader],
+            }))
+            .await,
+        );
+        assert_eq!(put["placed"][0]["placement"], "joined");
+
+        // The group rides along on every task reading.
+        let listed = parse(
+            s.task_list(Parameters(TaskListArgs {
+                status: None,
+                all_projects: None,
+                group: Some("v1.2".into()),
+            }))
+            .await,
+        );
+        assert_eq!(listed["count"], 2);
+        assert_eq!(listed["tasks"][0]["group"], "v1.2/serde");
+        let got = parse(s.task_get(Parameters(SeqArgs { seq: loader })).await);
+        assert_eq!(got["group"], "v1.2/serde");
+        let claimed = parse(
+            s.task_claim(Parameters(TaskClaimArgs {
+                seq: schema,
+                paths: None,
+            }))
+            .await,
+        );
+        assert_eq!(claimed["group"], "v1.2/serde");
+
+        let rolled = parse(
+            s.group_list(Parameters(GroupListArgs {
+                path: None,
+                depth: None,
+            }))
+            .await,
+        );
+        assert_eq!(rolled["count"], 2);
+        let release = &rolled["groups"][0];
+        assert_eq!(release["path"], "v1.2");
+        assert_eq!(release["state"], "active");
+        assert_eq!(release["total"], 2);
+        assert_eq!(release["waves_to_go"], 2);
+        assert_eq!(release["active"][0]["seq"], schema);
+
+        let moved = parse(
+            s.group_move(Parameters(GroupMoveArgs {
+                from: "v1.2/serde".into(),
+                to: "v1.3/serde".into(),
+                parents: Some(true),
+            }))
+            .await,
+        );
+        assert_eq!(moved["path"], "v1.3/serde");
+
+        let loose = seed(&s, "Unrelated", "");
+        let taken = parse(
+            s.group_take(Parameters(GroupTakeArgs {
+                seqs: vec![loader, loose],
+            }))
+            .await,
+        );
+        assert_eq!(taken["left"][0]["seq"], loader);
+        assert_eq!(taken["left"][0]["from"], "v1.3/serde");
+        assert_eq!(taken["not_grouped"], serde_json::json!([loose]));
+    }
+
+    #[tokio::test]
+    async fn group_refusals_come_back_as_sentences() {
+        let s = server();
+        let seq = seed(&s, "t", "");
+        let err = s
+            .group_put(Parameters(GroupPutArgs {
+                path: "v9".into(),
+                seqs: vec![seq],
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.contains("no group v9"), "{err}");
+        let err = s
+            .task_list(Parameters(TaskListArgs {
+                status: None,
+                all_projects: Some(true),
+                group: Some("v1".into()),
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.contains("do not combine"), "{err}");
+        s.group_add(Parameters(GroupAddArgs {
+            path: "v1".into(),
+            title: None,
+            body: None,
+            parents: None,
+        }))
+        .await
+        .unwrap();
+        s.group_put(Parameters(GroupPutArgs {
+            path: "v1".into(),
+            seqs: vec![seq],
+        }))
+        .await
+        .unwrap();
+        let err = s
+            .group_remove(Parameters(GroupPathArgs { path: "v1".into() }))
+            .await
+            .unwrap_err();
+        assert!(err.contains("not empty"), "{err}");
+    }
+
+    #[tokio::test]
     async fn task_list_reports_scope_and_rows() {
         let s = server();
         seed(&s, "write the parser", "full instructions here");
@@ -3113,6 +3558,7 @@ mod tests {
             s.task_list(Parameters(TaskListArgs {
                 status: None,
                 all_projects: None,
+                group: None,
             }))
             .await,
         );
@@ -3134,6 +3580,7 @@ mod tests {
             .task_list(Parameters(TaskListArgs {
                 status: Some("blocked".into()),
                 all_projects: None,
+                group: None,
             }))
             .await
             .unwrap_err();
@@ -3152,6 +3599,7 @@ mod tests {
             s.task_list(Parameters(TaskListArgs {
                 status: None,
                 all_projects: None,
+                group: None,
             }))
             .await,
         );
@@ -3161,6 +3609,7 @@ mod tests {
             s.task_list(Parameters(TaskListArgs {
                 status: None,
                 all_projects: Some(true),
+                group: None,
             }))
             .await,
         );
@@ -3543,6 +3992,7 @@ mod tests {
             s.task_list(Parameters(TaskListArgs {
                 status: None,
                 all_projects: None,
+                group: None,
             }))
             .await,
         );
@@ -3751,6 +4201,7 @@ mod tests {
             s.task_list(Parameters(TaskListArgs {
                 status: None,
                 all_projects: None,
+                group: None,
             }))
             .await,
         );
@@ -3808,6 +4259,7 @@ mod tests {
             s.task_list(Parameters(TaskListArgs {
                 status: None,
                 all_projects: None,
+                group: None,
             }))
             .await,
         );
@@ -4411,6 +4863,7 @@ mod tests {
             s.task_list(Parameters(TaskListArgs {
                 status: None,
                 all_projects: None,
+                group: None,
             }))
             .await,
         );
@@ -4467,6 +4920,12 @@ mod tests {
         assert_eq!(
             names,
             vec![
+                "group_add",
+                "group_list",
+                "group_move",
+                "group_put",
+                "group_remove",
+                "group_take",
                 "mem_search",
                 "mem_store",
                 "task_claim",

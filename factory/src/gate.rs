@@ -1,4 +1,4 @@
-//! The factory in front of the twelve core tools.
+//! The factory in front of the core tools.
 
 use hird::gate::{Finish, Gate};
 use hird::identity::actor_harness;
