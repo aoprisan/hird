@@ -1,0 +1,500 @@
+/// JSON as serde_json reads and writes it: key order kept, a repeated key
+/// overwritten where it first stood, and the same words for the same mistake.
+/// For files that belong to somebody else, which have to come back unharmed.
+namespace json
+
+pub struct Member { pub key: str, pub value: Value }
+
+pub enum Value {
+    Null
+    Bool { v: bool }
+    /// A whole number from zero up, a whole number below zero, and the rest.
+    Whole { v: u64 }
+    Negative { v: i64 }
+    Real { v: f64 }
+    Str { v: str }
+    List { items: Vec<Value> }
+    Object { members: Vec<Member> }
+}
+
+@derive(Eq, Show) pub struct Bad { pub msg: str }
+
+pub fn text(v: str) -> Value { .Str(v.clone()) }
+
+pub fn texts(items: Vec<str>) -> Value {
+    let out: Vec<Value> = []
+    for item in items { out.push(text(item)) }
+    .List(out)
+}
+
+/// An object from its members, in the order they are given.
+pub fn object(move members: Vec<Member>) -> Value { .Object(members) }
+
+pub fn member(key: str, move value: Value) -> Member { Member { key: key.clone(), value } }
+
+pub fn Value.get(v: Value, key: str) -> Option<view Value> {
+    let .Object(members) = v else { return .None }
+    for i in 0..members.len() {
+        if members[i].key == key { return .Some(members[i].value) }
+    }
+    .None
+}
+
+pub fn Value.get_str(v: Value, key: str) -> Option<str> {
+    let .Some(found) = v.get(key) else { return .None }
+    if found is .Str(s) { .Some(s.clone()) } else { .None }
+}
+
+/// The whole number under `key`; anything else there counts for nothing.
+pub fn Value.count(v: Value, key: str) -> u64 {
+    let .Some(found) = v.get(key) else { return 0 }
+    if found is .Whole(n) { n } else { 0 }
+}
+
+/// The same object with `key` set: in its place when it was there, else last.
+pub fn Value.with(v: Value, key: str, value: Value) -> Value {
+    let out: Vec<Member> = []
+    let placed = false
+    if v is .Object(members) {
+        for m in members {
+            if m.key == key {
+                out.push(member(key, value.clone()))
+                placed = true
+            } else { out.push(m.clone()) }
+        }
+    }
+    if !placed { out.push(member(key, value.clone())) }
+    .Object(out)
+}
+
+/// Whether two values say the same thing, whatever order their keys are in.
+pub fn Value.same(a: Value, b: Value) -> bool {
+    match a {
+        .Null => b is .Null
+        .Bool(x) => if b is .Bool(y) { x == y } else { false }
+        .Whole(x) => if b is .Whole(y) { x == y } else { false }
+        .Negative(x) => if b is .Negative(y) { x == y } else { false }
+        .Real(x) => if b is .Real(y) { x == y } else { false }
+        .Str(x) => if b is .Str(y) { x == y } else { false }
+        .List(xs) => {
+            let .List(ys) = b else { return false }
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() { if !xs[i].same(ys[i]) { return false } }
+            true
+        }
+        .Object(xs) => {
+            let .Object(ys) = b else { return false }
+            if xs.len() != ys.len() { return false }
+            for x in xs {
+                let .Some(y) = b.get(x.key) else { return false }
+                if !x.value.same(y) { return false }
+            }
+            true
+        }
+    }
+}
+
+/// On one line, with no spaces.
+pub fn Value.compact(v: Value) -> str {
+    let out: str = ""
+    write(v, 0, false, mut out)
+    out
+}
+
+/// Indented by two spaces.
+pub fn Value.pretty(v: Value) -> str {
+    let out: str = ""
+    write(v, 0, true, mut out)
+    out
+}
+
+priv fn write(v: Value, depth: u64, pretty: bool, mut out: str) {
+    match v {
+        .Null => out.push("null")
+        .Bool(b) => out.push("$b")
+        .Whole(n) => out.push("$n")
+        .Negative(n) => out.push("$n")
+        .Real(x) => real(x, mut out)
+        .Str(s) => quote(s, mut out)
+        .List(items) => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                line(depth + 1, pretty, mut out)
+                write(items[i], depth + 1, pretty, mut out)
+            }
+            if !items.is_empty() { line(depth, pretty, mut out) }
+            out.push("]")
+        }
+        .Object(members) => {
+            out.push("{")
+            for i in 0..members.len() {
+                if i > 0 { out.push(",") }
+                line(depth + 1, pretty, mut out)
+                quote(members[i].key, mut out)
+                out.push(if pretty { ": " } else { ":" })
+                write(members[i].value, depth + 1, pretty, mut out)
+            }
+            if !members.is_empty() { line(depth, pretty, mut out) }
+            out.push("}")
+        }
+    }
+}
+
+priv fn line(depth: u64, pretty: bool, mut out: str) {
+    if !pretty { return }
+    out.push("\n")
+    for _ in 0..depth { out.push("  ") }
+}
+
+priv const HEX: str = "0123456789abcdef"
+
+priv fn quote(s: str, mut out: str) {
+    out.push("\"")
+    for c in s.chars() {
+        if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else if c == 8 { out.push("\\b") }
+        else if c == 12 { out.push("\\f") }
+        else if c < 32 {
+            out.push("\\u00")
+            out.push(if c < 16 { "0" } else { "1" })
+            out.push_scalar(HEX.byte((c % 16).to_u64()).to_u32())
+        } else { out.push_scalar(c) }
+    }
+    out.push("\"")
+}
+
+/// The shortest digits that read back the same, a large exponent with its sign.
+priv fn real(x: f64, mut out: str) {
+    let digits: str = ""
+    std.text.push_f64_shortest(mut digits, x)
+    out.push(if digits.contains("e-") { digits } else { digits.replace("e", "e+") })
+}
+
+/// Where the reader is, and how many more levels it may open.
+priv struct Reader { at: u64, levels: u64 }
+
+pub fn parse(raw: str) -> Value fails { Bad } {
+    let s = std.bytes.of_str(raw)
+    let r = Reader { at: 0, levels: 128 }
+    let v = r.value(s)?
+    if r.next_solid(s) is .Some(_) { fail ahead(s, r, "trailing characters") }
+    v
+}
+
+/// A refusal at the last byte taken.
+priv fn behind(s: [u8], r: Reader, what: str) -> Bad { place(s, r.at, what) }
+
+/// A refusal at the byte about to be read.
+priv fn ahead(s: [u8], r: Reader, what: str) -> Bad { place(s, std.num.min(s.len, r.at + 1), what) }
+
+priv fn place(s: [u8], at: u64, what: str) -> Bad {
+    let row: u64 = 1
+    let start: u64 = 0
+    for i in 0..at {
+        if s[i] == '\n' {
+            row += 1
+            start = i + 1
+        }
+    }
+    Bad { msg: "$what at line $row column ${at - start}" }
+}
+
+/// The byte ahead, or zero at the end.
+priv fn Reader.peek(r: Reader, s: [u8]) -> u8 { if r.at < s.len { s[r.at] } else { 0 } }
+
+/// Skip white space and look at what follows.
+priv fn Reader.next_solid(mut r: Reader, s: [u8]) -> Option<u8> {
+    while r.at < s.len {
+        let c = s[r.at]
+        if c != ' ' && c != '\n' && c != '\t' && c != '\r' { return .Some(c) }
+        r.at += 1
+    }
+    .None
+}
+
+priv fn Reader.value(mut r: Reader, s: [u8]) -> Value fails { Bad } {
+    let .Some(c) = r.next_solid(s) else { fail ahead(s, r, "EOF while parsing a value") }
+    if c == '{' || c == '[' {
+        r.levels -= 1
+        if r.levels == 0 { fail ahead(s, r, "recursion limit exceeded") }
+        r.at += 1
+        let v = if c == '{' { r.members(s)? } else { r.items(s)? }
+        r.levels += 1
+        return v
+    }
+    if c == '"' {
+        r.at += 1
+        return .Str(r.string(s)?)
+    }
+    if c == '-' {
+        r.at += 1
+        return r.number(s, false)?
+    }
+    if c >= '0' && c <= '9' { return r.number(s, true)? }
+    if c == 'n' {
+        r.word(s, "null")?
+        return .Null
+    }
+    if c == 't' {
+        r.word(s, "true")?
+        return .Bool(true)
+    }
+    if c == 'f' {
+        r.word(s, "false")?
+        return .Bool(false)
+    }
+    fail ahead(s, r, "expected value")
+}
+
+priv fn Reader.word(mut r: Reader, s: [u8], word: str) fails { Bad } {
+    for i in 0..word.len() {
+        if r.at >= s.len { fail behind(s, r, "EOF while parsing a value") }
+        r.at += 1
+        if s[r.at - 1] != word.byte(i) { fail behind(s, r, "expected ident") }
+    }
+}
+
+priv fn Reader.items(mut r: Reader, s: [u8]) -> Value fails { Bad } {
+    let items: Vec<Value> = []
+    loop {
+        let .Some(c) = r.next_solid(s) else { fail ahead(s, r, "EOF while parsing a list") }
+        if c == ']' {
+            r.at += 1
+            return .List(items)
+        }
+        if !items.is_empty() {
+            if c != ',' { fail ahead(s, r, "expected `,` or `]`") }
+            r.at += 1
+            if r.next_solid(s) is .Some(after) && after == ']' { fail ahead(s, r, "trailing comma") }
+        }
+        items.push(r.value(s)?)
+    }
+}
+
+priv fn Reader.members(mut r: Reader, s: [u8]) -> Value fails { Bad } {
+    let members: Vec<Member> = []
+    let places: Map<str, u64> = Map.new()
+    loop {
+        let .Some(c) = r.next_solid(s) else { fail ahead(s, r, "EOF while parsing an object") }
+        if c == '}' {
+            r.at += 1
+            return .Object(members)
+        }
+        if !members.is_empty() {
+            if c != ',' { fail ahead(s, r, "expected `,` or `}`") }
+            r.at += 1
+            let .Some(after) = r.next_solid(s) else { fail ahead(s, r, "EOF while parsing a value") }
+            if after == '}' { fail ahead(s, r, "trailing comma") }
+            c = after
+        }
+        if c != '"' { fail ahead(s, r, "key must be a string") }
+        r.at += 1
+        let key = r.string(s)?
+        let .Some(colon) = r.next_solid(s) else { fail ahead(s, r, "EOF while parsing an object") }
+        if colon != ':' { fail ahead(s, r, "expected `:`") }
+        r.at += 1
+        let value = r.value(s)?
+        match places.lookup(key) {
+            .Some(i) => { members[i].value = value }
+            .None => {
+                places.insert(key.clone(), members.len())
+                members.push(Member { key, value })
+            }
+        }
+    }
+}
+
+/// The rest of a string whose opening quote has been read.
+priv fn Reader.string(mut r: Reader, s: [u8]) -> str fails { Bad } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        let from = r.at
+        while r.at < s.len && s[r.at] >= 32 && s[r.at] != '"' && s[r.at] != '\\' { r.at += 1 }
+        out.push_bytes(s[from..r.at])
+        if r.at >= s.len { fail behind(s, r, "EOF while parsing a string") }
+        let c = s[r.at]
+        r.at += 1
+        if c == '"' { return out.into_str_lossy() }
+        if c != '\\' { fail behind(s, r, "control character (\\u0000-\\u001F) found while parsing a string") }
+        if r.at >= s.len { fail behind(s, r, "EOF while parsing a string") }
+        let e = s[r.at]
+        r.at += 1
+        if e == '"' || e == '\\' || e == '/' { out.push_byte(e) }
+        else if e == 'b' { out.push_byte(8) }
+        else if e == 'f' { out.push_byte(12) }
+        else if e == 'n' { out.push_byte(10) }
+        else if e == 'r' { out.push_byte(13) }
+        else if e == 't' { out.push_byte(9) }
+        else if e == 'u' {
+            let one: str = ""
+            one.push_scalar(r.scalar(s)?)
+            out.push_str(one)
+        } else { fail behind(s, r, "invalid escape") }
+    }
+}
+
+/// The character after `\u`, which is two escapes for one outside the first plane.
+priv fn Reader.scalar(mut r: Reader, s: [u8]) -> u32 fails { Bad } {
+    let high = r.hex(s)?
+    if high >= 0xDC00 && high <= 0xDFFF { fail behind(s, r, "lone leading surrogate in hex escape") }
+    if high < 0xD800 || high > 0xDBFF { return high }
+    for want in "\\u".chars() {
+        if r.at >= s.len { fail behind(s, r, "EOF while parsing a string") }
+        r.at += 1
+        if s[r.at - 1].to_u32() != want { fail behind(s, r, "unexpected end of hex escape") }
+    }
+    let low = r.hex(s)?
+    if low < 0xDC00 || low > 0xDFFF { fail behind(s, r, "lone leading surrogate in hex escape") }
+    (high - 0xD800) * 1024 + (low - 0xDC00) + 0x10000
+}
+
+priv fn Reader.hex(mut r: Reader, s: [u8]) -> u32 fails { Bad } {
+    if s.len - r.at < 4 {
+        r.at = s.len
+        fail behind(s, r, "EOF while parsing a string")
+    }
+    let n: u32 = 0
+    let good = true
+    for c in s[r.at..r.at + 4] {
+        let digit: u8 = if c >= '0' && c <= '9' { c - '0' }
+            else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+            else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
+            else {
+                good = false
+                0
+            }
+        n = n * 16 + digit.to_u32()
+    }
+    r.at += 4
+    if !good { fail behind(s, r, "invalid escape") }
+    n
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Whether `n` has room for one more digit.
+priv fn fits(n: u64, digit: u64) -> bool { n <= (std.u64.MAX - digit) / 10 }
+
+/// A number after its sign. A whole number stays one while it fits.
+priv fn Reader.number(mut r: Reader, s: [u8], positive: bool) -> Value fails { Bad } {
+    if r.at >= s.len { fail behind(s, r, "EOF while parsing a value") }
+    let c = s[r.at]
+    r.at += 1
+    if !is_digit(c) { fail behind(s, r, "invalid number") }
+    let n = (c - '0').to_u64()
+    let tens: i64 = 0
+    if c == '0' {
+        if is_digit(r.peek(s)) { fail ahead(s, r, "invalid number") }
+    } else {
+        while is_digit(r.peek(s)) {
+            let digit = (r.peek(s) - '0').to_u64()
+            if tens > 0 || !fits(n, digit) { tens += 1 } else { n = n * 10 + digit }
+            r.at += 1
+        }
+    }
+    let whole = tens == 0
+    if r.peek(s) == '.' {
+        r.at += 1
+        let from = r.at
+        let full = false
+        while is_digit(r.peek(s)) {
+            let digit = (r.peek(s) - '0').to_u64()
+            full = full || !fits(n, digit)
+            if !full {
+                n = n * 10 + digit
+                tens -= 1
+            }
+            r.at += 1
+        }
+        if r.at == from { fail ahead(s, r, if r.at < s.len { "invalid number" } else { "EOF while parsing a value" }) }
+        whole = false
+    }
+    if r.peek(s) == 'e' || r.peek(s) == 'E' {
+        r.at += 1
+        let up = r.peek(s) != '-'
+        if r.peek(s) == '+' || r.peek(s) == '-' { r.at += 1 }
+        if r.at >= s.len { fail behind(s, r, "EOF while parsing a value") }
+        r.at += 1
+        if !is_digit(s[r.at - 1]) { fail behind(s, r, "invalid number") }
+        let power = (s[r.at - 1] - '0').to_i64()
+        while is_digit(r.peek(s)) {
+            let digit = (r.peek(s) - '0').to_i64()
+            r.at += 1
+            if power * 10 + digit > std.i32.MAX.to_i64() {
+                if n != 0 && up { fail behind(s, r, "number out of range") }
+                while is_digit(r.peek(s)) { r.at += 1 }
+                return .Real(if positive { 0.0 } else { -0.0 })
+            }
+            power = power * 10 + digit
+        }
+        tens += if up { power } else { -power }
+        whole = false
+    }
+    if whole {
+        if positive { return .Whole(n) }
+        if n > 0 && n <= 0x8000_0000_0000_0000 { return .Negative(-1 - (n - 1).to_i64()) }
+    }
+    let x = r.scaled(s, n.to_f64(), tens)?
+    .Real(if positive { x } else { -x })
+}
+
+/// `start` times ten to `power`, by the same steps serde_json takes, so that a
+/// number it rounds comes out rounded the same way.
+priv fn Reader.scaled(r: Reader, s: [u8], start: f64, power: i64) -> f64 fails { Bad } {
+    let x = start
+    let tens = power
+    while tens < -308 && x != 0.0 {
+        x = x / 1e308
+        tens += 308
+    }
+    if x == 0.0 { return x }
+    if tens < 0 { return x / power_of_ten(-tens) }
+    if tens > 308 { fail behind(s, r, "number out of range") }
+    x = x * power_of_ten(tens)
+    if std.f64.is_infinite(x) { fail behind(s, r, "number out of range") }
+    x
+}
+
+priv fn power_of_ten(n: i64) -> f64 { std.num.parse_f64("1e$n") ?? 1.0 }
+
+test "a file comes back in its own order" {
+    let v = parse(r#" {"z": [1, -2, 3.50, {}], "a": {"b": "é\u00e9\n\u0001"}, "z": null, "e": []} "#)?
+    assert v.compact() == r#"{"z":null,"a":{"b":"éé\n\u0001"},"e":[]}"#
+    assert v.pretty() == "{\n  \"z\": null,\n  \"a\": {\n    \"b\": \"éé\\n\\u0001\"\n  },\n  \"e\": []\n}"
+    assert v.with("a", .Whole(1)).with("n", .Bool(true)).compact() == r#"{"z":null,"a":1,"e":[],"n":true}"#
+}
+
+test "numbers keep their kind" {
+    let cases: Vec<(str, str)> = [
+        ("0", "0"), ("-0", "-0.0"), ("18446744073709551615", "18446744073709551615")
+        ("18446744073709551616", "1.8446744073709552e+19"), ("-9223372036854775808", "-9223372036854775808")
+        ("-9223372036854775809", "-9.223372036854776e+18"), ("1.0", "1.0"), ("1e2", "100.0"), ("5E-1", "0.5")
+    ]
+    for (raw, want) in cases { assert parse(raw)?.compact() == want }
+}
+
+test "mistakes are named where they are" {
+    let cases: Vec<(str, str)> = [
+        ("", "EOF while parsing a value at line 1 column 0")
+        ("{ // c\n}", "key must be a string at line 1 column 3")
+        ("{\"a\": 1,}", "trailing comma at line 1 column 9")
+        ("[1 2]", "expected `,` or `]` at line 1 column 4")
+        ("{} x", "trailing characters at line 1 column 4")
+        ("tru", "EOF while parsing a value at line 1 column 3")
+        ("01", "invalid number at line 1 column 2")
+        ("1e999", "number out of range at line 1 column 5")
+        ("\"\\ud800\"", "unexpected end of hex escape at line 1 column 8")
+    ]
+    for (raw, want) in cases { assert (try parse(raw)).err() == .Some(Bad { msg: want.clone() }) }
+}
+
+test "sameness ignores the order of keys but not kinds" {
+    assert parse(r#"{"a":1,"b":[2]}"#)?.same(parse(r#"{"b":[2],"a":1}"#)?)
+    assert !parse("1")?.same(parse("1.0")?)
+    assert !parse(r#"{"a":1}"#)?.same(parse(r#"{"b":1}"#)?)
+}

@@ -1,9 +1,291 @@
+/// `--install`, `--install-skill` and the token-usage hooks. The binary is
+/// copied rather than linked, so that the installed command stays usable when
+/// the checkout it came from moves.
 namespace install
 
-pub fn binary() needs { hird.World } fails { db.Refused } { fail db.Refused { msg: "not yet" } }
+priv fn home_dir() -> str needs { std.sys.Env } fails { db.Refused } {
+    for name in ["HOME", "USERPROFILE"] {
+        if std.sys.Env.var(name) is .Some(dir) && !dir.is_empty() { return dir }
+    }
+    fail db.Refused { msg: "HOME is not set" }
+}
 
-pub fn skill() needs { hird.World } fails { db.Refused } { fail db.Refused { msg: "not yet" } }
+/// Copy this exact binary into `~/.local/bin`.
+pub fn binary() needs { hird.World } fails { db.Refused } {
+    let source = files.running() ?? { fail db.Refused { msg: "locating the current hird binary" } }
+    let dir = std.path.join(home_dir()?, ".local/bin")
+    hird.say(copy_binary(source, dir, std.sys.Env.var("PATH") ?? "")?)
+}
 
-pub fn usage_hook(target: options.UsageHook) needs { hird.World } fails { db.Refused } { fail db.Refused { msg: "not yet" } }
+/// Copy `source` into `dir`, and what to say about it.
+priv fn copy_binary(source: str, dir: str, search: str) -> str needs { std.sys.Fs } fails { db.Refused } {
+    let target = std.path.join(dir, "hird")
+    files.make_dir(dir)?
+    if (try std.sys.Fs.lstat(target)) is .Ok(there) {
+        if there.kind is std.sys.FileKind.Dir { fail db.Refused { msg: "refusing to overwrite $target: it is a directory" } }
+        if !(there.kind is std.sys.FileKind.Symlink) && (try std.sys.Fs.resolve(target)).ok() == .Some(source.clone()) {
+            return "hird is already installed at $target\n"
+        }
+        std.sys.Fs.remove(target) catch {
+            std.sys.IoError { kind, .. } => { fail db.Refused { msg: "removing existing file at $target: ${files.why(kind)}" } }
+        }
+    }
+    std.sys.Fs.copy_file(source, target) catch {
+        std.sys.IoError { kind, .. } => { fail db.Refused { msg: "copying binary to $target: ${files.why(kind)}" } }
+    }
+    let note = if on_path(dir, search) { "" } else {
+        "\nNote: $dir is not on your PATH.\nAdd this to your shell profile:\n  export PATH=\"$$HOME/.local/bin:$$PATH\"\n"
+    }
+    "Installed hird to $target\n  copied from $source\n$note"
+}
 
-pub fn remove_usage_hook(target: options.UsageHook) needs { hird.World } fails { db.Refused } { fail db.Refused { msg: "not yet" } }
+priv fn on_path(dir: str, search: str) -> bool {
+    for entry in search.split(":") { if tidy(entry) == tidy(dir) { return true } }
+    false
+}
+
+/// A path without the slashes that change nothing.
+priv fn tidy(path: str) -> str {
+    let parts: Vec<str> = []
+    for part in path.split("/") { if !part.is_empty() && part != "." { parts.push(part.clone()) } }
+    let root = if path.starts_with("/") { "/" } else if path.starts_with("./") || path == "." { "./" } else { "" }
+    "$root${std.text.join(parts, "/")}"
+}
+
+/// Install the bundled skill for every harness that reads a skill directory.
+pub fn skill() needs { hird.World } fails { db.Refused } {
+    let home = home_dir()?
+    let places: [(str, str); 4] = [
+        ("Codex and OpenCode", ".agents"), ("Claude Code", ".claude"), ("GitHub Copilot", ".copilot"), ("the Gemini CLI", ".gemini")
+    ]
+    for (platform, folder) in places {
+        let path = std.path.join(home, "$folder/skills/hird/SKILL.md")
+        if (std.sys.Fs.read_text(path) ?? "") == assets.SKILL {
+            hird.say("hird skill for $platform is already installed at $path\n")
+            continue
+        }
+        files.write(path, assets.SKILL)?
+        hird.say("installed hird skill for $platform at $path\n")
+    }
+}
+
+/// Where a harness keeps its hooks, and the protocol they speak there.
+priv fn hook_file(target: options.UsageHook, home: str) -> Option<(str, usage_hook.Harness)> needs { std.sys.Env } {
+    match target {
+        .ClaudeCode => .Some((std.path.join(home, ".claude/settings.json"), .ClaudeCode))
+        .Codex => .Some((std.path.join(codex_home(home), "hooks.json"), .Codex))
+        .Gemini => .Some((std.path.join(home, ".gemini/settings.json"), .Gemini))
+        _ => .None
+    }
+}
+
+priv fn codex_home(home: str) -> str needs { std.sys.Env } {
+    let set = std.sys.Env.var("CODEX_HOME") ?? ""
+    if set.is_empty() { std.path.join(home, ".codex") } else { set }
+}
+
+/// Install the token-usage hook for one harness. Nothing else installs it.
+pub fn usage_hook(target: options.UsageHook) needs { hird.World } fails { db.Refused } {
+    let home = home_dir()?
+    let program = shell_quote(files.this_binary())
+    if hook_file(target, home) is .Some((path, h)) {
+        if h is .Codex { refuse_inline_hooks(std.path.join(codex_home(home), "config.toml"), program)? }
+        if !add_hook(path, h, hook_entry(h, program))? {
+            hird.say("hird token-usage hook is already installed in $path\n")
+            return
+        }
+        hird.say("installed hird token-usage hook in $path\n${after_install(h)}")
+        return
+    }
+    if target is .Copilot { fail db.Refused { msg: COPILOT_UNSUPPORTED } }
+    let path = plugin_path()
+    let there: Option<str> = try std.sys.Fs.read_text(path)
+    if there is .Some(there) {
+        if there == assets.OPENCODE_PLUGIN {
+            hird.say("hird token-usage plugin for OpenCode is already installed at $path\n")
+            return
+        }
+        if !there.starts_with(PLUGIN_MARK) { fail db.Refused { msg: "$path exists and was not written by hird; leaving it alone" } }
+    }
+    files.write(path, assets.OPENCODE_PLUGIN)?
+    hird.say("installed hird token-usage plugin for OpenCode at $path\n  OpenCode loads it at its next start and adds input_tokens and output_tokens\n  to hird's task_update, task_complete and task_fail calls.\n")
+}
+
+/// Take the token-usage hook for one harness out again.
+pub fn remove_usage_hook(target: options.UsageHook) needs { hird.World } fails { db.Refused } {
+    let home = home_dir()?
+    if hook_file(target, home) is .Some((path, h)) {
+        hird.say("${drop_hook(path, h)?}\n")
+        return
+    }
+    if target is .Copilot {
+        hird.say("no hird token-usage hook exists for Copilot\n")
+        return
+    }
+    let path = plugin_path()
+    let there = std.sys.Fs.read_text(path) ?? {
+        hird.say("no hird token-usage plugin to remove ($path does not exist)\n")
+        return
+    }
+    if !there.starts_with(PLUGIN_MARK) { fail db.Refused { msg: "$path was not written by hird; leaving it alone" } }
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError { kind, .. } => { fail db.Refused { msg: "removing $path: ${files.why(kind)}" } }
+    }
+    hird.say("removed hird token-usage plugin from $path\n")
+}
+
+/// The line that marks the plugin as ours.
+priv const PLUGIN_MARK: str = "// hird token-usage plugin for OpenCode."
+
+priv fn plugin_path() -> str needs { std.sys.Env } {
+    std.path.join(identity.base_dir("XDG_CONFIG_HOME", ".config"), "opencode/plugins/hird-usage.js")
+}
+
+priv const COPILOT_UNSUPPORTED: str = "Copilot has no token-usage hook. Its pre-tool hooks can change a call's arguments, but neither the Copilot CLI nor VS Code gives a hook anywhere documented to read the session's token counts. Copilot agents can still pass input_tokens and output_tokens themselves when they have real figures."
+
+/// What changes for the human once the hook is in.
+priv fn after_install(h: usage_hook.Harness) -> str {
+    match h {
+        .ClaudeCode => "  Claude Code now adds input_tokens and output_tokens to hird's task_update,\n  task_complete and task_fail calls. It makes no permission decision.\n"
+        .Codex => "  Codex asks you to review and trust the new hook the next time it starts.\n  Codex accepts changed arguments only together with an approval, so once\n  trusted the hook also approves hird's task_update, task_complete and\n  task_fail calls whenever it adds usage to them.\n"
+        .Gemini => "  The Gemini CLI now adds input_tokens and output_tokens to hird's\n  task_update, task_complete and task_fail calls. It makes no permission decision.\n"
+    }
+}
+
+/// Codex warns when hooks stand both in `config.toml` and in `hooks.json`.
+/// Where the human keeps them inline, hand over the entry to add there.
+priv fn refuse_inline_hooks(config: str, program: str) needs { std.sys.Fs } fails { db.Refused } {
+    let doc = toml_text.parse(std.sys.Fs.read_text(config) ?? { return }) ?? { return }
+    if doc.get("hooks") is .None { return }
+    let h = usage_hook.Harness.Codex
+    fail db.Refused { msg: "$config already declares [hooks], and Codex warns when hooks.json is used beside it. Add this to it instead:\n\n[[hooks.PreToolUse]]\nmatcher = ${toml_text.string(h.matcher())}\n[[hooks.PreToolUse.hooks]]\ntype = \"command\"\ncommand = ${toml_text.string("$program hook ${h.subcommand()}")}\ntimeout = 10\n" }
+}
+
+/// `path` as one shell word.
+priv fn shell_quote(path: str) -> str {
+    for c in path.chars() {
+        let plain = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '/' || c == '.' || c == '_' || c == '-' || c == '+' || c == ':'
+        if !plain { return "'${path.replace("'", "'\\''")}'" }
+    }
+    path.clone()
+}
+
+/// The matcher group that registers the hook, run by `program`.
+priv fn hook_entry(h: usage_hook.Harness, program: str) -> json.Value {
+    let handler: Vec<json.Member> = [json.member("type", json.text("command"))]
+    // The Gemini CLI names its hooks and counts their timeout in milliseconds.
+    if h is .Gemini { handler.push(json.member("name", json.text("hird-usage"))) }
+    handler.push(json.member("command", json.text("$program hook ${h.subcommand()}")))
+    handler.push(json.member("timeout", .Whole(if h is .Gemini { 10_000 } else { 10 })))
+    json.object([json.member("matcher", json.text(h.matcher())), json.member("hooks", .List([json.object(handler)]))])
+}
+
+/// The settings as an object, an empty one if there is no file. Anything else
+/// is refused: rewriting a file we could not read would lose what is in it.
+priv fn read_settings(path: str) -> json.Value needs { std.sys.Fs } fails { db.Refused } {
+    let raw = files.read(path)? ?? ""
+    if files.blank(raw) { return json.object([]) }
+    let settings = json.parse(raw) catch {
+        json.Bad { msg } => { fail db.Refused { msg: "$path is not valid JSON ($msg); leaving it alone" } }
+    }
+    if !(settings is .Object(_)) { fail db.Refused { msg: "$path is not a JSON object; leaving it alone" } }
+    settings
+}
+
+/// Whether a handler is one of hird's usage hooks, for any harness.
+priv fn is_ours(handler: json.Value) -> bool {
+    let command = files.trimmed_end(handler.get_str("command") ?? "")
+    usage_hook.HARNESSES.any { h => command.ends_with("hook ${h.subcommand()}") }
+}
+
+/// The groups without hird's handlers, and without any group that leaves
+/// empty; and how many handlers went.
+priv fn without_ours(groups: Vec<json.Value>) -> (Vec<json.Value>, u64) {
+    let kept: Vec<json.Value> = []
+    let removed: u64 = 0
+    for group in groups {
+        if group.get("hooks") is .Some(listed) && listed is .List(handlers) {
+            let others: Vec<json.Value> = []
+            for handler in handlers { if !is_ours(handler) { others.push(handler.clone()) } }
+            removed += handlers.len() - others.len()
+            if !handlers.is_empty() && others.is_empty() { continue }
+            kept.push(group.with("hooks", .List(others)))
+        } else { kept.push(group.clone()) }
+    }
+    (kept, removed)
+}
+
+/// Add `entry` to the harness's hooks in place of any hird hook already
+/// there. False when it was there to begin with.
+priv fn add_hook(path: str, h: usage_hook.Harness, entry: json.Value) -> bool needs { std.sys.Fs } fails { db.Refused } {
+    let event = h.event()
+    let settings = read_settings(path)?
+    let hooks = json.object([])
+    if settings.get("hooks") is .Some(there) { hooks = there.to_owned() }
+    if !(hooks is .Object(_)) { fail db.Refused { msg: "`hooks` in $path is not an object; leaving it alone" } }
+    let groups: Vec<json.Value> = []
+    if hooks.get(event) is .Some(there) {
+        let .List(listed) = there else { fail db.Refused { msg: "`hooks.$event` in $path is not a list; leaving it alone" } }
+        if listed.any({ group => group.same(entry) }) { return false }
+        let (kept, _) = without_ours(listed)
+        groups = kept
+    }
+    groups.push(entry.clone())
+    files.write(path, "${settings.with("hooks", hooks.with(event, .List(groups))).pretty()}\n")?
+    true
+}
+
+/// Take hird's hooks out of the file, and say what that did.
+priv fn drop_hook(path: str, h: usage_hook.Harness) -> str needs { std.sys.Fs } fails { db.Refused } {
+    if !files.there(path) { return "no hird token-usage hook to remove ($path does not exist)" }
+    let settings = read_settings(path)?
+    if settings.get("hooks") is .Some(hooks) && hooks.get(h.event()) is .Some(there) && there is .List(listed) {
+        let (kept, removed) = without_ours(listed)
+        if removed > 0 {
+            files.write(path, "${settings.with("hooks", hooks.with(h.event(), .List(kept))).pretty()}\n")?
+            return "removed hird token-usage hook from $path"
+        }
+    }
+    "no hird token-usage hook in $path"
+}
+
+test "a hook goes in beside what was there and comes out alone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("hird-install")?)
+        let path = std.path.join(dir, ".claude/settings.json")
+        files.write(path, r#"{"model":"x","hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"command":"audit"}]}]}}"#)?
+        let before = json.parse(files.read(path)? ?? "")?.pretty()
+        assert add_hook(path, .ClaudeCode, hook_entry(.ClaudeCode, "/bin/hird"))?
+        assert !add_hook(path, .ClaudeCode, hook_entry(.ClaudeCode, "/bin/hird"))?
+        // A binary that moved replaces the old entry rather than adding one.
+        assert add_hook(path, .ClaudeCode, hook_entry(.ClaudeCode, "/new/hird"))?
+        let after = files.read(path)? ?? ""
+        assert after.contains("/new/hird hook claude-usage") && !after.contains("/bin/hird")
+        assert drop_hook(path, .ClaudeCode)?.starts_with("removed")
+        assert files.read(path)? == .Some("$before\n")
+        assert drop_hook(path, .ClaudeCode)?.starts_with("no hird token-usage hook in")
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "the binary is copied, refreshed, and never put over a directory" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("hird-install")?)
+        let source = std.path.join(std.sys.Fs.resolve(dir)?, "built")
+        let bin = std.path.join(dir, "home/bin")
+        files.write(source, "first")?
+        assert copy_binary(source, bin, "")?.contains("not on your PATH")
+        files.write(source, "second")?
+        assert !copy_binary(source, bin, "/usr/bin:$bin")?.contains("not on your PATH")
+        assert files.read(std.path.join(bin, "hird"))? == .Some("second")
+        std.sys.Fs.make_dir_all(std.path.join(dir, "other/hird"))?
+        assert (try copy_binary(source, std.path.join(dir, "other"), "")).err() is .Some(_)
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a path with spaces is one shell word" {
+    assert shell_quote("/usr/bin/hird") == "/usr/bin/hird"
+    assert shell_quote("/My Tools/hird") == "'/My Tools/hird'"
+    assert shell_quote("/a'b/hird") == "'/a'\\''b/hird'"
+}

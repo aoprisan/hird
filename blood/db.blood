@@ -18,6 +18,7 @@ pub extern service Sq {
     fn script(db: i64, sql: [u8]) -> i32 = "hs_script"
     fn finalize(st: i64) = "hs_finalize"
     fn changes(db: i64) -> i64 = "hs_changes"
+    fn this_binary(mut out: [u8]) -> i64 = "hs_this_binary"
 }
 
 /// What a write to the queue needs besides SQLite: the time and fresh ids.

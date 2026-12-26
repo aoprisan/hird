@@ -32,8 +32,8 @@ pub fn say(out: str) needs { std.sys.Stdio } {
 
 pub fn main() -> u8 {
     provide { std.sys.Host, db.Sq, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+        if usage_hook.asked(std.os.args()) is .Some(harness) { return usage_hook.main(harness) }
         let args = options.canonical(std.os.args())
-        if args.len() == 2 && args[0] == "hook" { return usage_hook.main(args[1]) }
         // With nothing to do, say what there is to do.
         if args.is_empty() { args.push("--help") }
         try {
