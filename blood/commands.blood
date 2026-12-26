@@ -1,0 +1,12 @@
+/// Every command that does one thing and exits.
+namespace commands
+
+pub fn run(command: options.Command, db_path: str) needs { hird.World } fails { db.Refused } {
+    let s = session.open(db_path, options.McpArgs {})?
+    s.sweep_announcing()
+    match command {
+        .Graph(args) => graph.command(s, args)?
+        .Events(args) => events.command(s, args)?
+        _ => { fail db.Refused { msg: "not yet" } }
+    }
+}

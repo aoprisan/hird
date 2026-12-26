@@ -35,12 +35,12 @@ floor port="7474": build
 test-factory:
     cargo test -p hird-factory
 
-# Build the Blood `hird mcp` and put it through the same MCP tests.
+# Build the Blood `hird` and put it through the same integration tests.
 # Needs the Blood 0.0.23 toolchain; `check` does not run this.
 test-blood: build
     python3 blood/sync.py target/debug/hird
     cd blood && blood check --all-errors && blood test && blood build
-    HIRD_MCP_BIN="$PWD/blood/server" cargo test --test mcp_stdio
+    HIRD_BIN="$PWD/blood/hird" cargo test --tests
 
 # Just the fast in-process tests, without spawning the binary.
 test-unit:

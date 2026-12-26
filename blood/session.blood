@@ -16,6 +16,40 @@ pub struct Session {
     pub declared: str
 }
 
+/// Open the queue the way this process was told to: its flags, then the
+/// environment, then the config file. The commands and the board use one too.
+pub fn open(db_path: str, said: options.McpArgs) -> Session needs { Live } fails { db.Refused } {
+    let settings = config.load(config.default_path()) catch { config.Bad { msg } => { fail db.Refused { msg } } }
+    let c = db.connect(db_path)?
+    let agent = identity.Agent {
+        harness: identity.clamp(said.harness ?? identity.env("HIRD_HARNESS") ?? "", 32)
+        person: identity.clamp(said.identity ?? identity.env("HIRD_IDENTITY") ?? "", 32)
+        model: identity.model_name(identity.env("HIRD_MODEL") ?? "")
+        session: identity.session_id()
+    }
+    let project = if said.project is .Some(dir) { identity.project_of(identity.canonical(dir)) } else { identity.here() }
+    let labels = said.capabilities.clone()
+    if labels.is_empty() && identity.env("HIRD_CAPABILITIES") is .Some(raw) {
+        for label in raw.split(",") { labels.push(label.clone()) }
+    }
+    let capabilities = tokens.normalize_all(labels, "capability")?
+    let witness: Option<eyes.Witness> = .None
+    if settings.witness { witness = eyes.discover(project, settings.exhibit) }
+    Session { c, db_path: db_path.clone(), config: settings, agent, project, capabilities, witness, declared: "" }
+}
+
+/// What the command line and the board sign their changes with.
+pub const HUMAN: str = "cli"
+
+/// Look at the working tree for a human reading the board. It only adds to
+/// what is known: no agent's copy of a file is confirmed by it.
+pub fn Session.look(s: Session) needs { Live } {
+    if s.witness is .Some(w) { let _ = try w.sweep(s.c, s.project, "", HUMAN) }
+}
+
+/// The project a command spans: this one, or none in particular for all.
+pub fn Session.scope(s: Session, all_projects: bool) -> Option<str> { s.within(.Some(all_projects)) }
+
 pub fn Session.setting(s: Session) -> prose.Setting {
     prose.Setting {
         ttl: s.config.lease_ttl_minutes, heartbeat: s.heartbeat(), capabilities: s.capabilities.clone()

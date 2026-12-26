@@ -54,6 +54,13 @@ pub fn model_name(raw: str) -> Option<str> {
     if name.is_empty() { .None } else { .Some(text.first_chars(name, 96)) }
 }
 
+/// The project this process works in: HIRD_PROJECT, or the one around the
+/// working directory.
+pub fn here() -> str needs { std.sys.Fs, std.sys.Env } {
+    if env("HIRD_PROJECT") is .Some(dir) { return canonical(dir) }
+    project_of(canonical("."))
+}
+
 /// The project a directory belongs to: its git toplevel, or itself.
 pub fn project_of(dir: str) -> str needs { std.sys.Fs } {
     let at = dir.clone()

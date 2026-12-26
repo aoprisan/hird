@@ -1,0 +1,53 @@
+/// The `hird` binary. `hird mcp` serves an agent on stdio, `hird tui` and
+/// `hird web` show the board, and everything else is one command and out.
+namespace hird
+
+/// What any part of the program may reach.
+pub bundle World = { session.Live, std.sys.Stdio }
+
+priv fn run(said: options.Hird) needs { std.sys.Host, db.Sq } fails { db.Refused } {
+    let installing = said.install || said.install_skill || said.install_usage_hook is .Some(_) || said.uninstall_usage_hook is .Some(_)
+    let bare = said.command is .Nothing
+    if installing && !bare { fail db.Refused { msg: "installer options cannot be used with a subcommand" } }
+    if said.install { install.binary()? }
+    if said.install_skill { install.skill()? }
+    if said.install_usage_hook is .Some(target) { install.usage_hook(target)? }
+    if said.uninstall_usage_hook is .Some(target) { install.remove_usage_hook(target)? }
+    if installing { return }
+    let db_path = said.db ?? config.default_db()
+    match said.command {
+        .Mcp(args) => server.run(db_path, args)?
+        .Tui => tui.run(db_path)?
+        .Web(args) => web.run(db_path, args)?
+        .Register(args) => register.run(args, said.db)?
+        .DbPath => say("$db_path\n")
+        _ => commands.run(said.command, db_path)?
+    }
+}
+
+/// Print to stdout; a reader that has gone away is not an error.
+pub fn say(out: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(out)) ?? false
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, db.Sq } {
+        let args = options.canonical(std.os.args())
+        if args.len() == 2 && args[0] == "hook" { return usage_hook.main(args[1]) }
+        // With nothing to do, say what there is to do.
+        if args.is_empty() { args.push("--help") }
+        try {
+            run(cli.parse<options.Hird>(args)?)?
+            0
+        } catch {
+            cli.Usage { message, code, .. } => {
+                if code == 0 { say(message) } else { std.sys.Stdio.eprintln(message.trim_end()) }
+                code
+            }
+            db.Refused { msg } => {
+                std.sys.Stdio.eprintln("hird: $msg")
+                1
+            }
+        }
+    }
+}

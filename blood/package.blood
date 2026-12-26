@@ -1,8 +1,8 @@
 Package {
-    name: "hird-mcp"
+    name: "hird"
     version: "0.3.1"
     toolchain: "0.0.23"
-    entry: "server.main"
+    entry: "hird.main"
     ffi: Ffi {
         symbols: ["hs_*"]
         common: Link {

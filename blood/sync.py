@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""Bring in what the Blood server shares with the Rust one.
+"""Bring in what the Blood hird shares with the Rust one.
 
   python3 blood/sync.py [path/to/hird]
 
 Copies SQLite's source out of the libsqlite3-sys crate the Rust build already
-uses, so both servers run the same SQLite, and writes catalog.blood from the
-tool descriptions and schemas the given Rust binary serves. Without a binary
-only SQLite is copied.
+uses, so both run the same SQLite; schema.blood from the migrations in
+src/db.rs; and catalog.blood from the tool descriptions the given Rust binary
+serves. Without a binary the catalog is left alone.
 """
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -30,6 +31,27 @@ def vendor_sqlite():
     for name in ("sqlite3.c", "sqlite3.h"):
         shutil.copy(found[0] / name, HERE / "vendor" / name)
     print(f"vendor/: SQLite from libsqlite3-sys {version}")
+
+
+def write_schema():
+    source = (HERE.parent / "src/db.rs").read_text()
+    body = source.split("const MIGRATIONS: &[&str] = &[\n")[1].split("\n];")[0]
+    out = [
+        "/// The database schema, as the numbered migrations every hird applies in order.",
+        "/// Copied from `src/db.rs` by sync.py; do not edit it by hand.",
+        "namespace schema",
+        "",
+        "pub fn migrations() -> Vec<str> {",
+        "    [",
+    ]
+    steps = re.findall(r'((?:    //[^\n]*\n)+)    r#"\n(.*?)"#,', body, re.S)
+    assert len(steps) == body.count('r#"')
+    for comment, sql in steps:
+        out += ["        " + line.strip() for line in comment.splitlines()]
+        out.append('        r#"\n' + sql + '"#,')
+    out += ["    ]", "}", ""]
+    (HERE / "schema.blood").write_text("\n".join(out))
+    print(f"schema.blood: {len(steps)} migrations")
 
 
 def tools(binary):
@@ -73,5 +95,6 @@ def write_catalog(binary):
 
 
 vendor_sqlite()
+write_schema()
 if len(sys.argv) > 1:
     write_catalog(os.path.abspath(sys.argv[1]))

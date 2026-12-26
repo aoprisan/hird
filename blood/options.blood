@@ -1,0 +1,502 @@
+/// What `hird` takes on its command line, for `std.cli` to parse and to print as
+/// help. The wording is the Rust binary's. `main.blood` rewrites the hidden aliases
+/// before anything reaches this.
+namespace options
+
+@derive(cli.Command) pub enum Command {
+    @cli.Command(root: true)
+    Nothing
+    @cli.Command(help: "Add a task to the queue and print its number")
+    Add(AddArgs)
+    @cli.Command(alias: "list", help: "List tasks")
+    Ls(LsArgs)
+    @cli.Command(help: "Show one task in full, with its history — or, given a path, one file's history across the queue")
+    Show(ShowArgs)
+    @cli.Command(help: "The diff of what moved under a task, from the versions the witness kept")
+    Diff {
+        @cli.Command(positional: true)
+        seq: i64,
+        @cli.Command(help: "Only this file, project-relative")
+        path: Option<str>,
+        @cli.Command(value_name: "N", help: "An archived holding instead of the current record: what round N changed, as `hird show` numbers the rounds")
+        tenure: Option<i64>
+    }
+    @cli.Command(help: "Recover a version of a file as it stood under a task")
+    Salvage {
+        @cli.Command(positional: true)
+        seq: i64,
+        @cli.Command(positional: true, help: "Project-relative path, as `hird show` lists it")
+        path: str,
+        @cli.Command(help: "The version the task started from, instead of the last one seen")
+        baseline: bool,
+        @cli.Command(value_name: "N", help: "Reach an archived holding instead of the current record: the last version round N saw, as `hird show` numbers the rounds")
+        tenure: Option<i64>,
+        @cli.Command(value_name: "FILE", help: "Write to this file instead of stdout")
+        out: Option<str>,
+        @cli.Command(help: "Overwrite an existing --out file")
+        force: bool
+    }
+    @cli.Command(help: "Abandon a task")
+    Cancel {
+        @cli.Command(positional: true)
+        seq: i64,
+        @cli.Command(help: "Why, for the record")
+        reason: str = ""
+    }
+    @cli.Command(help: "Put a finished or cancelled task back in the pool")
+    Reopen {
+        @cli.Command(positional: true)
+        seq: i64,
+        @cli.Command(help: "Why, for the record")
+        reason: str = ""
+    }
+    @cli.Command(help: "Record where a task's work lives: its branch, worktree and pull request")
+    Link {
+        @cli.Command(positional: true)
+        seq: i64,
+        @cli.Command(help: "The git branch the work is on")
+        branch: Option<str>,
+        @cli.Command(help: "The worktree the work is done in")
+        worktree: Option<str>,
+        @cli.Command(long: "pr", value_name: "URL", help: "The pull request that carries the work, as an http(s) URL")
+        pr_url: Option<str>
+    }
+    @cli.Command(help: "Answer the question keeping an open task out of dispatch")
+    Answer {
+        @cli.Command(positional: true)
+        seq: i64,
+        @cli.Command(positional: true, help: "The decision or information the next agent should proceed with")
+        answer: str
+    }
+    @cli.Command(help: "Stand this project's queue down: nothing new is handed out until `hird resume` lifts it")
+    Recess {
+        @cli.Command(positional: true, help: "Why, in your words. Carried on every refused claim")
+        reason: str = "",
+        @cli.Command(value_name: "PATH", help: "Another project's queue instead of the one this directory is in")
+        project: Option<str>
+    }
+    @cli.Command(help: "Lift the recess: claims resume at once, and the dispatch hook is woken for everything that became claimable while the queue stood down")
+    Resume {
+        @cli.Command(value_name: "PATH", help: "Another project's queue instead of the one this directory is in")
+        project: Option<str>
+    }
+    @cli.Command(help: "Add or remove dependencies between tasks")
+    Dep(DepCommand)
+    @cli.Command(help: "File a whole dependency graph from a plan file, or read it first")
+    Plan(PlanCommand)
+    @cli.Command(help: "Group tasks into a tree — a release, the features in it — to track the whole at whatever level you choose. Agents still work the tasks")
+    Group(GroupCommand)
+    @cli.Command(help: "Print the queue as dispatch waves: what can be worked now, and what each later wave is waiting for")
+    Graph(GraphArgs)
+    @cli.Command(help: "Show or set the files a task is expected to touch")
+    Scope(ScopeArgs)
+    @cli.Command(help: "Show or set the capabilities a claimant must advertise")
+    Require(RequireArgs)
+    @cli.Command(help: "Show, add or remove a task's tags — or, with no task, list the tags in use. Tags are for finding work; they never change who gets it")
+    Tag(TagArgs)
+    @cli.Command(help: "Show which agent is working what, and where they overlap — or, with `--record`, each one's track record under review")
+    Agents(AgentsArgs)
+    @cli.Command(help: "Bar whoever worked one task from working another, or lift the bar")
+    Recuse(RecuseArgs)
+    @cli.Command(help: "Tail the append-only event trail across every task, oldest first: claims, check-ins, completions, verdicts, witnessed changes, expiries")
+    Events(EventsArgs)
+    @cli.Command(help: "Store and search assertions")
+    Mem(MemCommand)
+    @cli.Command(help: "Watch and drive the queue in a terminal UI")
+    Tui
+    @cli.Command(help: "Watch the queue as a picture in a browser: the dependency graph by wave, who holds what, the feed as it lands, and a scrubber over the trail")
+    Web(WebArgs)
+    @cli.Command(help: "Serve the Model Context Protocol on stdio. Harnesses run this")
+    Mcp(McpArgs)
+    @cli.Command(help: "Write this binary's MCP registration into a harness's config file")
+    Register(RegisterArgs)
+    @cli.Command(help: "Print the database path this invocation would use")
+    DbPath
+}
+
+@derive(cli.Command) pub struct EventsArgs {
+    @cli.Command(short: "f", help: "Keep watching: print each new event as it lands. On the way it sweeps expired leases and the working tree, the same way the TUI does, so expiries and witnessed changes appear even while no agent is calling")
+    pub follow: bool
+    @cli.Command(help: "One JSON object per line instead of columns, for piping into tools")
+    pub json: bool
+    @cli.Command(long: "kind", value_name: "KIND", delimiter: ",", help: "Only these kinds, comma-separated — e.g. claimed,completed,witnessed")
+    pub kinds: Vec<str>
+    @cli.Command(value_name: "SEQ", help: "Only events on this task")
+    pub task: Option<i64>
+    @cli.Command(value_name: "NAME", help: "Only events recorded by this actor, exactly as the board names it — e.g. codex:9f2c, or cli")
+    pub actor: Option<str>
+    @cli.Command(value_name: "N", help: "How many recent events to print — the backlog, before any following")
+    pub limit: u64 = 30
+    @cli.Command(help: "Every project in the database, not just this one")
+    pub all_projects: bool
+    @cli.Command(conflicts: "follow json kinds task actor", help: "What happened since you last looked, folded into news rather than listed. Reading it moves the bookmark, so the next digest starts where this one ended — unless `--peek` says not to")
+    pub digest: bool
+    @cli.Command(value_name: "WHEN", require: "digest", help: "Digest from this moment instead of the bookmark, leaving the bookmark alone: an RFC3339 UTC instant, prefixes welcome (\"2026-08-14\"), or how long ago (\"90m\", \"2h\")")
+    pub since: Option<str>
+    @cli.Command(require: "digest", help: "Digest without moving the bookmark")
+    pub peek: bool
+}
+
+@derive(cli.Command) pub struct ShowArgs {
+    @cli.Command(positional: true, help: "A task number, or a project-relative file path")
+    pub target: str
+    @cli.Command(conflicts: "recall brief", help: "Explain whether the task is claimable right now, and if not, everything standing in the way: a live lease, unfinished dependencies, an unanswered question, recusals, capability requirements, and file-scope overlap with live work — in the order dispatch applies them")
+    pub why: bool
+    @cli.Command(conflicts: "brief", help: "What earlier work already learned that bears on the task, and why it is relevant — what an agent is handed when it claims it")
+    pub recall: bool
+    @cli.Command(value_name: "N", require: "recall", help: "How many assertions `--recall` prints at most. Defaults to the configured `recall_limit`")
+    pub limit: Option<u64>
+    @cli.Command(help: "The task as a Markdown brief: everything a claim would hand an agent, on paper, for a session that cannot reach the queue — a cloud harness, a fresh clone, a session with no MCP at all")
+    pub brief: bool
+}
+
+@derive(cli.Command) pub struct AgentsArgs {
+    pub scope: ScopeFilterArgs
+    @cli.Command(help: "Each harness's track record under review instead: verdicts received on its work, its first-pass rate, and the verdicts it has handed out. Derived entirely from delivered verdicts — a report, not a scheduler; nothing routes work by it")
+    pub record: bool
+    @cli.Command(long: "by", value_name: "AXIS", require: "record", help: "Group the record by the model that acted, or by the person it acted for. Reading by person needs `HIRD_IDENTITY` set on the sessions that did the work; verdicts that name nobody are left out")
+    pub by: Option<RecordAxis>
+}
+
+@derive(cli.Command) pub struct RegisterArgs {
+    @cli.Command(positional: true, help: "Which harness to register with. Each has one config file, and this writes to that one")
+    pub harness: str
+    @cli.Command(value_name: "NAME", help: "Name the server something other than `hird` — for a second registration alongside the first, usually with its own `--db`")
+    pub name: str = "hird"
+    @cli.Command(help: "Print what would be written and write nothing")
+    pub print: bool
+    @cli.Command(conflicts: "print", help: "Replace an entry of the same name that says something else")
+    pub force: bool
+    @cli.Command(long: "capability", value_name: "NAME", delimiter: ",", help: "Capability this harness can satisfy, e.g. browser or network. Repeatable, or comma-separated")
+    pub capabilities: Vec<str>
+    @cli.Command(long: "identity", value_name: "PERSON", help: "Who this harness's sessions act for, on a queue more than one person files into. Recorded on claims, reviews and assertions; steers nothing")
+    pub identity: Option<str>
+}
+
+@derive(cli.Command) pub struct AddArgs {
+    @cli.Command(positional: true, help: "Short title, as the human will refer to it")
+    pub title: str
+    @cli.Command(conflicts: "body_file", help: "Full instructions for the agent, as markdown")
+    pub body: Option<str>
+    @cli.Command(value_name: "PATH", help: "Read the instructions from a file (\"-\" for stdin)")
+    pub body_file: Option<str>
+    @cli.Command(allow_hyphen_values: true, help: "Higher sorts first. Informational only")
+    pub priority: i64 = 0
+    @cli.Command(value_name: "PATH", help: "Project root to file this under. Defaults to the current project")
+    pub project: Option<str>
+    @cli.Command(long: "needs", value_name: "SEQ", delimiter: ",", help: "Task numbers this one must wait for. Repeatable, or comma-separated")
+    pub needs: Vec<i64>
+    @cli.Command(long: "path", value_name: "GLOB", help: "A file or glob this task is expected to touch, relative to the project root. Repeatable. Declaring these lets the queue keep two agents out of the same file")
+    pub paths: Vec<str>
+    @cli.Command(long: "requires", value_name: "CAPABILITY", delimiter: ",", help: "Capability a claimant must advertise, e.g. browser or network. Repeatable, or comma-separated")
+    pub requirements: Vec<str>
+    @cli.Command(help: "When this task finishes, file a review of what it changed — scoped to the files that actually moved, and barred to the harness that moved them")
+    pub review: bool
+    @cli.Command(value_name: "PATH", help: "The group to file it in, e.g. v1.2/serde-migration. The group must exist: `hird group add` makes one")
+    pub group: Option<str>
+    @cli.Command(long: "tag", value_name: "TAG", delimiter: ",", help: "A tag for finding this task across groups, e.g. security or perf. Repeatable, or comma-separated")
+    pub tags: Vec<str>
+}
+
+@derive(cli.Command) pub enum PlanCommand {
+    @cli.Command(help: "File every task in a plan file, with its dependencies and file scopes")
+    Apply {
+        @cli.Command(positional: true, help: "The plan file, as TOML (\"-\" for stdin)")
+        file: str,
+        @cli.Command(help: "Work out what would be filed — waves, overlaps and all — and write nothing")
+        dry_run: bool,
+        @cli.Command(value_name: "PATH", help: "Project root to file under. Defaults to the current project")
+        project: Option<str>
+    }
+    @cli.Command(help: "Write the board back out as a plan file: the round trip")
+    Export {
+        @cli.Command(value_name: "NAME", help: "Only the tasks one plan filed, under that plan's name")
+        plan: Option<str>,
+        @cli.Command(value_name: "NAME", help: "What to call the exported plan. Defaults to `--plan`, or to the project directory's name")
+        name: Option<str>,
+        @cli.Command(help: "Include finished, failed and cancelled tasks too")
+        all: bool,
+        @cli.Command(value_name: "PATH", help: "Project root to export. Defaults to the current project")
+        project: Option<str>
+    }
+    @cli.Command(help: "Read a plan for trouble before filing it, and write nothing")
+    Lint {
+        @cli.Command(positional: true, help: "The plan file, as TOML (\"-\" for stdin)")
+        file: str,
+        @cli.Command(value_name: "PATH", help: "Project root to lint against. Defaults to the current project")
+        project: Option<str>
+    }
+}
+
+@derive(cli.Command) pub enum GroupCommand {
+    @cli.Command(help: "Create a group. A path names where it sits: `v1.2` is a root, `v1.2/serde-migration` sits under it")
+    Add {
+        @cli.Command(positional: true, help: "The group's path, e.g. v1.2 or v1.2/serde-migration")
+        path: str,
+        @cli.Command(help: "What to call it on the board")
+        title: str = "",
+        @cli.Command(help: "What \"done\" means for this group, in prose")
+        body: str = "",
+        @cli.Command(help: "Create any missing level above it too, like `mkdir -p`")
+        parents: bool
+    }
+    @cli.Command(help: "List this project's groups as a tree, with how many tasks each holds")
+    Ls
+    @cli.Command(help: "Put tasks into a group, moving any that were in another")
+    Put {
+        @cli.Command(positional: true, help: "The group to put them in")
+        path: str,
+        @cli.Command(positional: true, help: "The tasks. All of them move, or none do")
+        seqs: Vec<i64>
+    }
+    @cli.Command(help: "Take tasks out of whatever group they are in")
+    Take {
+        @cli.Command(positional: true)
+        seqs: Vec<i64>
+    }
+    @cli.Command(help: "Move or rename a group, with every group and task under it")
+    Mv {
+        @cli.Command(positional: true, help: "Where the group is now")
+        from: str,
+        @cli.Command(positional: true, help: "Where it should be: a new name, a new parent, or both")
+        to: str,
+        @cli.Command(help: "Create any missing level above the destination, like `mkdir -p`")
+        parents: bool
+    }
+    @cli.Command(help: "Remove an empty group")
+    Rm {
+        @cli.Command(positional: true)
+        path: str
+    }
+}
+
+@derive(cli.Command) pub enum DepCommand {
+    @cli.Command(help: "Make a task wait for one or more others")
+    Add {
+        @cli.Command(positional: true)
+        seq: i64,
+        @cli.Command(long: "needs", value_name: "SEQ", delimiter: ",", help: "Task numbers it must wait for")
+        needs: Vec<i64>
+    }
+    @cli.Command(alias: "remove", help: "Stop a task waiting for one or more others")
+    Rm {
+        @cli.Command(positional: true)
+        seq: i64,
+        @cli.Command(long: "needs", value_name: "SEQ", delimiter: ",", help: "Task numbers it should no longer wait for")
+        needs: Vec<i64>
+    }
+}
+
+@derive(cli.Command) pub struct ScopeArgs {
+    @cli.Command(positional: true)
+    pub seq: i64
+    @cli.Command(long: "path", value_name: "GLOB", help: "A file or glob to add to the task's scope. Repeatable")
+    pub paths: Vec<str>
+    @cli.Command(conflicts: "paths", help: "Forget everything the task had declared")
+    pub clear: bool
+}
+
+@derive(cli.Command) pub struct RecuseArgs {
+    @cli.Command(positional: true, help: "The task to put under the bar")
+    pub seq: i64
+    @cli.Command(long: "from", value_name: "SEQ", delimiter: ",", help: "Task numbers whose worker must not take it. Repeatable, or comma-separated")
+    pub from: Vec<i64>
+    @cli.Command(help: "Why, for the record and for the refusal message")
+    pub reason: str = ""
+    @cli.Command(conflicts: "from", help: "Lift every bar on the task instead")
+    pub clear: bool
+}
+
+@derive(cli.Command) pub struct ScopeFilterArgs {
+    @cli.Command(help: "Span every project rather than just the current one")
+    pub all_projects: bool
+}
+
+@derive(cli.Command) pub struct McpArgs {
+    @cli.Command(value_name: "PERSON", help: "Who this connection acts for. Overrides HIRD_IDENTITY")
+    pub identity: Option<str> = .None
+    @cli.Command(value_name: "NAME", help: "This connection's harness name. Overrides HIRD_HARNESS")
+    pub harness: Option<str> = .None
+    @cli.Command(value_name: "DIR", help: "The project directory this connection's calls scope to. Overrides HIRD_PROJECT and the working directory, which is the server's rather than the caller's when the caller is on another machine")
+    pub project: Option<str> = .None
+    @cli.Command(long: "capability", value_name: "NAME", delimiter: ",", help: "Capability this connection can satisfy. Repeatable, or comma-separated. Overrides HIRD_CAPABILITIES")
+    pub capabilities: Vec<str> = []
+}
+
+@derive(cli.Command) pub struct WebArgs {
+    @cli.Command(help: "Port to listen on; 0 lets the system pick one, which the banner reports")
+    pub port: u16 = 7473
+    @cli.Command(value_name: "ADDR", help: "Address to listen on. Loopback unless you know why not")
+    pub bind: str = "127.0.0.1"
+    pub scope: ScopeFilterArgs
+}
+
+@derive(cli.Command) pub struct GraphArgs {
+    pub scope: ScopeFilterArgs
+    @cli.Command(conflicts: "mermaid json", help: "Render as Graphviz DOT instead of waves — pipe it into `dot -Tsvg`")
+    pub dot: bool
+    @cli.Command(conflicts: "json", help: "Render as a Mermaid flowchart instead of waves — paste it into a README or a pull request")
+    pub mermaid: bool
+    @cli.Command(help: "The whole graph as one JSON object — tasks, edges, waves, holders, what each task waits for and feeds — for anything that draws it")
+    pub json: bool
+    @cli.Command(value_name: "NAME", help: "Only the tasks one plan filed, and the dependencies between them")
+    pub plan: Option<str>
+    @cli.Command(value_name: "PATH", conflicts: "plan", help: "Only the tasks in this group or any group under it, e.g. v1.2")
+    pub group: Option<str>
+    @cli.Command(value_name: "TAG", help: "Only the tasks with this tag, and the dependencies between them. `*` searches: `deploy.*`. Combines with --plan or --group")
+    pub tag: Option<str>
+}
+
+@derive(cli.Command) pub struct RequireArgs {
+    @cli.Command(positional: true, help: "The task whose requirements to show or replace")
+    pub seq: i64
+    @cli.Command(long: "capability", value_name: "NAME", delimiter: ",", help: "Required capabilities. Repeatable, or comma-separated. Supplying any replaces the existing set")
+    pub capabilities: Vec<str>
+    @cli.Command(conflicts: "capabilities", help: "Remove every capability requirement")
+    pub clear: bool
+}
+
+@derive(cli.Command) pub struct TagArgs {
+    @cli.Command(positional: true, help: "The task whose tags to show or change. Omit it to list every tag in this project and how many tasks carry each")
+    pub seq: Option<i64>
+    @cli.Command(positional: true, value_name: "TAG", require: "seq", help: "Tags to add. Separate them with spaces or commas")
+    pub add: Vec<str>
+    @cli.Command(long: "rm", value_name: "TAG", delimiter: ",", require: "seq", help: "A tag to take off. Repeatable, or comma-separated")
+    pub remove: Vec<str>
+    @cli.Command(conflicts: "add remove", require: "seq", help: "Take every tag off the task")
+    pub clear: bool
+    @cli.Command(conflicts: "seq", help: "With no task: list the tags in use across every project")
+    pub all_projects: bool
+    @cli.Command(long: "match", value_name: "PATTERN", conflicts: "seq", help: "With no task: list only the tags this finds. `*` stands for any run of characters, e.g. `sec*` or `*.staging`; without one it is a search for tags containing the text")
+    pub pattern: Option<str>
+}
+
+@derive(cli.Command) pub struct LsArgs {
+    @cli.Command(value_name: "STATUS", conflicts: "at", help: "Only tasks in this status")
+    pub status: Option<str>
+    @cli.Command(value_name: "WHEN", help: "The board as it stood at a past moment, folded from the event trail: an RFC3339 UTC instant, prefixes welcome (\"2026-08-14\"), or how long ago (\"90m\", \"2h\", \"3d\"). Statuses are that moment's; titles are today's, since the trail does not version them")
+    pub at: Option<str>
+    @cli.Command(help: "List tasks from every project")
+    pub all_projects: bool
+    @cli.Command(value_name: "PATH", conflicts: "at all_projects", help: "Only tasks in this group or any group under it, e.g. v1.2")
+    pub group: Option<str>
+    @cli.Command(long: "tag", value_name: "TAG", delimiter: ",", conflicts: "at rollup", help: "Only tasks carrying this tag. `*` searches: `deploy.*` finds every deploy tag. Repeatable, or comma-separated; a task must match every one named")
+    pub tags: Vec<str>
+    @cli.Command(conflicts: "at all_projects status", help: "One row per group instead of per task: progress, rounds of work left, and what needs attention. Top-level groups only, unless --depth says more; with --group, that group and the levels below it")
+    pub rollup: bool
+    @cli.Command(value_name: "N", require: "rollup", help: "How many levels of groups --rollup shows: 1 is the top level, 2 adds the level under it, and so on")
+    pub depth: Option<u64>
+}
+
+@derive(cli.Command) pub enum MemCommand {
+    @cli.Command(help: "Record one factual assertion")
+    Add {
+        @cli.Command(positional: true, help: "The assertion, in plain prose")
+        content: str,
+        @cli.Command(help: "Comma-separated tags")
+        tags: str = "",
+        @cli.Command(value_name: "SEQ", help: "Link it to the task it was learned on")
+        task: Option<i64>,
+        @cli.Command(long: "path", value_name: "PATH", help: "The file this fact is about. Repeatable. hird records what it says now, so a later reader can be told when it has moved")
+        paths: Vec<str>
+    }
+    @cli.Command(help: "Search assertions")
+    Search {
+        @cli.Command(positional: true, help: "Full-text query. Plain words are fine")
+        query: str = "",
+        limit: u64 = 20,
+        @cli.Command(help: "Search every project")
+        all_projects: bool,
+        @cli.Command(help: "Include assertions that have been replaced")
+        include_superseded: bool
+    }
+    @cli.Command(help: "Audit what the memory still stands on")
+    Standing {
+        @cli.Command(help: "Only the assertions worth re-reading — shaky and orphaned")
+        shaky: bool,
+        @cli.Command(help: "Audit every project")
+        all_projects: bool
+    }
+    @cli.Command(help: "Write this project's recorded facts as Markdown, ready to paste into a CLAUDE.md or AGENTS.md")
+    Export {
+        @cli.Command(value_name: "GLOB", help: "Only facts anchored to files this glob names")
+        path: Option<str>,
+        @cli.Command(help: "Only facts whose anchors still match the tree exactly; the shaky, the orphaned and the never-anchored stay home")
+        firm: bool
+    }
+}
+@derive(cli.Value, Copy, Eq) pub enum RecordAxis { Harness, Person }
+
+/// Coordinate AI coding agents across harnesses through a shared work queue and a shared assertion memory, all in one local SQLite database
+@derive(cli.Command)
+@cli.Command(name: "hird", version: "hird 0.3.1")
+pub struct Hird {
+    @cli.Command(value_name: "PATH", help: "Database file to use. Overrides HIRD_DB and the default location")
+    pub db: Option<str>
+    @cli.Command(help: "Copy this hird binary into ~/.local/bin")
+    pub install: bool
+    @cli.Command(help: "Install the hird skill for Codex, Claude Code, Copilot, Gemini, and OpenCode")
+    pub install_skill: bool
+    @cli.Command(value_name: "HARNESS", default_missing: "claude-code", conflicts: "uninstall_usage_hook", help: "Install the optional hook that reports the tokens each task cost, for one harness: claude-code (the default), codex, gemini or opencode")
+    pub install_usage_hook: Option<UsageHook>
+    @cli.Command(value_name: "HARNESS", default_missing: "claude-code", help: "Remove the token-usage hook for one harness (default claude-code)")
+    pub uninstall_usage_hook: Option<UsageHook>
+    pub command: Command
+}
+
+@derive(cli.Value, Copy, Eq) pub enum UsageHook { ClaudeCode, Codex, Gemini, Opencode, Copilot }
+
+/// The hidden commands are other spellings of ones that are listed.
+priv const ALIASES: [(str, str, str); 7] = [
+    ("why", "show", "--why"), ("blame", "show", ""), ("digest", "events", "--digest"), ("handoff", "show", "--brief")
+    ("recall", "show", "--recall"), ("record", "agents", "--record"), ("replay", "ls", "--at")
+]
+
+/// The arguments as `std.cli` reads them: aliases spelled out, `help X` as
+/// `X --help`, and a harness after a usage-hook flag joined to it.
+pub fn canonical(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if (arg == "--install-usage-hook" || arg == "--uninstall-usage-hook") && i < args.len() && !args[i].starts_with("-") {
+            out.push("$arg=${args[i]}")
+            i += 1
+            continue
+        }
+        if arg == "--db" && i < args.len() {
+            out.push(arg)
+            out.push(args[i].clone())
+            i += 1
+            continue
+        }
+        if arg.starts_with("-") { out.push(arg); continue }
+        // The first word that is no option names the command.
+        let rest: Vec<str> = args[i..].to_vec()
+        if arg == "help" {
+            for word in rest { out.push(word.clone()) }
+            out.push("--help")
+            return out
+        }
+        for (alias, real, flag) in ALIASES {
+            if arg == alias {
+                out.push(real.clone())
+                if !flag.is_empty() { out.push(flag.clone()) }
+                arg = ""
+            }
+        }
+        if !arg.is_empty() { out.push(arg) }
+        for word in rest { out.push(word.clone()) }
+        return out
+    }
+    out
+}
+
+test "hidden spellings become the listed commands" {
+    assert canonical(["--db", "x", "why", "3"]) == ["--db", "x", "show", "--why", "3"]
+    assert canonical(["replay", "2h", "--all-projects"]) == ["ls", "--at", "2h", "--all-projects"]
+    assert canonical(["help", "dep", "add"]) == ["dep", "add", "--help"]
+    assert canonical(["--install-usage-hook", "codex"]) == ["--install-usage-hook=codex"]
+    assert canonical(["add", "why", "help"]) == ["add", "why", "help"]
+}

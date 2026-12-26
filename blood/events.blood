@@ -1,0 +1,6 @@
+namespace events
+
+pub fn command(s: session.Session, args: options.EventsArgs) needs { hird.World } fails { db.Refused } { fail db.Refused { msg: "not yet" } }
+
+/// `hird ls --at WHEN`: the board as it stood.
+pub fn replay(s: session.Session, when: str, all_projects: bool) needs { hird.World } fails { db.Refused } { fail db.Refused { msg: "not yet" } }

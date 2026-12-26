@@ -1,0 +1,9 @@
+namespace install
+
+pub fn binary() needs { hird.World } fails { db.Refused } { fail db.Refused { msg: "not yet" } }
+
+pub fn skill() needs { hird.World } fails { db.Refused } { fail db.Refused { msg: "not yet" } }
+
+pub fn usage_hook(target: options.UsageHook) needs { hird.World } fails { db.Refused } { fail db.Refused { msg: "not yet" } }
+
+pub fn remove_usage_hook(target: options.UsageHook) needs { hird.World } fails { db.Refused } { fail db.Refused { msg: "not yet" } }

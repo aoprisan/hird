@@ -49,25 +49,8 @@ impl Sandbox {
     }
 
     /// The command that starts the MCP server, ready for its flags.
-    ///
-    /// `HIRD_MCP_BIN` names another implementation of `hird mcp` to put
-    /// through the same tests, such as the one in `blood/`. Everything else
-    /// still runs the Rust binary, which also creates the database: the other
-    /// server only ever opens one that exists.
     pub fn mcp_command(&self) -> Command {
         let mut cmd = self.command();
-        if let Some(other) = std::env::var_os("HIRD_MCP_BIN") {
-            self.run(&["ls"]);
-            let mut swapped = Command::new(other);
-            swapped.current_dir(self.project());
-            for (name, value) in cmd.get_envs() {
-                match value {
-                    Some(value) => swapped.env(name, value),
-                    None => swapped.env_remove(name),
-                };
-            }
-            cmd = swapped;
-        }
         cmd.arg("mcp");
         cmd
     }
@@ -142,12 +125,18 @@ impl Sandbox {
     }
 }
 
-/// Path to the binary under test, as produced by cargo for this test run.
+/// Path to the binary under test: the one `HIRD_BIN` names, such as the Blood
+/// implementation in `blood/`, or else the one cargo built for this run.
+pub fn bin() -> PathBuf {
+    std::env::var_os("HIRD_BIN").map_or_else(rust_bin, PathBuf::from)
+}
+
+/// The Rust binary, as produced by cargo for this test run.
 ///
 /// Cargo hands integration tests the path of every binary in the package.
 /// Guessing it from where the test executable sits stopped working when
 /// cargo moved test executables out of `target/<profile>/deps`.
-pub fn bin() -> PathBuf {
+pub fn rust_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_hird"))
 }
 

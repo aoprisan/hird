@@ -1,4 +1,4 @@
-/* The few SQLite calls the Blood `hird mcp` makes, with handles as int64 so
+/* The few SQLite calls the Blood `hird` makes, with handles as int64 so
  * no pointer crosses into Blood. Text and blobs are copied both ways. */
 #include "vendor/sqlite3.h"
 #include <stdint.h>
@@ -7,15 +7,15 @@
 #define DB(h) ((sqlite3 *)(intptr_t)(h))
 #define ST(h) ((sqlite3_stmt *)(intptr_t)(h))
 
-/* Never creates a file: the schema belongs to the Rust `hird`. Returns 0 when
- * there is nothing usable at the path. The pragmas are the ones db.rs sets. */
+/* Opens the file at the path, creating an empty one if there is none. Returns 0
+ * when that cannot be done. The pragmas are the ones db.rs sets. */
 int64_t hs_open(const uint8_t *path, size_t n) {
   char name[4096];
   sqlite3 *db = 0;
   if (n >= sizeof name) return 0;
   memcpy(name, path, n);
   name[n] = 0;
-  if (sqlite3_open_v2(name, &db, SQLITE_OPEN_READWRITE, 0) != SQLITE_OK) {
+  if (sqlite3_open_v2(name, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, 0) != SQLITE_OK) {
     sqlite3_close(db);
     return 0;
   }
@@ -61,6 +61,18 @@ void hs_copy(int64_t st, int32_t i, uint8_t *out, size_t cap) {
   const void *p = sqlite3_column_blob(ST(st), i);
   size_t n = (size_t)sqlite3_column_bytes(ST(st), i);
   if (p && n <= cap) memcpy(out, p, n);
+}
+
+/* Runs a script of several statements; 0 when all of it ran. */
+int32_t hs_script(int64_t db, const uint8_t *sql, size_t n) {
+  char *text = sqlite3_malloc64(n + 1);
+  int rc;
+  if (!text) return SQLITE_NOMEM;
+  memcpy(text, sql, n);
+  text[n] = 0;
+  rc = sqlite3_exec(DB(db), text, 0, 0, 0);
+  sqlite3_free(text);
+  return rc;
 }
 
 void hs_finalize(int64_t st) { sqlite3_finalize(ST(st)); }
