@@ -1,112 +1,50 @@
 /// `hird mcp` in Blood: one agent's session on the shared queue, over stdio.
 namespace server
 
-const KNOWN_SCHEMA: i64 = 18
-const USAGE: str = "usage: hird-mcp mcp [--db PATH] [--identity NAME] [--harness NAME] [--project DIR] [--capability LABEL]..."
-
-/// Why the server will not start.
-priv struct Stop { msg: str, code: u8 }
-
-/// What the command line says; it wins over the environment.
-priv struct Flags {
-    db: Option<str> = .None
-    identity: Option<str> = .None
-    harness: Option<str> = .None
-    project: Option<str> = .None
-    capabilities: Vec<str> = []
-}
-
-priv fn flags(args: Vec<str>) -> Flags fails { Stop } {
-    let out = Flags {}
-    let i: u64 = 0
-    while i < args.len() {
-        let arg = args[i].clone()
-        i += 1
-        if arg == "mcp" { continue }
-        let name = text.before(arg, "=").clone()
-        let known: Vec<str> = ["--db", "--identity", "--harness", "--project", "--capability"]
-        if !known.contains(name) { fail Stop { msg: "unexpected argument ${text.quoted(arg)}\n$USAGE", code: 2 } }
-        let value = if arg.len() > name.len() { arg[name.len() + 1..].clone() } else {
-            if i >= args.len() { fail Stop { msg: "$name needs a value\n$USAGE", code: 2 } }
-            i += 1
-            args[i - 1].clone()
-        }
-        if name == "--db" { out.db = .Some(value) }
-        else if name == "--identity" { out.identity = .Some(value) }
-        else if name == "--harness" { out.harness = .Some(value) }
-        else if name == "--project" { out.project = .Some(value) }
-        else { for label in value.split(",") { out.capabilities.push(label.clone()) } }
-    }
-    out
-}
-
-/// Open the database the Rust `hird` keeps. This server never creates or
-/// migrates one, so a schema it was not written for is refused.
-priv fn open(path: str) -> db.Conn needs { std.sys.Fs, db.Sq } fails { Stop } {
-    if !(std.sys.Fs.exists(path) ?? false) {
-        fail Stop { msg: "there is no database at $path yet; run `hird ls` once to create it", code: 1 }
-    }
-    let .Some(c) = db.open(path) else { fail Stop { msg: "cannot open the database at $path", code: 1 } }
-    let found = db.schema_version(c)
-    if found > KNOWN_SCHEMA {
-        fail Stop { msg: "database $path is at schema version $found, but this hird-mcp only knows versions up to $KNOWN_SCHEMA — a newer hird has migrated it. Rebuild this binary from the same release and try again; the database was not changed", code: 1 }
-    }
-    if found < KNOWN_SCHEMA {
-        fail Stop { msg: "database $path is at schema version $found and this hird-mcp needs $KNOWN_SCHEMA; run `hird ls` once to migrate it", code: 1 }
-    }
-    c
-}
-
-priv fn connect(said: Flags) -> session.Session needs { session.Live } fails { Stop } {
-    let settings = config.load(config.default_path()) catch { config.Bad { msg } => { fail Stop { msg, code: 1 } } }
-    let db_path = said.db.clone() ?? config.default_db()
-    let c = open(db_path)?
-    let agent = identity.Agent {
-        harness: identity.clamp(said.harness ?? identity.env("HIRD_HARNESS") ?? "", 32)
-        person: identity.clamp(said.identity ?? identity.env("HIRD_IDENTITY") ?? "", 32)
-        model: identity.model_name(identity.env("HIRD_MODEL") ?? "")
-        session: identity.session_id()
-    }
-    let project = if said.project is .None && identity.env("HIRD_PROJECT") is .Some(dir) { identity.canonical(dir) }
-        else { identity.project_of(identity.canonical(said.project ?? ".")) }
-    let labels = said.capabilities.clone()
-    if labels.is_empty() && identity.env("HIRD_CAPABILITIES") is .Some(raw) {
-        for label in raw.split(",") { labels.push(label.clone()) }
-    }
-    let capabilities = tokens.normalize_all(labels, "capability") catch { db.Refused { msg } => { fail Stop { msg, code: 1 } } }
-    let witness: Option<eyes.Witness> = .None
-    if settings.witness { witness = eyes.discover(project, settings.exhibit) }
-    session.Session { c, db_path, config: settings, agent, project, capabilities, witness, declared: "" }
-}
-
 /// A protocol session in its first state, offering the tools.
-priv fn wire(s: session.Session) -> mcp.Session fails { mcp.Error } {
+priv fn wire(s: session.Session) -> mcp.Session fails { mcp.Error } { opened(prose.instructions(s.setting()), catalog.tools()?)? }
+
+/// The same with these instructions and tools.
+pub fn opened(instructions: str, move tools: Vec<mcp.Tool>) -> mcp.Session fails { mcp.Error } {
     let setup = mcp.Session.Config.new("hird", "0.3.1")
     setup.server.title = .Some("hird work queue & memory")
-    setup.instructions = .Some(prose.instructions(s.setting()))
+    setup.instructions = .Some(instructions.clone())
     setup.cache = mcp.CachePolicy { ttl: .Some(std.time.millis(0)), scope: .Private }
-    mcp.Session.new(move setup, mcp.Catalog.new(tools: catalog.tools()?)?)?
+    mcp.Session.new(move setup, mcp.Catalog.new(tools: move tools)?)?
 }
 
-@derive(std.Json) priv struct Method { method: Option<str> = .None }
+@derive(std.Json) priv struct Opening { method: Option<str> = .None, params: Option<Wanted> = .None }
+@derive(std.Json) priv struct Wanted { @std.Json(rename: "protocolVersion") version: Option<str> = .None }
 
-/// `mcp` opens a session once. The Rust server answers every `initialize`,
-/// so a client that sends another gets a fresh session here too.
-priv fn is_reopening(w: mcp.Session, line: [u8]) -> bool {
-    if w.phase() is .Uninitialized { return false }
-    let said = std.json.decode_bytes<Method>(line) ?? Method {}
-    said.method == .Some("initialize")
+/// The revision an `initialize` asks for; nothing for any other message.
+priv fn greeting(line: [u8]) -> Option<str> {
+    if !(std.bytes.to_str(line) ?? "").contains("\"initialize\"") { return .None }
+    let said = std.json.decode_bytes<Opening>(line) ?? Opening {}
+    if said.method != .Some("initialize") { return .None }
+    if said.params is .Some(wanted) { .Some(wanted.version.clone() ?? "") } else { .Some("") }
+}
+
+/// Send what the session has to say; false once nobody reads it.
+priv fn answer(mut w: mcp.Session, asked: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for frame in w.take_outbound() {
+        let said = revisions.widened(frame.bytes.view_of().to_str() ?? "")
+        if revisions.is_old(asked) { said = revisions.lowered(said, asked) }
+        said.push("\n")
+        if !std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(said))? { return false }
+    }
+    true
 }
 
 /// Answer messages until the client hangs up. Calls run one at a time, in
 /// the order they came, as each finishes before the next line is read.
-priv fn serve(mut s: session.Session) needs { session.Live, std.sys.Stdio } fails { mcp.Error, mcp.stdio.Error, std.sys.IoError } {
+priv fn serve(mut s: session.Session) needs { session.Live, std.sys.Stdio } fails { mcp.Error, std.sys.IoError } {
     let w = wire(s)?
     let framer = mcp.LineFramer.new(w.max_message_bytes())?
-    let out = mcp.stdio.Runner.new()
     let chunk = std.bytes.Bytes.new()
     let line = std.bytes.Bytes.new()
     let client: str = ""
+    // The revision asked for, while an `initialize` is being answered.
+    let asked: str = ""
     loop {
         chunk.clear()
         let got = std.sys.Stdio.read_in(mut chunk)?
@@ -133,10 +71,21 @@ priv fn serve(mut s: session.Session) needs { session.Live, std.sys.Stdio } fail
                 }
             }
             if ready {
-                if is_reopening(w, line.view_of()) { w = wire(s)? }
+                if greeting(line.view_of()) is .Some(version) {
+                    // `mcp` opens a session once. The Rust server answers every
+                    // `initialize`, so another one gets a fresh session here.
+                    if w.phase() is .Uninitialized { } else { w = wire(s)? }
+                    asked = version
+                    if revisions.is_old(asked) {
+                        let raised = revisions.raised(line.view_of().to_str() ?? "", asked)
+                        line.clear()
+                        line.push_str(raised)
+                    }
+                }
                 if w.feed(line.view_of()) is .Some(event) { react(mut s, mut w, mut client, event) }
             }
-            if !out.flush(mut w)? || got == 0 { return }
+            if !answer(mut w, asked)? || got == 0 { return }
+            asked = ""
         }
     }
 }
@@ -149,10 +98,7 @@ priv fn react(mut s: session.Session, mut w: mcp.Session, mut client: str, event
             s.agent.name_from_client(name)
             let result = handlers.answer(mut s, call) catch {
                 db.Refused { msg } => mcp.Tool.Result.error(msg)
-                std.json.Bad { field, expected, .. } => {
-                    let what = if field is .Some(name) { "`$name`: " } else { "" }
-                    mcp.Tool.Result.error("failed to deserialize parameters: ${what}expected $expected")
-                }
+                bad => misread(call.arguments_raw, bad)
             }
             let _ = w.reply_tool(call.id, move result)
         }
@@ -160,24 +106,64 @@ priv fn react(mut s: session.Session, mut w: mcp.Session, mut client: str, event
     }
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host, db.Sq } {
-        try {
-            let s = connect(flags(std.os.args())?)?
-            serve(mut s)?
-            0
-        } catch {
-            Stop { msg, code } => { std.sys.Stdio.eprintln("hird: $msg"); code }
-            mcp.Error { message, .. } => { std.sys.Stdio.eprintln("hird: $message"); 1 }
-            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("hird: cannot read stdin: ${kind.message()}"); 1 }
-            mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("hird: $message"); 1 }
-        }
+/// The answer to a call whose arguments are not what the tool takes, in the
+/// words the Rust server's parser has for it.
+pub fn misread(args: str, bad: std.json.Bad) -> mcp.Tool.Result {
+    if bad.found is .Missing { return mcp.Tool.Result.error("failed to deserialize parameters: missing field `${bad.field ?? ""}`") }
+    let wanted = match bad.expected {
+        "str" => "a string"
+        "bool" => "a boolean"
+        "a list" => "a sequence"
+        "u64" => "usize"
+        _ => bad.expected.clone()
+    }
+    let found = found_at(args, bad.at)
+    let wrong = if wanted == "usize" && found.starts_with("integer") { "value" } else { "type" }
+    mcp.Tool.Result.error("failed to deserialize parameters: invalid $wrong: $found, expected $wanted")
+}
+
+/// What the value at `at` in a JSON text is. A number or a word may be
+/// pointed at from behind.
+priv fn found_at(args: str, at: u64) -> str {
+    let raw = std.bytes.of_str(args)
+    if at < raw.len() {
+        let value = std.json.Cursor.new(raw[at..])
+        if raw[at] == '"' { return "string ${text.quoted(value.as_str() ?? "")}" }
+        if raw[at] == '[' { return "sequence" }
+        if raw[at] == '{' { return "map" }
+    }
+    let from = at
+    let end = at
+    while from > 0 && is_scalar(raw[from - 1]) { from -= 1 }
+    while end < raw.len() && is_scalar(raw[end]) { end += 1 }
+    match args[from..end] {
+        "null" => "null"
+        "true" => "boolean `true`"
+        "false" => "boolean `false`"
+        number if number.contains(".") || number.contains("e") || number.contains("E") => "floating point `$number`"
+        number => "integer `$number`"
     }
 }
 
-test "flags take a value either way" {
-    let f = flags(["mcp", "--harness", "codex", "--capability=a,b", "--capability", "c"])?
-    assert f.harness == .Some("codex") && f.capabilities == ["a", "b", "c"]
-    assert (try flags(["--nope"])).is_err()
-    assert (try flags(["--db"])).is_err()
+priv fn is_scalar(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b == 'E' || b == '.' || b == '+' || b == '-' }
+
+test "arguments of the wrong type are named as Rust names them" {
+    assert found_at(r#"{"seq":1.5}"#, 10) == "floating point `1.5`"
+    assert found_at(r#"{"seq":true}"#, 7) == "boolean `true`"
+    assert found_at(r#"{"seq":"a"}"#, 7) == "string \"a\""
+    assert found_at(r#"{"seq":-3}"#, 9) == "integer `-3`"
+}
+
+pub fn run(db_path: str, said: options.McpArgs) needs { session.Live, std.sys.Stdio } fails { db.Refused } {
+    let s = session.open(db_path, said)?
+    serve(mut s) catch {
+        mcp.Error { message, .. } => { fail db.Refused { msg: message.clone() } }
+        std.sys.IoError { kind, .. } => { fail db.Refused { msg: "cannot read stdin: ${kind.message()}" } }
+    }
+}
+
+test "an opening gives the revision it asks for" {
+    assert greeting(std.bytes.of_str(r#"{"method":"initialize","id":1,"params":{"protocolVersion":"2024-11-05","capabilities":{}}}"#)) == .Some("2024-11-05")
+    assert greeting(std.bytes.of_str(r#"{"method":"initialize"}"#)) == .Some("")
+    assert greeting(std.bytes.of_str(r#"{"method":"tools/call","params":{"name":"\"initialize\""}}"#)) is .None
 }

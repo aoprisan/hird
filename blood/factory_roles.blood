@@ -1,0 +1,82 @@
+/// Roles: what an operator lets a connection do in a factory.
+namespace factory_roles
+
+/// Builders claim work and build it. Reviewers claim reviews of work they
+/// never held. CI reports what the tests said. Humans decide the rest.
+@derive(Copy, Eq, Show) pub enum Role { Builder, Reviewer, Ci, Human }
+
+pub fn all() -> Vec<Role> { [.Builder, .Reviewer, .Ci, .Human] }
+
+pub fn Role.name(r: Role) -> str {
+    match r {
+        .Builder => "builder"
+        .Reviewer => "reviewer"
+        .Ci => "ci"
+        .Human => "human"
+    }
+}
+
+/// The role a word names, or why it names none.
+pub fn parse(raw: str) -> Role fails { db.Refused } {
+    for r in all() { if r.name() == raw.trim() { return r } }
+    fail db.Refused { msg: "unknown role ${text.quoted(raw)}; the roles are builder, reviewer, ci and human" }
+}
+
+/// The roles one connection holds. A worker may build and review, only
+/// never review what it built.
+@derive(Copy, Eq, Show) pub struct Roles {
+    pub builder: bool = false
+    pub reviewer: bool = false
+    pub ci: bool = false
+    pub human: bool = false
+}
+
+pub fn of(held: Vec<Role>) -> Roles {
+    Roles { builder: held.contains(.Builder), reviewer: held.contains(.Reviewer), ci: held.contains(.Ci), human: held.contains(.Human) }
+}
+
+pub fn Roles.has(r: Roles, role: Role) -> bool {
+    match role {
+        .Builder => r.builder
+        .Reviewer => r.reviewer
+        .Ci => r.ci
+        .Human => r.human
+    }
+}
+
+pub fn Roles.any(r: Roles, wanted: Vec<Role>) -> bool {
+    for role in wanted { if r.has(role) { return true } }
+    false
+}
+
+pub fn Roles.names(r: Roles) -> Vec<str> {
+    let out: Vec<str> = []
+    for role in all() { if r.has(role) { out.push(role.name()) } }
+    out
+}
+
+/// `builder+reviewer`, or `no role`.
+pub fn Roles.describe(r: Roles) -> str {
+    let held = r.names()
+    if held.is_empty() { "no role" } else { std.text.join(held, "+") }
+}
+
+/// What a move asks for: "the ci role", "one of the ci, human roles".
+pub fn needed(roles: Vec<Role>) -> str {
+    let names: Vec<str> = []
+    for role in roles { names.push(role.name()) }
+    let listed = std.text.join(names, ", ")
+    if names.len() == 1 { "the $listed role" } else { "one of the $listed roles" }
+}
+
+test "roles parse by name and refuse anything else" {
+    assert parse(" reviewer ")? == .Reviewer
+    let .Err(why) = try parse("admin") else { fail db.Refused { msg: "admin is a role" } }
+    assert why.msg == "unknown role \"admin\"; the roles are builder, reviewer, ci and human"
+}
+
+test "a role set prints in a stable order" {
+    assert of([.Reviewer, .Builder]).describe() == "builder+reviewer"
+    assert Roles {}.describe() == "no role"
+    assert needed([.Ci]) == "the ci role" && needed([.Ci, .Human]) == "one of the ci, human roles"
+}

@@ -1,0 +1,220 @@
+/// `/watch`: the factory floor in a browser. It only reads. The page holds no
+/// data and is served to anyone; the data needs a token from the roster, and
+/// no answer ever shows one.
+namespace watch
+
+/// How much of the trail a page starts with, and how much of it one poll may
+/// catch up on.
+const TAIL: i64 = 120
+const CATCH_UP: i64 = 500
+
+/// The roster and the queue, as the floor sees them.
+pub struct Floor {
+    /// Without a factory in it stages are still worked out, under the default
+    /// policy, and the page says the factory is off.
+    pub roster: roster.Roster
+    /// Who sweeps lapsed leases and announces them.
+    pub keeper: session.Session
+}
+
+/// The answer to a request under `/watch`, or nothing when the path is no
+/// part of it.
+pub fn Floor.answer(f: Floor, ask: streamable.Ask) -> Option<streamable.Answer> needs { session.Live } {
+    let reads = ask.method == "GET" || ask.method == "HEAD"
+    if ask.path == "/watch" {
+        if !reads { return .Some(refused_method()) }
+        return .Some(streamable.typed(200, "text/html; charset=utf-8", watch_page.HTML))
+    }
+    if ask.path == "/watch/api/floor" {
+        if !reads { return .Some(refused_method()) }
+        let after = parse_after(ask.query) catch {
+            db.Refused { msg } => { return .Some(streamable.words(400, "Failed to deserialize query string: $msg")) }
+        }
+        return .Some(f.floor(ask, after))
+    }
+    if !ask.path.starts_with("/watch/api/task/") { return .None }
+    let named = ask.path[16..].clone()
+    if named.is_empty() || named.contains("/") { return .None }
+    if !reads { return .Some(refused_method()) }
+    let .Some(plain) = unescaped(named, false) else {
+        return .Some(streamable.words(400, "Invalid URL: Invalid UTF-8 in `seq`"))
+    }
+    let seq = whole(plain) catch { db.Refused { .. } => { return .Some(streamable.words(400, "Invalid URL: Cannot parse `$plain` to a `i64`")) } }
+    .Some(f.task(ask, seq))
+}
+
+pub fn unauthorized() -> streamable.Answer {
+    streamable.words(401, "this queue is not open to unnamed callers\n").with("www-authenticate", "Bearer realm=\"hird\"")
+}
+
+priv fn refused_method() -> streamable.Answer { streamable.plain(405, "").with("allow", "GET,HEAD") }
+
+priv fn failed(status: u16, msg: str) -> streamable.Answer {
+    let o = reply.new()
+    o.put("error", msg)
+    streamable.json(status, o.done())
+}
+
+priv fn Floor.floor(f: Floor, ask: streamable.Ask, after: Option<i64>) -> streamable.Answer needs { session.Live } {
+    let .Some(at) = f.roster.caller(ask) else { return unauthorized() }
+    // Sweep first, so what the page draws is what a claim would now find.
+    f.keeper.announce_expired(tasks.sweep_leases(f.keeper.c) ?? [])
+    match (try f.drawn(f.roster.workers[at], after)) {
+        .Ok(body) => streamable.json(200, body)
+        .Err(e) => failed(500, e.msg)
+    }
+}
+
+/// Everything the page draws, in one answer.
+pub fn Floor.drawn(f: Floor, me: roster.Worker, after: Option<i64>) -> str needs { session.Live } fails { db.Refused } {
+    let c = f.keeper.c
+    let project = me.project.clone()
+    let o = reply.new()
+    let rows = [row.json() for row in factory.board(c, .Some(project.clone()))?]
+    let marks = audit.trail(c, .Some(project.clone()), after, if after is .Some(_) { CATCH_UP } else { TAIL })?
+    o.put("now", text.now())
+    o.put("project", project)
+    o.bool("factory", f.roster.factory is .Some(_))
+    o.raw("policy", (f.roster.factory ?? factory_policy.Policy {}).json())
+    o.raw("me", member(me, .None))
+    o.array("crew", f.crew(project)?)
+    o.array("board", rows)
+    let trail: Vec<str> = []
+    let cursor = after
+    for mark in marks {
+        cursor = .Some(mark.cursor)
+        let m = reply.new()
+        m.int("cursor", mark.cursor)
+        m.int("seq", mark.seq)
+        m.put("title", mark.title)
+        mark.line.write(mut m)
+        trail.push(m.done())
+    }
+    o.array("trail", trail)
+    match cursor {
+        .Some(at) => o.int("cursor", at)
+        .None => o.raw("cursor", "null")
+    }
+    o.done()
+}
+
+/// The project's workers, each once however many tokens one person holds
+/// for one harness.
+priv fn Floor.crew(f: Floor, project: str) -> Vec<str> needs { db.Sq } fails { db.Refused } {
+    let seen: Vec<(str, u64)> = []
+    for i in 0..f.roster.workers.len() {
+        let w = f.roster.workers[i].clone()
+        if w.project != project { continue }
+        let start = prefix(w)
+        let known = false
+        for (other, _) in seen { if other == start { known = true } }
+        if !known { seen.push((start, i)) }
+    }
+    seen.sort_by_key { pair => pair.0.clone() }
+    let out: Vec<str> = []
+    for (start, i) in seen { out.push(member(f.roster.workers[i], audit.last_seen(f.keeper.c, start)?)) }
+    out
+}
+
+/// One worker as the floor shows it: never its token.
+priv fn member(w: roster.Worker, last_seen: Option<str>) -> str {
+    let o = reply.new()
+    o.put("identity", w.identity)
+    o.maybe("harness", w.harness)
+    o.array("roles", handlers.quoted(w.roles.names()))
+    o.maybe("model", w.model)
+    o.put("prefix", prefix(w))
+    o.maybe("last_seen", last_seen)
+    o.done()
+}
+
+/// The start every actor name of a worker's sessions shares.
+priv fn prefix(w: roster.Worker) -> str {
+    let person = identity.clamp(w.identity, 32)
+    let .Some(harness) = w.harness else { return "${person ?? w.identity}/" }
+    identity.Agent { harness: .Some(harness.clone()), person, model: .None, session: "" }.actor()
+}
+
+priv fn Floor.task(f: Floor, ask: streamable.Ask, seq: i64) -> streamable.Answer needs { session.Live } {
+    let .Some(at) = f.roster.caller(ask) else { return unauthorized() }
+    let missing = "task $seq not found"
+    let found = try tasks.get(f.keeper.c, seq)
+    match found {
+        .Err(e) => failed(if e.msg == missing { 404 } else { 422 }, e.msg)
+        .Ok(task) => {
+            if task.project != f.roster.workers[at].project { return failed(404, missing) }
+            match (try factory.view(f.keeper.c, seq)) {
+                .Ok(view) => streamable.json(200, view.json())
+                .Err(e) => failed(422, e.msg)
+            }
+        }
+    }
+}
+
+// Reading a URL.
+
+/// The `after` of a floor's query, the last cursor the page has.
+priv fn parse_after(query: str) -> Option<i64> fails { db.Refused } {
+    let out: Option<i64> = .None
+    for pair in query.split("&") {
+        if pair.is_empty() { continue }
+        let at = pair.find("=") ?? pair.len()
+        if (unescaped(pair[0..at], true) ?? "") != "after" { continue }
+        if out is .Some(_) { fail db.Refused { msg: "duplicate field `after`" } }
+        let raw = if at < pair.len() { pair[at + 1..].clone() } else { "" }
+        out = .Some(whole(unescaped(raw, true) ?? raw) catch { db.Refused { msg } => { fail db.Refused { msg: "after: $msg" } } })
+    }
+    out
+}
+
+/// A whole number, or why not in the words Rust has for it.
+pub fn whole(raw: str) -> i64 fails { db.Refused } {
+    if raw.is_empty() { fail db.Refused { msg: "cannot parse integer from empty string" } }
+    let digits = if raw.starts_with("-") || raw.starts_with("+") { raw[1..].clone() } else { raw.clone() }
+    let bad = digits.is_empty()
+    for b in std.bytes.of_str(digits) { if b < '0' || b > '9' { bad = true } }
+    if bad { fail db.Refused { msg: "invalid digit found in string" } }
+    let minus = raw.starts_with("-")
+    let n: i64 = 0
+    for b in std.bytes.of_str(digits) {
+        let d = (b - '0').to_i64()
+        if minus && n < (std.i64.MIN + d) / 10 { fail db.Refused { msg: "number too small to fit in target type" } }
+        if !minus && n > (std.i64.MAX - d) / 10 { fail db.Refused { msg: "number too large to fit in target type" } }
+        n = if minus { n * 10 - d } else { n * 10 + d }
+    }
+    n
+}
+
+/// `%41` and, in a query, `+` as what they stand for.
+priv fn unescaped(raw: str, is_query: bool) -> Option<str> {
+    let bytes = std.bytes.of_str(raw)
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let b = bytes[at]
+        if b == '%' && at + 2 < bytes.len() {
+            let high = hex(bytes[at + 1])
+            let low = hex(bytes[at + 2])
+            if high < 16 && low < 16 {
+                out.push(high * 16 + low)
+                at += 3
+                continue
+            }
+        }
+        out.push(if is_query && b == '+' { ' ' } else { b })
+        at += 1
+    }
+    (try std.bytes.to_str(out)).ok()
+}
+
+priv fn hex(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { 16 }
+}
+
+test "numbers in a URL are read as Rust reads them" {
+    assert whole("-9223372036854775808")? == std.i64.MIN && whole("+7")? == 7
+    for (raw, why) in [("", "cannot parse integer from empty string"), ("-", "invalid digit found in string"), ("9223372036854775808", "number too large to fit in target type"), ("-9223372036854775809", "number too small to fit in target type")] {
+        assert (try whole(raw)) == .Err(db.Refused { msg: why.clone() })
+    }
+    assert parse_after("x=1&%61fter=%2B3")? == .Some(3) && parse_after("")? is .None
+}

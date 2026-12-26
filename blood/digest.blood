@@ -1,0 +1,189 @@
+/// What happened on the board while nobody was looking: a run of events,
+/// folded by what it means rather than when it landed.
+namespace digest
+
+/// One task's worth of news.
+pub struct News {
+    pub seq: i64
+    pub title: str
+    pub project: str
+    pub filed: bool = false
+    pub finished: Option<str> = .None
+    pub failed: Option<str> = .None
+    pub cancelled: bool = false
+    /// The findings a review sent it back with.
+    pub sent_back: Option<str> = .None
+    pub upheld: bool = false
+    pub reopened: Option<str> = .None
+    pub asked: Option<str> = .None
+    pub expired: Vec<str> = []
+    pub released: Vec<str> = []
+    pub claimed_by: Vec<str> = []
+    /// Whether somebody still holds it when the run ends.
+    pub held: bool = false
+    pub changed: Vec<str> = []
+    pub shifted: bool = false
+}
+
+/// Fold a run of events, oldest first, into news in task order.
+pub fn fold(list: Vec<events.Event>) -> Vec<News> {
+    let out: Vec<News> = []
+    let place: std.Map<i64, u64> = std.Map.new()
+    for event in list {
+        if !place.contains(event.seq) {
+            place.insert(event.seq, out.len())
+            out.push(News { seq: event.seq, title: event.title.clone(), project: event.project.clone() })
+        }
+        out[place.lookup(event.seq) ?? 0].take(event)
+    }
+    out.sort_by_key { news => news.seq }
+    out
+}
+
+priv fn News.take(mut n: News, event: events.Event) {
+    let detail = event.detail.trim()
+    let kind = event.kind.clone()
+    let ends: Vec<str> = ["completed", "failed", "cancelled", "reopened", "asked", "lease_expired", "released"]
+    if ends.contains(kind) { n.held = false }
+    if kind == "created" { n.filed = true }
+    else if kind == "claimed" {
+        n.claimed_by.push(event.actor.clone())
+        n.held = true
+        n.asked = .None
+    }
+    else if kind == "completed" {
+        n.finished = .Some(detail)
+        n.failed = .None
+        n.sent_back = .None
+    }
+    else if kind == "failed" {
+        n.failed = .Some(detail)
+        n.finished = .None
+    }
+    else if kind == "cancelled" { n.cancelled = true }
+    else if kind == "reopened" {
+        n.finished = .None
+        n.failed = .None
+        n.cancelled = false
+        if (try detail.strip_prefix("sent back by review ")).ok() is .Some(rest) {
+            n.sent_back = .Some(match (try rest.split_once(": ")).ok() {
+                .Some(cut) => cut.after.clone()
+                .None => rest.clone()
+            })
+            n.upheld = false
+        } else { n.reopened = .Some(detail) }
+    }
+    else if kind == "reviewed" && detail.starts_with("upheld by review") {
+        n.upheld = true
+        n.sent_back = .None
+    }
+    else if kind == "asked" { n.asked = .Some(detail) }
+    else if kind == "answered" { n.asked = .None }
+    else if kind == "lease_expired" { n.expired.push(lapsed_holder(detail)) }
+    else if kind == "released" { n.released.push(event.actor.clone()) }
+    else if kind == "witnessed" {
+        for path in seen_paths(detail) { if !n.changed.contains(path) { n.changed.push(path.clone()) } }
+    }
+    else if kind == "ground_shifted" { n.shifted = true }
+}
+
+priv fn lapsed_holder(detail: str) -> str {
+    let said = detail.strip_prefix("lease held by ") ?? { return "unknown" }
+    let cut = said.split_once(" ") ?? { return "unknown" }
+    cut.before.clone()
+}
+
+priv fn seen_paths(detail: str) -> Vec<str> {
+    let said = detail.strip_prefix("saw ") ?? { return [] }
+    let list = said.strip_suffix(" change") ?? { return [] }
+    list.split(", ")
+}
+
+/// The news as paragraphs, a heading for each kind of it.
+pub fn render(news: Vec<News>, all_projects: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let headings: Vec<str> = ["finished", "sent back", "failed", "waiting on you", "leases expired", "handed back", "ground shifted", "reopened", "cancelled", "claimed", "filed"]
+    for heading in headings {
+        let lines: Vec<str> = []
+        for n in news {
+            let where_ = if all_projects { "  [${n.project}]" } else { "" }
+            let name = "#${n.seq} ${text.truncate(n.title, 56)}$where_"
+            if n.under(heading, name) is .Some(line) { lines.push("  $line") }
+        }
+        if !lines.is_empty() { out.push("$heading\n${std.text.join(lines, "\n")}") }
+    }
+    out
+}
+
+/// What a task has to say under one heading, if anything.
+priv fn News.under(n: News, heading: str, name: str) -> Option<str> {
+    match heading {
+        "finished" => match n.finished {
+            .Some(result) => .Some("$name${if n.upheld { "  (upheld)" } else { "" }}\n      ${text.truncate(result, 80)}")
+            .None => .None
+        }
+        "sent back" => match n.sent_back {
+            .Some(findings) => .Some("$name\n      ${text.truncate(findings, 80)}")
+            .None => .None
+        }
+        "failed" => match n.failed {
+            .Some(reason) => .Some("$name\n      ${text.truncate(reason, 80)}")
+            .None => .None
+        }
+        "waiting on you" => match n.asked {
+            .Some(question) => .Some("$name\n      ${text.truncate(question, 80)}\n      hird answer ${n.seq} <ANSWER>")
+            .None => .None
+        }
+        "leases expired" => if n.expired.is_empty() { .None } else { .Some("$name   held by ${std.text.join(n.expired, ", ")}") }
+        "handed back" => if n.released.is_empty() { .None } else { .Some("$name   by ${std.text.join(n.released, ", ")}") }
+        "ground shifted" => if n.shifted { .Some(name.clone()) } else { .None }
+        "reopened" => match n.reopened {
+            .Some(reason) => .Some("$name   ${text.truncate(reason, 60)}")
+            .None => .None
+        }
+        "cancelled" => if n.cancelled { .Some(name.clone()) } else { .None }
+        "claimed" => if n.held { .Some("$name   ${n.hands()}") } else { .None }
+        "filed" => if n.filed && n.claimed_by.is_empty() { .Some(name.clone()) } else { .None }
+        _ => .None
+    }
+}
+
+/// Who holds it, after how many others, and what has moved meanwhile.
+priv fn News.hands(n: News) -> str {
+    let count = n.claimed_by.len()
+    let out = n.claimed_by[count - 1].clone()
+    if count > 1 { out.push(" ($count hands)") }
+    let files = n.changed.len()
+    if files > 0 { out.push(", $files ${if files == 1 { "file changed" } else { "files changed" }}") }
+    out
+}
+
+priv fn ev(cursor: i64, seq: i64, kind: str, actor: str, detail: str) -> events.Event {
+    events.Event { cursor, at: "2026-08-14T10:00:00.000Z", actor: actor.clone(), kind: kind.clone(), detail: detail.clone(), seq, title: "task $seq", project: "/p" }
+}
+
+test "a finished task is finished and a sent back one is not" {
+    let news = fold([
+        ev(1, 1, "created", "cli", ""), ev(2, 1, "claimed", "codex:1", "")
+        ev(3, 1, "witnessed", "codex:1", "saw src/a.rs, src/b.rs change"), ev(4, 1, "completed", "codex:1", "ported it")
+        ev(5, 2, "completed", "claude:2", "reviewed"), ev(6, 1, "reopened", "claude:2", "sent back by review 2: tests missing")
+        ev(7, 3, "created", "cli", "")
+    ])
+    assert news[0].finished is .None && news[0].sent_back == .Some("tests missing")
+    assert news[0].changed == ["src/a.rs", "src/b.rs"]
+    assert render(news, false) == ["finished\n  #2 task 2\n      reviewed", "sent back\n  #1 task 1\n      tests missing", "filed\n  #3 task 3"]
+}
+
+test "a question waits until answered and an expiry names the holder" {
+    let news = fold([
+        ev(1, 1, "asked", "codex:1", "which port?"), ev(2, 2, "asked", "codex:1", "which db?"), ev(3, 2, "answered", "cli", "sqlite")
+        ev(4, 3, "lease_expired", "hird", "lease held by copilot:9 expired; task returned to open")
+    ])
+    assert render(news, true) == ["waiting on you\n  #1 task 1  [/p]\n      which port?\n      hird answer 1 <ANSWER>", "leases expired\n  #3 task 3  [/p]   held by copilot:9"]
+    assert render(fold([]), false).is_empty()
+}
+
+test "a held task names its last holder" {
+    let news = fold([ev(1, 1, "claimed", "a:1", ""), ev(2, 1, "released", "a:1", ""), ev(3, 1, "claimed", "b:2", ""), ev(4, 1, "witnessed", "b:2", "saw x change")])
+    assert render(news, false) == ["handed back\n  #1 task 1   by a:1", "claimed\n  #1 task 1   b:2 (2 hands), 1 file changed"]
+}

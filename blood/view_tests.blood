@@ -1,0 +1,121 @@
+namespace view
+
+/// The grid as text, for tests.
+priv fn read(g: terminal.Grid) -> str {
+    let out: str = ""
+    for row in 0..g.rows {
+        for col in 0..g.cols { out.push(terminal.cell_text(g, col, row)) }
+        out.push("\n")
+    }
+    out
+}
+
+/// A board over a scratch database: a finished task, one that waits for two
+/// others, and one that is urgent and tagged.
+priv fn seeded() -> desk.Desk needs { session.Live } fails { db.Refused } {
+    let agent = identity.Agent { harness: .None, person: .None, model: .None, session: "s" }
+    let c = db.connect(":memory:")?
+    let settings = config.parse("witness = false") catch { config.Bad { msg } => { fail db.Refused { msg } } }
+    let s = session.Session { c, db_path: ":memory:", config: settings, agent, project: "/work/demo", capabilities: [], witness: .None, declared: "" }
+    for (title, priority) in [("Schema", 0i64), ("Repository", 0i64), ("Interface", 0i64), ("Urgent", 5i64)] {
+        db.tx(c) { let _ = tasks.create(c, s.project, title, "do it", priority, "cli")? }?
+    }
+    let _ = deps.add(c, 3, 1, "cli")?
+    let _ = deps.add(c, 3, 2, "cli")?
+    db.tx(c) { labels.set_tags(c, tasks.get(c, 4)?.id, ["infra"], "cli", text.now())? }?
+    let d = desk.new(move s)
+    d.refresh()?
+    d
+}
+
+priv fn screen(d: desk.Desk, w: u64, h: u64) -> str needs { std.sys.Clock } {
+    let g = terminal.new_grid(w, h)
+    draw(mut g, d, std.sys.Clock.wall())
+    read(g)
+}
+
+priv fn typed(mut d: desk.Desk, said: str) needs { session.Live } fails { db.Refused } {
+    for c in said.chars() { d.press(.Char(c))? }
+}
+
+test "the board draws its columns, cards and counts" {
+    provide { std.sys.Host, db.Sq } {
+        let d = seeded()?
+        let seen = screen(d, 130, 20)
+        for part in [" Queue ", "Open 4", "Claimed / In-progress 0", "#4 ▲5 Urgent", "tags infra", "#3 Interface", "waits #1 #2", "4 open", "3 ready"] {
+            assert seen.contains(part)
+        }
+    }
+}
+
+test "every screen survives a tiny terminal" {
+    provide { std.sys.Host, db.Sq } {
+        let d = seeded()?
+        for _ in 0..5 {
+            for (w, h) in [(1u64, 1u64), (2, 3), (9, 4), (30, 2), (47, 11)] { assert !screen(d, w, h).is_empty() }
+            typed(mut d, "?")?
+            assert !screen(d, 5, 3).is_empty()
+            d.press(.Esc)?
+            d.press(.Tab)?
+        }
+    }
+}
+
+test "a task typed into the prompt is filed, and letters there are not commands" {
+    provide { std.sys.Host, db.Sq } {
+        let d = seeded()?
+        typed(mut d, "aquick")?
+        assert !d.quit && screen(d, 100, 20).contains("title  quick▌")
+        d.press(.Enter)?
+        assert screen(d, 130, 20).contains("#5 quick")
+        assert db.texts(d.s.c, "SELECT actor FROM task_events WHERE kind = 'created' ORDER BY id DESC LIMIT 1", [])? == ["tui"]
+        typed(mut d, "q")?
+        assert d.quit
+    }
+}
+
+test "focusing a tag narrows the board until escape lets go" {
+    provide { std.sys.Host, db.Sq } {
+        let d = seeded()?
+        typed(mut d, "tinf")?
+        d.press(.Tab)?
+        d.press(.Enter)?
+        assert d.tasks.len() == 1
+        // Any next key puts the bar back in place of the message.
+        typed(mut d, "j")?
+        assert screen(d, 130, 20).contains("tagged infra (Esc: all)")
+        d.press(.Esc)?
+        assert d.tasks.len() == 4
+    }
+}
+
+test "the graph has a column per wave and lights what the selection waits for" {
+    provide { std.sys.Host, db.Sq } {
+        let d = seeded()?
+        for _ in 0..3 { d.press(.Tab)? }
+        typed(mut d, "l")?
+        let seen = screen(d, 120, 20)
+        assert seen.contains("▶ the selected task waits for this") && seen.contains("#3 Interface")
+        // Too narrow for both waves: the window follows the cursor.
+        assert screen(d, 30, 20).contains("◀") && !screen(d, 30, 20).contains("Schema")
+    }
+}
+
+test "memory says where facts come from, and replaces one" {
+    provide { std.sys.Host, db.Sq } {
+        let d = seeded()?
+        d.press(.Tab)?
+        assert screen(d, 100, 20).contains("nothing recorded yet")
+        let _ = db.exec(d.s.c, "INSERT INTO assertions (id, project, content, tags, actor, created_at) VALUES ('A1', ?1, 'old fact', 'x', 'cli', ?2)", [db.t(d.s.project), db.t(text.now())])?
+        d.refresh()?
+        assert screen(d, 100, 20).contains("old fact")
+        typed(mut d, "dnew fact")?
+        d.press(.Enter)?
+        let seen = screen(d, 100, 20)
+        assert seen.contains("new fact") && !seen.contains("old fact")
+    }
+}
+
+test "long paths keep their tail" {
+    assert shorten("/home/me/work/hird") == "…/work/hird" && shorten("/a/b") == "/a/b" && shorten("x") == "x"
+}

@@ -70,8 +70,9 @@ pub fn standing(c: db.Conn, project: Option<str>) -> std.Map<i64, str> needs { d
 }
 
 /// Carry a finished review's verdict to the work it judged. A review needs
-/// one and nothing else may have one.
-pub fn deliver(c: db.Conn, review: model.Task, verdict: Option<str>, actor: str, result: str, escalate_after: i64) -> Vec<Delivered> needs { db.Store } fails { db.Refused } {
+/// one and nothing else may have one. `outcome` is what work sent back is
+/// put on record as.
+pub fn deliver(c: db.Conn, review: model.Task, verdict: Option<str>, actor: str, result: str, escalate_after: i64, outcome: str) -> Vec<Delivered> needs { db.Store } fails { db.Refused } {
     let judged = db.rows(c, r#"SELECT t.seq, t.id, t.status FROM task_recusals r
          JOIN tasks t ON t.id = r.from_task_id
          WHERE r.task_id = ?1 ORDER BY t.seq"#, [db.t(review.id)])?
@@ -115,11 +116,63 @@ pub fn deliver(c: db.Conn, review: model.Task, verdict: Option<str>, actor: str,
             for dependent in live {
                 audit.event(c, dependent, now, actor, "ground_shifted", "task $work_seq, which this task builds on, was sent back by review ${review.seq} and reopened")?
             }
-            attempts.record(c, work_id, worker, "sent_back", "review ${review.seq}", actor, result, escalate_after)?
+            attempts.record(c, work_id, worker, outcome, "review ${review.seq}", actor, result, escalate_after)?
         } else {
             audit.event(c, work_id, now, actor, "reviewed", "sent back by review ${review.seq}, but the work is $status; left as it is")?
         }
         out.push(Delivered { seq: work_seq, upheld, reopened })
     }
     out
+}
+
+/// How one harness, or one person, stands in the record.
+pub struct Row {
+    pub who: str
+    pub judged: i64 = 0
+    pub upheld: i64 = 0
+    pub sent_back: i64 = 0
+    pub first_pass: i64 = 0
+    pub tasks_judged: i64 = 0
+    pub upheld_given: i64 = 0
+    pub sent_back_given: i64 = 0
+}
+
+/// The record, by harness or by person. Reading by person leaves out the
+/// actors that name nobody.
+pub fn record(c: db.Conn, project: Option<str>, by_person: bool) -> Vec<Row> needs { db.Sq } fails { db.Refused } {
+    let known: std.Map<str, Row> = std.Map.new()
+    let judged: Vec<str> = []
+    let found = db.rows(c, r#"SELECT v.worker, v.reviewer, v.verdict, v.task_id FROM task_verdicts v
+             JOIN tasks t ON t.id = v.task_id
+             WHERE (?1 IS NULL OR t.project = ?1) ORDER BY v.at ASC, v.id ASC"#, [db.opt(project)])?
+    for row in found {
+        let upheld = row.text(2) == "upheld"
+        if !row.text(0).is_empty() && side(row.text(0), by_person) is .Some(who) {
+            let r = known.lookup(who) ?? Row { who: who.clone() }
+            r.judged += 1
+            if upheld { r.upheld += 1 } else { r.sent_back += 1 }
+            // The first verdict on a task judges the work before any rework.
+            if !judged.contains(row.text(3)) {
+                judged.push(row.text(3))
+                r.tasks_judged += 1
+                if upheld { r.first_pass += 1 }
+            }
+            known.insert(who.clone(), r)
+        }
+        if side(row.text(1), by_person) is .Some(who) {
+            let r = known.lookup(who) ?? Row { who: who.clone() }
+            if upheld { r.upheld_given += 1 } else { r.sent_back_given += 1 }
+            known.insert(who.clone(), r)
+        }
+    }
+    let out = known.values()
+    out.sort_by_key { r => r.who.clone() }
+    out
+}
+
+priv fn side(actor: str, person: bool) -> Option<str> {
+    if !person { return .Some(identity.harness_of(actor).clone()) }
+    let what = text.before(actor, ":")
+    let who = text.before(what, "/")
+    if who.is_empty() || who == what { .None } else { .Some(who.clone()) }
 }

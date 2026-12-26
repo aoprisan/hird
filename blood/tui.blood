@@ -1,0 +1,69 @@
+/// `hird tui`: the board in a terminal, over the same file the agents write.
+/// There is no daemon to tell it of changes, so it reads twice a second.
+namespace tui
+
+/// The terminal itself, beside what any command may reach.
+pub bundle Place = { hird.World, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+
+pub fn run(db_path: str) needs { Place } fails { db.Refused } {
+    let d = desk.new(session.open(db_path, options.McpArgs {})?)
+    d.refresh()?
+    // Without Kitty's keyboard protocol every key is one plain character.
+    let h = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false })
+    if !h.is_tty() {
+        let _ = terminal.Host.close(move h)
+        fail db.Refused { msg: "hird tui needs a terminal to draw on" }
+    }
+    // The terminal goes back to how it was before any failure is told.
+    let outcome = try { attend(mut h, mut d)? }
+    let _ = terminal.Host.close(move h)
+    outcome?
+}
+
+/// Draw, wait for a key or the next poll, and again, until told to quit.
+priv fn attend(mut h: terminal.Host, mut d: desk.Desk) needs { Place } fails { db.Refused } {
+    let size = h.size()
+    let u = terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, size.ws_col, size.ws_row)
+    let input: [u8; 4096] = [0u8; 4096]
+    let frame: u64 = 0
+    while !d.quit {
+        terminal.clear(mut u.grid)
+        view.draw(mut u.grid, d, std.sys.Clock.wall())
+        frame += 1
+        let bytes = u.present(frame)
+        if !h.show(mut u, bytes) { return }
+        let got = h.read(u.wait_deadline(h.now() + desk.POLL.to_u64()), mut input)
+        if got < 0 { return }
+        u.keys_from_host(h)
+        while !d.quit {
+            let event = u.read_event_at(input[0..got.to_u64()], h.now())
+            if event is .None { break }
+            if event is .Key { code, mods, kind, .. } && kind != terminal.KEY_RELEASE {
+                // Ctrl-C quits from anywhere.
+                if code == 'c' && (mods & terminal.MOD_CTRL) != 0 { return }
+                if key_of(code, mods) is .Some(key) { d.press(key)? }
+            }
+            if event is .Paste(span) {
+                // Pasted text is text: it reaches a prompt, never the board.
+                let pasted = u.rx.view_of()[span.off.to_u64()..(span.off + span.len).to_u64()].to_str() ?? ""
+                for c in pasted.chars() { if d.mode.is_typing() && c.to_u64() >= 32 { d.press(.Char(c))? } }
+            }
+        }
+        if d.is_due(std.sys.Clock.wall()) { d.refresh()? }
+    }
+}
+
+priv fn key_of(code: u32, mods: u8) -> Option<desk.Key> {
+    if code == terminal.KEY_ENTER { return .Some(.Enter) }
+    if code == terminal.KEY_ESCAPE { return .Some(.Esc) }
+    if code == terminal.KEY_BACKSPACE { return .Some(.Backspace) }
+    if code == terminal.KEY_TAB { return .Some(if (mods & terminal.MOD_SHIFT) != 0 { .BackTab } else { .Tab }) }
+    if code == terminal.KEY_UP { return .Some(.Up) }
+    if code == terminal.KEY_DOWN { return .Some(.Down) }
+    if code == terminal.KEY_LEFT { return .Some(.Left) }
+    if code == terminal.KEY_RIGHT { return .Some(.Right) }
+    if code == terminal.KEY_HOME { return .Some(.Home) }
+    if code == terminal.KEY_END { return .Some(.End) }
+    if code < 32 || (code >= 57344 && code < 63744) { return .None }
+    match std.text.Char.check(code) { .Some(c) => .Some(.Char(c)), .None => .None }
+}

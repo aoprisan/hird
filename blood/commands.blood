@@ -1,0 +1,181 @@
+/// Every command that does one thing and exits.
+namespace commands
+
+pub fn run(command: options.Command, db_path: str) needs { hird.World } fails { db.Refused } {
+    let s = session.open(db_path, options.McpArgs {})?
+    s.sweep_announcing()
+    let c = s.c
+    match command {
+        .Add(args) => add(s, args)?
+        .Ls(args) => board.ls(s, args)?
+        .Show(args) => show.command(s, args)?
+        .Diff { seq, path, tenure } => show.diff(s, seq, path, tenure)?
+        .Salvage { seq, path, baseline, tenure, out, force } => show.salvage(s, show.Rescue { seq, path: path.clone(), baseline, round: tenure, to: out.clone(), force })?
+        .Cancel { seq, reason } => {
+            let _ = tasks.cancel(c, seq, session.HUMAN, reason)?
+            hird.say("task $seq cancelled\n")
+        }
+        .Reopen { seq, reason } => {
+            let _ = tasks.reopen(c, seq, session.HUMAN, reason)?
+            hird.say("task $seq reopened\n")
+            s.announce_claimable("reopened", seq)
+        }
+        .Link { seq, branch, worktree, pr_url } => link(s, seq, links.Change { branch: branch.clone(), worktree: worktree.clone(), pr_url: pr_url.clone() })?
+        .Answer { seq, answer } => {
+            let asked = questions.answer(c, seq, session.HUMAN, answer)?
+            hird.say("task $seq answered\n  question  ${asked.question}\n  answer    ${asked.answer ?? ""}\n")
+            s.announce_claimable("answered", seq)
+        }
+        .Recess { reason, project } => stand_down(s, project_named(s, project), reason)?
+        .Resume { project } => resume(s, project_named(s, project))?
+        .Dep(args) => dep(s, args)?
+        .Plan(args) => plans.command(s, args)?
+        .Group(args) => board.group_command(s, args)?
+        .Graph(args) => graph.command(s, args)?
+        .Scope(args) => files(s, args)?
+        .Require(args) => required(s, args)?
+        .Tag(args) => board.tag_command(s, args)?
+        .Agents(args) => board.agents(s, args)?
+        .Recuse(args) => recuse(s, args)?
+        .Events(args) => events.command(s, args)?
+        .Mem(args) => facts.command(s, args)?
+        _ => { fail db.Refused { msg: "this command is not one of these; it is a bug in hird" } }
+    }
+}
+
+/// The project a `--project` option names, else the one we are in.
+pub fn project_named(s: session.Session, dir: Option<str>) -> str needs { std.sys.Fs } {
+    if dir is .Some(path) { identity.canonical(path) } else { s.project.clone() }
+}
+
+/// A file argument, with "-" for standard input.
+pub fn read_text(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { db.Refused } {
+    if path == "-" {
+        return try { std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?.clone() } catch {
+            std.sys.IoError { .. } => { fail db.Refused { msg: "reading from stdin failed" } }
+            std.Malformed { .. } => { fail db.Refused { msg: "reading from stdin: stream did not contain valid UTF-8" } }
+        }
+    }
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => {
+            let there = std.sys.Fs.exists(path) ?? false
+            fail db.Refused { msg: if there { "reading $path failed" } else { "reading $path: No such file or directory (os error 2)" } }
+        }
+        std.Malformed { .. } => { fail db.Refused { msg: "reading $path: stream did not contain valid UTF-8" } }
+    }
+}
+
+priv fn add(s: session.Session, a: options.AddArgs) needs { hird.World } fails { db.Refused } {
+    let c = s.c
+    let body = a.body.clone() ?? ""
+    if a.body is .None && a.body_file is .Some(path) { body = read_text(path)? }
+    let project = project_named(s, a.project)
+    // A typo in the group or a tag is caught before anything is filed.
+    let group: Option<str> = .None
+    if a.group is .Some(raw) {
+        let path = groups.normalize_path(raw)?
+        groups.require(c, project, path)?
+        group = .Some(path)
+    }
+    let tags = tokens.normalize_all(a.tags, "tag")?
+    let task = db.tx(c) { tasks.create(c, project, a.title, body, a.priority, session.HUMAN)? }?
+    let seq = task.seq
+    if group is .Some(path) { let _ = groups.put(c, project, path, [seq], session.HUMAN)? }
+    // The rest comes after, so a bad number does not lose what was typed.
+    for on in a.needs { let _ = deps.add(c, seq, on, session.HUMAN)? }
+    if !a.paths.is_empty() {
+        db.tx(c) { let _ = scopes.declare(c, task.id, seq, a.paths, session.HUMAN, false)? }?
+    }
+    if !a.requirements.is_empty() { require_all(s, task.id, a.requirements)? }
+    if !tags.is_empty() { db.tx(c) { labels.set_tags(c, task.id, tags, session.HUMAN, text.now())? }? }
+    if a.review { tasks.mark_for_review(c, seq, session.HUMAN)? }
+    hird.say("$seq\n")
+    // Quiet when it waits for something: finishing that will speak for it.
+    s.announce_claimable("filed", seq)
+}
+
+priv fn require_all(s: session.Session, task_id: str, wanted: Vec<str>) needs { hird.World } fails { db.Refused } {
+    let clean = tokens.normalize_all(wanted, "capability")?
+    db.tx(s.c) { labels.set_requirements(s.c, task_id, clean, session.HUMAN, text.now())? }?
+}
+
+priv fn link(s: session.Session, seq: i64, asked: links.Change) needs { hird.World } fails { db.Refused } {
+    let change = asked.normalized()?
+    if change.is_empty() { fail db.Refused { msg: "nothing to link: give a branch, a worktree or a pull request URL" } }
+    let task = tasks.get(s.c, seq)?
+    let now = db.tx(s.c) { links.set(s.c, task.id, session.HUMAN, change, text.now())? }?
+    hird.say(if now is .Some(linked) { "task $seq linked\n${show.link_lines(linked)}" } else { "task $seq has no links\n" })
+}
+
+priv fn stand_down(s: session.Session, project: str, reason: str) needs { hird.World } fails { db.Refused } {
+    let done = recess.call(s.c, project, reason, session.HUMAN)?
+    if done.since is .Some(at) {
+        let note = if done.reworded { "; reason updated" } else { "" }
+        return hird.say("already in recess since ${text.age_phrase(at, std.sys.Clock.wall())}$note\n")
+    }
+    let why = if reason.trim().is_empty() { "" } else { " (${text.quoted(reason.trim())})" }
+    hird.say("queue for $project in recess$why\n  nothing new is handed out; work already claimed continues\n  hird resume lifts it\n")
+}
+
+priv fn resume(s: session.Session, project: str) needs { hird.World } fails { db.Refused } {
+    if !recess.lift(s.c, project)? { return hird.say("the queue for $project was not in recess; nothing to lift\n") }
+    hird.say("recess lifted for $project — claims resume\n")
+    // Nothing that became claimable meanwhile was announced, so do it now.
+    for task in tasks.list(s.c, .Some(project.clone()), .Some("open"))? { s.announce_claimable("resumed", task.seq) }
+}
+
+priv fn dep(s: session.Session, cmd: options.DepCommand) needs { hird.World } fails { db.Refused } {
+    match cmd {
+        .Add { seq, needs: wanted } => {
+            for on in wanted {
+                let added = deps.add(s.c, seq, on, session.HUMAN)?
+                hird.say(if added { "task $seq now waits for task $on\n" } else { "task $seq already waited for task $on\n" })
+            }
+        }
+        .Rm { seq, needs: unwanted } => {
+            for on in unwanted {
+                let removed = deps.remove(s.c, seq, on, session.HUMAN)?
+                hird.say(if removed { "task $seq no longer waits for task $on\n" } else { "task $seq was not waiting for task $on\n" })
+            }
+            s.announce_claimable("unblocked", seq)
+        }
+    }
+}
+
+priv fn files(s: session.Session, a: options.ScopeArgs) needs { hird.World } fails { db.Refused } {
+    let seq = a.seq
+    if a.clear {
+        let removed = scopes.clear(s.c, seq, session.HUMAN)?
+        return hird.say("cleared $removed pattern(s) from task $seq\n")
+    }
+    let id = tasks.get(s.c, seq)?.id.clone()
+    let out: str = ""
+    if !a.paths.is_empty() {
+        let overlaps = db.tx(s.c) { scopes.declare(s.c, id, seq, a.paths, session.HUMAN, false)? }?
+        for conflict in overlaps {
+            out.push("warning: ${conflict.describe()}\n")
+        }
+    }
+    let declared = scopes.patterns(s.c, id)?
+    if declared.is_empty() { out.push("task $seq declares no files\n") }
+    for pattern in declared { out.push("$pattern\n") }
+    hird.say(out)
+}
+
+priv fn required(s: session.Session, a: options.RequireArgs) needs { hird.World } fails { db.Refused } {
+    let id = tasks.get(s.c, a.seq)?.id.clone()
+    if a.clear || !a.capabilities.is_empty() { require_all(s, id, a.capabilities)? }
+    let wanted = labels.requirements(s.c, id)?
+    hird.say(if wanted.is_empty() { "task ${a.seq} requires no capabilities\n" } else { "${std.text.join(wanted, "\n")}\n" })
+}
+
+priv fn recuse(s: session.Session, a: options.RecuseArgs) needs { hird.World } fails { db.Refused } {
+    if a.clear {
+        let removed = recusals.clear(s.c, a.seq, session.HUMAN)?
+        return hird.say("lifted $removed recusal(s) from task ${a.seq}\n")
+    }
+    for from in a.from { recusals.add(s.c, a.seq, from, a.reason, session.HUMAN)? }
+    let out: str = ""
+    for r in recusals.of_task(s.c, tasks.get(s.c, a.seq)?.id)? { out.push("${r.describe()}\n") }
+    hird.say(if out.is_empty() { "task ${a.seq} is recused from nothing\n" } else { out })
+}

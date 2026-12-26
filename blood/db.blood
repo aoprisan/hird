@@ -1,8 +1,8 @@
-/// SQLite, reached through `shim.c`. The Rust `hird` owns the schema; this
-/// module opens a database it finds and never creates or migrates one.
+/// SQLite, reached through `shim.c`, and the opening of a hird database.
 namespace db
 
-pub extern service Sq {
+/// SQLite is built to be called from several threads at once.
+pub shareable extern service Sq {
     fn open(path: [u8]) -> i64 = "hs_open"
     fn error(db: i64, mut out: [u8]) -> i64 = "hs_error"
     fn prepare(db: i64, sql: [u8]) -> i64 = "hs_prepare"
@@ -16,8 +16,10 @@ pub extern service Sq {
     fn int(st: i64, i: i32) -> i64 = "hs_int"
     fn size(st: i64, i: i32) -> i64 = "hs_len"
     fn copy(st: i64, i: i32, mut out: [u8]) = "hs_copy"
+    fn script(db: i64, sql: [u8]) -> i32 = "hs_script"
     fn finalize(st: i64) = "hs_finalize"
     fn changes(db: i64) -> i64 = "hs_changes"
+    fn this_binary(mut out: [u8]) -> i64 = "hs_this_binary"
 }
 
 /// What a write to the queue needs besides SQLite: the time and fresh ids.
@@ -178,7 +180,41 @@ priv fn rollback(c: Conn) needs { Sq } {
     let _ = try rows(c, "ROLLBACK", [])
 }
 
-/// The schema version the Rust `hird` recorded, 0 when it has recorded none.
-pub fn schema_version(c: Conn) -> i64 needs { Sq } {
-    number(c, "SELECT value FROM meta WHERE key = 'schema_version'", []) ?? 0
+/// The schema version on record, 0 when there is none.
+priv fn schema_version(c: Conn) -> i64 needs { Sq } fails { Refused } {
+    number(c, "SELECT value FROM meta WHERE key = 'schema_version'", [])?
+}
+
+/// Open the database at `path`, creating it and its folder if need be, and
+/// bring its schema up to date. One a newer hird has migrated is refused.
+pub fn connect(path: str) -> Conn needs { Sq, std.sys.Fs, std.sys.Process } fails { Refused } {
+    let folder = std.path.parent(path) ?? ""
+    if !folder.is_empty() {
+        std.sys.Fs.make_dir_all(folder) catch {
+            std.sys.IoError { kind, .. } => { fail Refused { msg: "opening $path: cannot create database directory $folder: ${kind.message()}" } }
+        }
+    }
+    let .Some(c) = open(path) else { fail Refused { msg: "opening $path: unable to open database file" } }
+    migrate(c, path) catch { Refused { msg } => { fail Refused { msg: "opening $path: $msg" } } }
+    c
+}
+
+priv fn migrate(c: Conn, path: str) needs { Sq, std.sys.Process } fails { Refused } {
+    let _ = exec(c, "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)", [])?
+    let found = schema_version(c)?
+    let steps = schema.migrations()
+    let known = steps.len().to_i64()
+    if found > known {
+        let binary = if (try std.sys.Process.self_path()).ok() is .Some(at) { " ($at)" } else { "" }
+        fail Refused { msg: "database $path is at schema version $found, but this hird binary$binary only knows versions up to $known — a newer hird has migrated it. Upgrade this binary (re-run scripts/install.sh) and try again; the database was not changed" }
+    }
+    for i in found.to_u64()..steps.len() {
+        tx(c) {
+            // Another process may have got here first.
+            if schema_version(c)? == i.to_i64() {
+                if Sq.script(c.raw, steps[i]) != 0 { fail why(c) }
+                let _ = exec(c, "INSERT INTO meta(key, value) VALUES ('schema_version', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [t("${i + 1}")])?
+            }
+        }?
+    }
 }

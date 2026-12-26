@@ -1,0 +1,282 @@
+/// The optional hooks that report the tokens a task cost.
+///
+/// A harness runs one before each of the agent's own `task_update`,
+/// `task_complete` and `task_fail` calls. It reads the session's transcript and
+/// adds what was spent since it last reported. It never stands in the way:
+/// whatever it cannot vouch for, it prints nothing and the call goes through.
+namespace usage_hook
+
+/// Which harness's hook protocol to speak.
+@derive(Copy, Eq) pub enum Harness { ClaudeCode, Codex, Gemini }
+
+pub const HARNESSES: [Harness; 3] = [.ClaudeCode, .Codex, .Gemini]
+
+/// The calls the hook adds usage to, after the MCP server prefix.
+priv const REPORTING: [str; 3] = ["task_update", "task_complete", "task_fail"]
+
+/// What the hook runs as, after `hird hook`.
+pub fn Harness.subcommand(h: Harness) -> str {
+    match h {
+        .ClaudeCode => "claude-usage"
+        .Codex => "codex-usage"
+        .Gemini => "gemini-usage"
+    }
+}
+
+pub fn Harness.event(h: Harness) -> str { if h is .Gemini { "BeforeTool" } else { "PreToolUse" } }
+
+/// hird's reporting tools on an MCP server of any name, since the human
+/// chooses it.
+pub fn Harness.matcher(h: Harness) -> str {
+    if h is .Gemini { "mcp_.*_task_(update|complete|fail)" } else { "mcp__.*__task_(update|complete|fail)" }
+}
+
+/// The arguments without `--db PATH`, and that path.
+priv fn sorted_out(args: Vec<str>) -> (Vec<str>, Option<str>) {
+    let words: Vec<str> = []
+    let db_path: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--db" && i + 1 < args.len() {
+            i += 1
+            db_path = .Some(args[i].clone())
+        } else if args[i].starts_with("--db=") { db_path = .Some(args[i][5..].clone()) }
+        else { words.push(args[i].clone()) }
+        i += 1
+    }
+    (words, db_path)
+}
+
+/// The hook these arguments ask for, when they are `hook` and one hird has.
+pub fn asked(args: Vec<str>) -> Option<str> {
+    let (words, _) = sorted_out(args)
+    if words.len() == 2 && words[0] == "hook" && named(words[1]) is .Some(_) { .Some(words[1].clone()) } else { .None }
+}
+
+priv fn named(subcommand: str) -> Option<Harness> {
+    for h in HARNESSES { if h.subcommand() == subcommand { return .Some(h) } }
+    .None
+}
+
+/// Run the hook on what the harness sent on stdin. The exit status is always
+/// zero: a hook that fails would fail the call it runs before.
+pub fn main(harness: str) -> u8 needs { hird.World } {
+    let .Some(h) = named(harness) else { return 0 }
+    let sent = (std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? { return 0 }).to_str() ?? { return 0 }
+    let (_, db_flag) = sorted_out(std.os.args())
+    let folder = std.path.join(std.path.parent(db_flag ?? config.default_db()) ?? "", "usage-hook")
+    if reply_to(h, sent, folder) is .Some(out) { hird.say("$out\n") }
+    0
+}
+
+/// Tokens put in front of the model, and tokens it wrote.
+@derive(Copy, Eq, Show) pub struct Reported { pub input: u64 = 0, pub output: u64 = 0 }
+
+@overflow(wrap)
+priv fn Reported.plus(a: Reported, b: Reported) -> Reported {
+    Reported { input: a.input + b.input, output: a.output + b.output }
+}
+
+/// What to print, or nothing to leave the call as it is. `folder` keeps what
+/// each session has reported so far. It moves on before the call runs: a call
+/// that then fails loses its share rather than being charged for it twice.
+pub fn reply_to(h: Harness, sent: str, folder: str) -> Option<str> needs { std.sys.Fs } {
+    let input = json.parse(sent) ?? { return .None }
+    let tool = input.get_str("tool_name")?
+    if !h.reports(tool) { return .None }
+    // A subagent's transcript is not the one named here.
+    if input.get("agent_id") is .Some(agent) && !(agent is .Null) { return .None }
+    let args = input.get("tool_input")?.clone()
+    if !(args is .Object(_)) || args.get("seq") is .None { return .None }
+    if args.get("input_tokens") is .Some(_) || args.get("output_tokens") is .Some(_) { return .None }
+    let session = input.get_str("session_id")?
+    let transcript = input.get_str("transcript_path")?
+    let total = h.usage(transcript)?
+    let state = state_path(folder, h, session)?
+    let before = read_state(state)
+    let spent = Reported { input: less(total.input, before.input), output: less(total.output, before.output) }
+    if spent == (Reported {}) || !write_state(state, total) { return .None }
+    .Some(h.envelope(args, spent).compact())
+}
+
+priv fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+priv fn Harness.reports(h: Harness, name: str) -> bool {
+    let prefix = if h is .Gemini { "mcp_" } else { "mcp__" }
+    let rest = std.text.strip_prefix(name, prefix) ?? { return false }
+    // A server's name may itself hold underscores, so only the tool's name,
+    // which hird chose, can say where one ends and the other starts.
+    let gap = if h is .Gemini { "_" } else { "__" }
+    for tool in REPORTING { if rest.ends_with("$gap$tool") && rest.len() > gap.len() + tool.len() { return true } }
+    false
+}
+
+/// The harness's own way of sending `spent` along with the call.
+priv fn Harness.envelope(h: Harness, args: json.Value, spent: Reported) -> json.Value {
+    // Claude Code and Codex replace the whole input; Gemini merges into it.
+    let carried = if h is .Gemini { json.object([]) } else { args.clone() }
+    let filled = carried.with("input_tokens", .Whole(spent.input)).with("output_tokens", .Whole(spent.output))
+    let out: Vec<json.Member> = []
+    if !(h is .Gemini) { out.push(json.member("hookEventName", json.text("PreToolUse"))) }
+    // Codex takes changed arguments only together with an approval. Claude
+    // Code needs none, so the hook makes no decision there.
+    if h is .Codex { out.push(json.member("permissionDecision", json.text("allow"))) }
+    out.push(json.member(if h is .Gemini { "tool_input" } else { "updatedInput" }, filled))
+    json.object([json.member("hookSpecificOutput", json.object(out))])
+}
+
+priv fn Harness.usage(h: Harness, path: str) -> Option<Reported> needs { std.sys.Fs } {
+    // A compressed rollout is an archived one, never the live session's.
+    if h is .Codex && path.ends_with(".zst") { return .None }
+    let raw = std.sys.Fs.read(path) ?? { return .None }
+    match h {
+        .ClaudeCode => {
+            let sum = Sum {}
+            each_line(raw) { line => sum.claude(line) }
+            sum.total()
+        }
+        .Codex => {
+            let last: Option<Reported> = .None
+            each_line(raw) { line => if codex(line) is .Some(seen) { last = .Some(seen) } }
+            last
+        }
+        .Gemini => gemini(std.text.from_utf8(raw) ?? { return .None })
+    }
+}
+
+/// Every line that is JSON, up to the first that is not even text.
+priv fn each_line(raw: [u8], visit: json.Value -> ()) {
+    let at: u64 = 0
+    while at < raw.len {
+        let end = at
+        while end < raw.len && raw[end] != '\n' { end += 1 }
+        let line = std.text.from_utf8_slice(raw[at..end]) ?? { return }
+        if (try json.parse(line)) is .Ok(v) { visit(v) }
+        at = end + 1
+    }
+}
+
+/// Usage by record, each id counted once at its last line, since a harness
+/// writes a record again as it fills in.
+priv struct Sum {
+    by_id: Map<str, Reported> = Map.new()
+    anonymous: Reported = Reported {}
+    seen: bool = false
+}
+
+priv fn Sum.add(mut s: Sum, id: Option<str>, used: Reported) {
+    s.seen = true
+    match id {
+        .Some(key) => s.by_id.insert(key.clone(), used)
+        .None => { s.anonymous = s.anonymous.plus(used) }
+    }
+}
+
+priv fn Sum.total(s: Sum) -> Option<Reported> {
+    if !s.seen { return .None }
+    let total = s.anonymous
+    s.by_id.for_each { _, used => { total = total.plus(used) } }
+    .Some(total)
+}
+
+/// An `assistant` entry's `message.usage`. Cache writes and reads were tokens
+/// put in front of the model too.
+@overflow(wrap)
+priv fn Sum.claude(mut s: Sum, entry: json.Value) {
+    if entry.get_str("type") != .Some("assistant") { return }
+    let .Some(message) = entry.get("message") else { return }
+    let .Some(used) = message.get("usage") else { return }
+    if !(used is .Object(_)) { return }
+    let input = used.count("input_tokens") + used.count("cache_creation_input_tokens") + used.count("cache_read_input_tokens")
+    s.add(message.get_str("id"), Reported { input, output: used.count("output_tokens") })
+}
+
+/// A `token_count` event's running total, which already includes cached input
+/// and reasoning.
+priv fn codex(entry: json.Value) -> Option<Reported> {
+    if entry.get_str("type") != .Some("event_msg") { return .None }
+    let payload = entry.get("payload")?
+    if payload.get_str("type") != .Some("token_count") { return .None }
+    let total = payload.get("info")?.get("total_token_usage")?
+    if !(total is .Object(_)) { return .None }
+    .Some(Reported { input: total.count("input_tokens"), output: total.count("output_tokens") })
+}
+
+/// One record a line, or an older session file that is one object with them
+/// under `messages`.
+priv fn gemini(raw: str) -> Option<Reported> {
+    let sum = Sum {}
+    if (try json.parse(raw)) is .Ok(whole) && whole.get("messages") is .Some(listed) && listed is .List(messages) {
+        for record in messages { sum.gemini(record) }
+        return sum.total()
+    }
+    each_line(raw) { line => sum.gemini(line) }
+    sum.total()
+}
+
+/// `input` is the whole prompt; output counts the answer and the thinking.
+@overflow(wrap)
+priv fn Sum.gemini(mut s: Sum, record: json.Value) {
+    let .Some(used) = record.get("tokens") else { return }
+    if !(used is .Object(_)) { return }
+    s.add(record.get_str("id"), Reported { input: used.count("input"), output: used.count("output") + used.count("thoughts") })
+}
+
+/// The state file for `session`, or nothing for an id that is not a plain
+/// name: it becomes a file name, so it may not climb out of `folder`.
+priv fn state_path(folder: str, h: Harness, session: str) -> Option<str> {
+    if session.is_empty() || session.len() > 128 { return .None }
+    for b in std.bytes.of_str(session) {
+        let plain = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-' || b == '_'
+        if !plain { return .None }
+    }
+    .Some(std.path.join(folder, "${h.subcommand()}-$session.json"))
+}
+
+priv fn read_state(path: str) -> Reported needs { std.sys.Fs } {
+    let v = json.parse(std.sys.Fs.read_text(path) ?? { return Reported {} }) ?? { return Reported {} }
+    if v.get("input_tokens") is .Some(input) && input is .Whole(a) {
+        if v.get("output_tokens") is .Some(output) && output is .Whole(b) { return Reported { input: a, output: b } }
+    }
+    Reported {}
+}
+
+priv fn write_state(path: str, r: Reported) -> bool needs { std.sys.Fs } {
+    let text = json.object([json.member("input_tokens", .Whole(r.input)), json.member("output_tokens", .Whole(r.output))]).compact()
+    if (try files.write("$path.tmp", text)).is_err() { return false }
+    (try std.sys.Fs.rename("$path.tmp", path)).is_ok()
+}
+
+test "each harness recognises only hird's reporting tools" {
+    assert Harness.ClaudeCode.reports("mcp__hird__task_update") && Harness.Codex.reports("mcp__my_queue__task_fail")
+    for name in ["mcp__hird__task_claim", "mcp____task_update", "task_update"] { assert !Harness.ClaudeCode.reports(name) }
+    assert Harness.Gemini.reports("mcp_hird_task_complete") && Harness.Gemini.reports("mcp_my_queue_task_update")
+    for name in ["mcp__task_update", "mcp_hird_task_claim", "mcp__hird__task_update_x"] { assert !Harness.Gemini.reports(name) }
+}
+
+test "an invocation is a hook only when it names one" {
+    assert asked(["hook", "codex-usage"]) == .Some("codex-usage")
+    assert asked(["--db", "x", "hook", "claude-usage"]) == .Some("claude-usage")
+    assert asked(["hook", "other"]) is .None && asked(["hook"]) is .None && asked(["ls"]) is .None
+}
+
+test "a session id cannot name a file outside its folder" {
+    assert state_path("/state", .Gemini, "../../etc/passwd") is .None && state_path("/state", .Gemini, "") is .None
+    assert state_path("/state", .Gemini, "abc-123_x") == .Some("/state/gemini-usage-abc-123_x.json")
+}
+
+test "each report carries only what was spent since the last" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("hird-hook")?)
+        let log = std.path.join(dir, "t.jsonl")
+        let state = std.path.join(dir, "state")
+        let one = r#"{"type":"assistant","message":{"id":"m1","usage":{"input_tokens":10,"cache_read_input_tokens":90,"output_tokens":5}}}"#
+        files.write(log, "$one\nnot json\n$one\n")?
+        let sent = r#"{"session_id":"s-1","transcript_path":"LOG","tool_name":"mcp__hird__task_update","tool_input":{"seq":4}}"#.replace("LOG", log)
+        assert reply_to(.ClaudeCode, sent, state) == .Some(r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","updatedInput":{"seq":4,"input_tokens":100,"output_tokens":5}}}"#)
+        assert reply_to(.ClaudeCode, sent, state) is .None
+        files.write(log, "$one\n${one.replace("m1", "m2")}\n")?
+        assert reply_to(.ClaudeCode, sent, state) is .Some(_)
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

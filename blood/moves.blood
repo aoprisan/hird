@@ -1,0 +1,102 @@
+/// The queue's own verbs that a policy composes: each runs inside its
+/// caller's transaction, so what the policy checked is what the move changes.
+namespace moves
+
+/// Record what CI said about a task's work. Changes no status.
+pub fn report(c: db.Conn, task: model.Task, actor: str, passed: bool, output: str, evidence: str) needs { db.Store } fails { db.Refused } {
+    let verdict = if passed { "pass" } else { "fail" }
+    let said = output.trim()
+    audit.append(c, audit.Entry {
+        task_id: task.id.clone(), at: text.now(), actor: actor.clone(), kind: "reported"
+        detail: if said.is_empty() { verdict } else { "$verdict: ${text.truncate(said, 200)}" }
+        evidence: evidence.clone()
+    })?
+}
+
+/// The latest CI report on a task: true for a pass.
+pub fn latest_report(c: db.Conn, seq: i64) -> Option<bool> needs { db.Sq } fails { db.Refused } {
+    match db.one(c, r#"SELECT e.detail FROM task_events e JOIN tasks t ON t.id = e.task_id
+             WHERE t.seq = ?1 AND e.kind = 'reported'
+             ORDER BY e.at DESC, e.rowid DESC LIMIT 1"#, [db.n(seq)])? {
+        .Some(row) => .Some(row.text(0).starts_with("pass"))
+        .None => .None
+    }
+}
+
+/// Send finished work back to the pool the way a `sent_back` verdict does,
+/// for a judge that is not a review. The findings join the brief, and a
+/// review still under way is cancelled: the work it reads is about to change.
+pub fn send_back(c: db.Conn, task: model.Task, actor: str, source: str, findings: str, evidence: str, escalate_after: i64) needs { db.Store } fails { db.Refused } {
+    if task.status != "done" { fail db.Refused { msg: "cannot send back task ${task.seq}: it is ${task.status}" } }
+    let holder = recusals.worker_of(c, task.id)? ?? ""
+    let now = text.now()
+    let said = findings.trim()
+    let note = "\n\n---\n\nSent back by $source (${identity.harness_of(actor)}):\n\n$said\n"
+    let _ = db.exec(c, r#"UPDATE tasks
+         SET status = 'open', claimed_by = NULL, lease_expires_at = NULL,
+             result = NULL, body = body || ?2, updated_at = ?3
+         WHERE id = ?1"#, [db.t(task.id), db.t(note), db.t(now)])?
+    audit.append(c, audit.Entry {
+        task_id: task.id.clone(), at: now.clone(), actor: actor.clone(), kind: "reopened"
+        detail: "sent back by $source: ${text.truncate(said, 120)}", from: "done", to: "open", evidence: evidence.clone()
+    })?
+    let reviews = factory_stages.reviews(c, task.id)?
+    reviews.reverse()
+    for review in reviews {
+        if model.is_terminal(review.status) { continue }
+        let id = tasks.get(c, review.seq)?.id.clone()
+        let _ = db.exec(c, r#"UPDATE tasks SET status = 'cancelled', claimed_by = NULL,
+                    lease_expires_at = NULL, updated_at = ?2
+             WHERE id = ?1"#, [db.t(id), db.t(now)])?
+        audit.append(c, audit.Entry {
+            task_id: id, at: now.clone(), actor: actor.clone(), kind: "cancelled"
+            detail: "the work under review was sent back by $source", from: review.status.clone(), to: "cancelled"
+        })?
+    }
+    attempts.record(c, task.id, holder, "ci_failed", source, actor, findings, escalate_after)?
+}
+
+/// Record that finished work is in, with what proves it.
+pub fn merge(c: db.Conn, task: model.Task, actor: str, evidence: str) needs { db.Store } fails { db.Refused } {
+    let proof = evidence.trim()
+    if proof.is_empty() {
+        fail db.Refused { msg: "a merge needs evidence: the commit SHA or the PR URL that shows the work is in" }
+    }
+    let now = text.now()
+    let _ = db.exec(c, r#"INSERT INTO task_merges (id, task_id, actor, model, evidence, at)
+         VALUES (?1, ?2, ?3,
+           COALESCE((SELECT model FROM agent_sessions WHERE actor = ?3), ''), ?4, ?5)"#,
+        [db.t(text.new_id()), db.t(task.id), db.t(actor), db.t(proof), db.t(now)])?
+    audit.append(c, audit.Entry {
+        task_id: task.id.clone(), at: now, actor: actor.clone(), kind: "merged"
+        detail: "merged: $proof", evidence: proof
+    })?
+}
+
+/// Whether this round of the work is merged: a merge recorded after its
+/// latest completion, in the order of the trail rather than of the clock.
+pub fn is_merged(c: db.Conn, task_id: str) -> bool needs { db.Sq } fails { db.Refused } {
+    db.number(c, r#"SELECT COALESCE(
+           (SELECT MAX(rowid) FROM task_events WHERE task_id = ?1 AND kind = 'merged')
+             > COALESCE((SELECT MAX(rowid) FROM task_events
+                         WHERE task_id = ?1 AND kind = 'completed'), 0),
+           0)"#, [db.t(task_id)])? != 0
+}
+
+/// Close a review on a human's word, delivering the verdict exactly as its
+/// reviewer would have.
+pub fn rule(c: db.Conn, review_seq: i64, actor: str, verdict: str, findings: str, escalate_after: i64) needs { db.Store } fails { db.Refused } {
+    let said = findings.trim()
+    if said.is_empty() { fail db.Refused { msg: "a ruling needs a reason the builder can act on" } }
+    let review = tasks.get(c, review_seq)?
+    if model.is_terminal(review.status) { fail db.Refused { msg: "cannot rule task $review_seq: it is ${review.status}" } }
+    let now = text.now()
+    let _ = db.exec(c, r#"UPDATE tasks SET status = 'done', claimed_by = NULL, lease_expires_at = NULL,
+                result = ?2, updated_at = ?3
+         WHERE id = ?1"#, [db.t(review.id), db.t(said), db.t(now)])?
+    audit.append(c, audit.Entry {
+        task_id: review.id.clone(), at: now, actor: actor.clone(), kind: "completed"
+        detail: "ruled $verdict by $actor: $said", from: review.status.clone(), to: "done"
+    })?
+    let _ = verdicts.deliver(c, review, .Some(verdict.clone()), actor, said, escalate_after, "human_rejected")?
+}

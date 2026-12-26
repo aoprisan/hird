@@ -1,8 +1,8 @@
 Package {
-    name: "hird-mcp"
+    name: "hird"
     version: "0.3.1"
     toolchain: "0.0.23"
-    entry: "server.main"
+    entry: "hird.main"
     ffi: Ffi {
         symbols: ["hs_*"]
         common: Link {
@@ -11,8 +11,15 @@ Package {
         }
     }
     deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "mcp", source: .Blood, caps: [] },
-        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] },
+        Dep { name: "terminal", source: .Blood, caps: [.Env, .Tty], allow_ffi: true },
         Dep { name: "toml", source: .Blood, caps: [] },
+        Dep { name: "ui.tokens", source: .Blood, caps: [] },
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] },
+        Grant { via: ["http", "tls"], caps: [.Fs] },
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] },
     ]
 }

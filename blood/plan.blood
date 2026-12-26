@@ -1,0 +1,500 @@
+/// A plan file: a whole graph of tasks, written as TOML with names in place
+/// of queue numbers. Reading one checks everything that can be checked before
+/// it is filed.
+namespace plan
+
+pub struct Plan {
+    pub name: str
+    pub group: Option<str>
+    pub tasks: Vec<Item>
+}
+
+pub struct Item {
+    pub name: str
+    pub title: str
+    pub body: str = ""
+    pub priority: i64 = 0
+    pub paths: Vec<str> = []
+    pub requires_all: Vec<str> = []
+    pub needs_all: Vec<str> = []
+    pub review: bool = false
+    pub group: Option<str> = .None
+    pub tags: Vec<str> = []
+}
+
+/// Two tasks that declare the same files with nothing ordering them.
+pub struct Collision {
+    pub a: str
+    pub b: str
+    pub pattern: str
+    pub other: str
+}
+
+pub fn Collision.describe(c: Collision) -> str {
+    let overlap = if c.pattern == c.other { "both declare ${c.pattern}" } else { "${c.pattern} overlaps ${c.other}" }
+    "${c.a} and ${c.b} — $overlap"
+}
+
+/// What a plan would become, worked out from the file alone.
+pub struct Preview {
+    pub waves: Vec<Vec<str>>
+    pub collisions: Vec<Collision>
+    pub unscoped: Vec<str>
+}
+
+pub fn Preview.widest(p: Preview) -> u64 {
+    let most: u64 = 0
+    for wave in p.waves { most = std.num.max(most, wave.len()) }
+    most
+}
+
+pub fn Plan.find(p: Plan, name: str) -> Option<u64> {
+    for i in 0..p.tasks.len() { if p.tasks[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The group a task is filed in: its own, or the whole plan's.
+pub fn Plan.group_of(p: Plan, task: Item) -> Option<str> { if task.group is .Some(_) { task.group.clone() } else { p.group.clone() } }
+
+// Reading.
+
+const PLAN_KEYS: [str; 3] = ["plan", "group", "task"]
+const TASK_KEYS: [str; 10] = ["name", "title", "body", "priority", "paths", "requires", "needs", "review", "group", "tags"]
+
+pub fn parse(source: str) -> Plan fails { db.Refused } {
+    let root = toml.parse(source) catch {
+        toml.Error { line, col, msg, .. } => { fail unreadable(source, line, col, 1, msg) }
+    }
+    let .Table(entries) = root else { fail unreadable(source, 1, 1, 1, "expected a table") }
+    let name: Option<str> = .None
+    let group: Option<str> = .None
+    let items: Vec<Item> = []
+    for entry in entries {
+        let spot = Spot { source: source.clone(), task: .None, key: entry.key.clone() }
+        if entry.key == "plan" {
+            name = .Some(text_of(entry.value, spot)?)
+        } else if entry.key == "group" {
+            group = .Some(text_of(entry.value, spot)?)
+        } else if entry.key == "task" {
+            let .Array(blocks) = entry.value else { fail spot.wrong(entry.value, "a sequence") }
+            for i in 0..blocks.len() { items.push(item(blocks[i], source, i)?) }
+        } else {
+            fail spot.unknown(PLAN_KEYS)
+        }
+    }
+    let .Some(named) = name else { fail unreadable(source, 1, 1, 1, "missing field `plan`") }
+    let p = Plan { name: named.clone(), group, tasks: items }
+    p.check()?
+    p
+}
+
+priv fn item(value: toml.Value, source: str, index: u64) -> Item fails { db.Refused } {
+    let here = Spot { source: source.clone(), task: .Some(index), key: "" }
+    let .Table(entries) = value else { fail here.wrong(value, "struct PlanTask") }
+    let out = Item { name: "", title: "" }
+    let named = false
+    let titled = false
+    for entry in entries {
+        let spot = Spot { source: source.clone(), task: .Some(index), key: entry.key.clone() }
+        match entry.key {
+            "name" => { out.name = text_of(entry.value, spot)?; named = true }
+            "title" => { out.title = text_of(entry.value, spot)?; titled = true }
+            "body" => { out.body = text_of(entry.value, spot)? }
+            "priority" => {
+                let .Int(n) = entry.value else { fail spot.wrong(entry.value, "i64") }
+                out.priority = n
+            }
+            "paths" => { out.paths = list_of(entry.value, spot)? }
+            "requires" => { out.requires_all = list_of(entry.value, spot)? }
+            "needs" => { out.needs_all = list_of(entry.value, spot)? }
+            "review" => {
+                let .Bool(on) = entry.value else { fail spot.wrong(entry.value, "a boolean") }
+                out.review = on
+            }
+            "group" => { out.group = .Some(text_of(entry.value, spot)?) }
+            "tags" => { out.tags = list_of(entry.value, spot)? }
+            _ => { fail spot.unknown(TASK_KEYS) }
+        }
+    }
+    if !named { fail here.missing("name") }
+    if !titled { fail here.missing("title") }
+    out
+}
+
+priv fn text_of(value: toml.Value, at: Spot) -> str fails { db.Refused } {
+    let .Str(v) = value else { fail at.wrong(value, "a string") }
+    v.clone()
+}
+
+priv fn list_of(value: toml.Value, at: Spot) -> Vec<str> fails { db.Refused } {
+    let .Array(items) = value else { fail at.wrong(value, "a sequence") }
+    let out: Vec<str> = []
+    for one in items { out.push(text_of(one, at)?) }
+    out
+}
+
+/// A key in the file, for a refusal that points at it.
+struct Spot {
+    source: str
+    task: Option<u64>
+    key: str
+}
+
+priv fn Spot.unknown(s: Spot, known: [str]) -> db.Refused {
+    let names: Vec<str> = []
+    for key in known { names.push("`$key`") }
+    s.refuse("unknown field `${s.key}`, expected one of ${std.text.join(names, ", ")}", false)
+}
+
+priv fn Spot.missing(s: Spot, name: str) -> db.Refused { s.refuse("missing field `$name`", false) }
+
+priv fn Spot.wrong(s: Spot, value: toml.Value, wanted: str) -> db.Refused {
+    let got = match value {
+        .Str(v) => "string ${text.quoted(v)}"
+        .Int(v) => "integer `$v`"
+        .Float(_) => "floating point number"
+        .Bool(v) => "boolean `$v`"
+        .DateTime { .. } => "map"
+        .Array(_) => "sequence"
+        .Table(_) => "map"
+    }
+    s.refuse("invalid type: $got, expected $wanted", true)
+}
+
+/// Point at the key, or at its value, or at the block when neither is found.
+priv fn Spot.refuse(s: Spot, msg: str, at_value: bool) -> db.Refused {
+    let raw = std.bytes.of_str(s.source)
+    let doc = toml.parse_cst_bytes_with(raw, .V1_1) catch { toml.Error { .. } => { return unreadable(s.source, 1, 1, 1, msg) } }
+    let blocks: u64 = 0
+    for section in doc.sections {
+        let mine = s.task is .None && section.kind is .Root
+        if section.kind is .ArrayTable && section.header_keys.len() == 1 && section.header_keys[0].name == "task" {
+            if s.task == .Some(blocks) { mine = true }
+            blocks += 1
+        }
+        if !mine { continue }
+        for piece in section.items {
+            let .Entry(entry) = piece else { continue }
+            if entry.keys[0].name == s.key {
+                return pointing(s.source, if at_value { entry.value_span } else { entry.keys[0].span }, msg)
+            }
+        }
+        if s.task is .Some(_) { return pointing(s.source, section.header_line_span, msg) }
+    }
+    unreadable(s.source, 1, 1, 1, msg)
+}
+
+priv fn pointing(source: str, span: toml.Span, msg: str) -> db.Refused {
+    let line: u64 = 1
+    let from: u64 = 0
+    let raw = std.bytes.of_str(source)
+    for i in 0..span.start { if raw[i] == '\n' { line += 1; from = i + 1 } }
+    let to = span.start
+    while to < span.end && raw[to] != '\n' { to += 1 }
+    unreadable(source, line, span.start - from + 1, to - span.start, msg)
+}
+
+priv fn unreadable(source: str, line: u64, col: u64, width: u64, msg: str) -> db.Refused {
+    let lines = source.lines()
+    let shown = if line >= 1 && line <= lines.len() { lines[line - 1].clone() } else { "" }
+    let gutter = std.text.repeat(" ", "$line".len())
+    db.Refused { msg: "this plan file cannot be read: it is TOML — a `plan = \"…\"` line, then one [[task]] block per task.\n\nTOML parse error at line $line, column $col\n$gutter |\n$line | $shown\n$gutter | ${std.text.repeat(" ", std.num.max(col, 1) - 1)}${std.text.repeat("^", std.num.max(width, 1))}\n$msg" }
+}
+
+priv fn Plan.check(p: Plan) fails { db.Refused } {
+    let plan_name = text.quoted(p.name)
+    if p.name.trim().is_empty() {
+        fail db.Refused { msg: "a plan needs a name: put `plan = \"…\"` at the top of the file. It is what lets the same plan be applied twice without filing everything a second time" }
+    }
+    if p.tasks.is_empty() { fail db.Refused { msg: "plan $plan_name defines no tasks; add a [[task]] block with a name and a title" } }
+    if p.group is .Some(path) { let _ = groups.normalize_path(path)? }
+    let seen: Vec<str> = []
+    for task in p.tasks {
+        let named = text.quoted(task.name)
+        if task.group is .Some(path) {
+            let _ = groups.normalize_path(path) catch { db.Refused { msg } => { fail db.Refused { msg: "task $named: $msg" } } }
+        }
+        check_name(task.name)?
+        if seen.contains(task.name) {
+            fail db.Refused { msg: "two tasks in plan $plan_name are both named $named; names are how `needs` refers to a task, so they have to be distinct" }
+        }
+        seen.push(task.name.clone())
+        if task.title.trim().is_empty() {
+            fail db.Refused { msg: "task $named has no title; the title is what a human sees on the board" }
+        }
+        let _ = scopes.normalize_all(task.paths)?
+        let _ = tokens.normalize_all(task.requires_all, "capability")?
+        let _ = tokens.normalize_all(task.tags, "tag") catch { db.Refused { msg } => { fail db.Refused { msg: "task $named: $msg" } } }
+    }
+    let known = text.sorted_unique(seen)
+    for task in p.tasks {
+        let named = text.quoted(task.name)
+        for need in task.needs_all {
+            if need == task.name { fail db.Refused { msg: "task $named waits for itself; a task cannot be its own dependency" } }
+            if !known.contains(need) {
+                fail db.Refused { msg: "task $named waits for ${text.quoted(need)}, which no task in plan $plan_name defines${suggestion(need, known)}" }
+            }
+        }
+    }
+    let ring = p.ring()
+    if !ring.is_empty() {
+        fail db.Refused { msg: "the tasks in plan $plan_name wait for each other in a circle: ${std.text.join(ring, " → ")}. Nothing in that ring could ever start, so the queue will not take it" }
+    }
+}
+
+priv fn check_name(name: str) fails { db.Refused } {
+    if name.trim().is_empty() {
+        fail db.Refused { msg: "a task in this plan has no name; every [[task]] needs a `name`, which is how the rest of the plan refers to it" }
+    }
+    for c in name.chars() {
+        if std.text.is_whitespace(c) {
+            fail db.Refused { msg: "task name ${text.quoted(name)} contains whitespace; names are identifiers used in `needs`, so keep them to something like \"port-repos\"" }
+        }
+    }
+}
+
+/// The names in the first circle of dependencies, or nothing.
+priv fn Plan.ring(p: Plan) -> Vec<str> {
+    let finished: Vec<bool> = std.Vec.filled(p.tasks.len(), false)
+    for root in 0..p.tasks.len() {
+        if finished[root] { continue }
+        // The chain being followed, and how many needs of each are done.
+        let chain: Vec<u64> = [root]
+        let done: Vec<u64> = [0]
+        while !chain.is_empty() {
+            let top = chain.len() - 1
+            let at = chain[top]
+            if done[top] >= p.tasks[at].needs_all.len() {
+                finished[at] = true
+                chain.truncate(top)
+                done.truncate(top)
+                continue
+            }
+            let next = p.find(p.tasks[at].needs_all[done[top]]) ?? at
+            done[top] += 1
+            if finished[next] { continue }
+            for i in 0..chain.len() {
+                if chain[i] != next { continue }
+                let out: Vec<str> = []
+                for j in i..chain.len() { out.push(p.tasks[chain[j]].name.clone()) }
+                out.push(p.tasks[next].name.clone())
+                return out
+            }
+            chain.push(next)
+            done.push(0)
+        }
+    }
+    []
+}
+
+/// The nearest name to a wrong one, or all of them when none is near.
+priv fn suggestion(wanted: str, known: Vec<str>) -> str {
+    let best: Option<(u64, str)> = .None
+    for name in known {
+        let far = distance(wanted, name)
+        let nearer = if best is .Some(b) { far < b.0 } else { true }
+        if nearer { best = .Some((far, name.clone())) }
+    }
+    if best is .Some(b) && b.0 <= std.num.max((wanted.len() + 2) / 3, 1) { return ". Did you mean ${text.quoted(b.1)}?" }
+    let names: Vec<str> = []
+    for name in known { names.push(text.quoted(name)) }
+    ". This plan defines ${std.text.join(names, ", ")}"
+}
+
+priv fn letters(s: str) -> Vec<std.text.Char> {
+    let out: Vec<std.text.Char> = []
+    for c in s.chars() { out.push(c) }
+    out
+}
+
+/// How many letters have to change to turn one word into the other.
+priv fn distance(a: str, b: str) -> u64 {
+    let to = letters(b)
+    let row: Vec<u64> = []
+    for i in 0..=to.len() { row.push(i) }
+    let i: u64 = 0
+    for ca in letters(a) {
+        let previous = row[0]
+        i += 1
+        row[0] = i
+        for j in 0..to.len() {
+            let cost: u64 = if ca == to[j] { 0 } else { 1 }
+            let next = std.num.min(std.num.min(row[j] + 1, row[j + 1] + 1), previous + cost)
+            previous = row[j + 1]
+            row[j + 1] = next
+        }
+    }
+    row[to.len()]
+}
+
+// Working out what it would do.
+
+/// The waves come from the same function the board's own do, so the two
+/// cannot disagree.
+pub fn Plan.preview(p: Plan) -> Preview {
+    let numbers: Vec<i64> = []
+    let edges: Vec<deps.Edge> = []
+    let unscoped: Vec<str> = []
+    for i in 0..p.tasks.len() {
+        numbers.push(i.to_i64())
+        if p.tasks[i].paths.is_empty() { unscoped.push(p.tasks[i].name.clone()) }
+        for need in p.tasks[i].needs_all {
+            if p.find(need) is .Some(on) { edges.push(deps.Edge { task: i.to_i64(), on: on.to_i64() }) }
+        }
+    }
+    let waves: Vec<Vec<str>> = []
+    for round in deps.dispatch_waves(numbers, edges) {
+        let names: Vec<str> = []
+        for i in round { names.push(p.tasks[i.to_u64()].name.clone()) }
+        waves.push(names)
+    }
+    Preview { waves, collisions: p.collisions(), unscoped }
+}
+
+priv fn Plan.collisions(p: Plan) -> Vec<Collision> {
+    let behind: Vec<Vec<u64>> = []
+    for i in 0..p.tasks.len() { behind.push(p.all_behind(i)) }
+    let out: Vec<Collision> = []
+    for i in 0..p.tasks.len() {
+        for j in (i + 1)..p.tasks.len() {
+            if behind[i].contains(j) || behind[j].contains(i) { continue }
+            if meeting(p.tasks[i].paths, p.tasks[j].paths) is .Some(met) {
+                out.push(Collision { a: p.tasks[i].name.clone(), b: p.tasks[j].name.clone(), pattern: met.0.clone(), other: met.1.clone() })
+            }
+        }
+    }
+    out
+}
+
+/// Every task one task waits for, however far back.
+priv fn Plan.all_behind(p: Plan, start: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let queue: Vec<u64> = [start]
+    let at: u64 = 0
+    while at < queue.len() {
+        for need in p.tasks[queue[at]].needs_all {
+            let next = p.find(need) ?? start
+            if !out.contains(next) { out.push(next); queue.push(next) }
+        }
+        at += 1
+    }
+    out
+}
+
+priv fn meeting(ours: Vec<str>, theirs: Vec<str>) -> Option<(str, str)> {
+    for a in ours {
+        for b in theirs { if glob.intersects(a, b) { return .Some((a.clone(), b.clone())) } }
+    }
+    .None
+}
+
+// Writing.
+
+pub fn Plan.to_toml(p: Plan) -> str {
+    let out = "plan = ${value(p.name)}\n"
+    if p.group is .Some(path) { out.push("group = ${value(path)}\n") }
+    for task in p.tasks {
+        out.push("\n[[task]]\nname = ${value(task.name)}\ntitle = ${value(task.title)}\n")
+        if !task.body.is_empty() { out.push("body = ${value(task.body)}\n") }
+        if task.priority != 0 { out.push("priority = ${task.priority}\n") }
+        out.push(list("paths", task.paths))
+        out.push(list("requires", task.requires_all))
+        out.push(list("needs", task.needs_all))
+        if task.review { out.push("review = true\n") }
+        if task.group is .Some(path) { out.push("group = ${value(path)}\n") }
+        out.push(list("tags", task.tags))
+    }
+    out
+}
+
+priv fn list(key: str, items: Vec<str>) -> str {
+    if items.is_empty() { return "" }
+    if items.len() == 1 { return "$key = [${value(items[0])}]\n" }
+    let out = "$key = [\n"
+    for one in items { out.push("    ${value(one)},\n") }
+    out.push("]\n")
+    out
+}
+
+/// A string in whichever TOML quoting leaves it most readable.
+priv fn value(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let coded = false
+    let slash = false
+    let lines = false
+    let singles: u64 = 0
+    let doubles: u64 = 0
+    let ones: u64 = 0
+    let twos: u64 = 0
+    for b in raw {
+        ones = if b == '\'' { ones + 1 } else { 0 }
+        twos = if b == '"' { twos + 1 } else { 0 }
+        singles = std.num.max(singles, ones)
+        doubles = std.num.max(doubles, twos)
+        if b == '\\' { slash = true }
+        if b == '\n' { lines = true } else if (b < 32 && b != '\t') || b == 127 { coded = true }
+    }
+    let gap = if lines { "\n" } else { "" }
+    if !coded && !slash && doubles == 0 && !lines { return "\"${escaped(raw, false)}\"" }
+    if !coded && singles == 0 && !lines { return "'$s'" }
+    if !coded && !slash && doubles <= 2 { return "\"\"\"$gap${escaped(raw, true)}\"\"\"" }
+    if !coded && singles <= 2 { return "'''$gap$s'''" }
+    if lines { "\"\"\"$gap${escaped(raw, true)}\"\"\"" } else { "\"${escaped(raw, false)}\"" }
+}
+
+const HEX: str = "0123456789ABCDEF"
+
+priv fn escaped(raw: [u8], many_lines: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    let run: u64 = 0
+    let allowed: u64 = if many_lines { 2 } else { 0 }
+    for b in raw {
+        if b == '"' {
+            run += 1
+            if run > allowed { out.push_str("\\\""); run = 0 } else { out.push_byte(b) }
+            continue
+        }
+        run = 0
+        if b == 8 { out.push_str("\\b") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b == '\n' && !many_lines { out.push_str("\\n") }
+        else if b == 12 { out.push_str("\\f") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if (b < 32 && b != '\n') || b == 127 {
+            out.push_str("\\u00")
+            out.push_byte(HEX.byte((b >> 4).to_u64()))
+            out.push_byte(HEX.byte((b & 15).to_u64()))
+        }
+        else { out.push_byte(b) }
+    }
+    std.bytes.Bytes.into_vec(move out).to_str() ?? ""
+}
+
+priv fn refusal(source: str) -> str {
+    match (try parse(source)) {
+        .Ok(_) => "accepted"
+        .Err(e) => e.msg.clone()
+    }
+}
+
+test "a plan reads, previews and writes itself back" {
+    let p = parse("plan = \"p\"\n[[task]]\nname = \"b\"\ntitle = \"B \\\"q\\\"\"\nneeds = [\"a\", \"c\"]\n[[task]]\nname = \"a\"\ntitle = \"A\"\npaths = [\"src/**\"]\nbody = \"one\\ntwo\"\n[[task]]\nname = \"c\"\ntitle = \"C\"\npaths = [\"src/x.rs\"]\npriority = 2\n")?
+    let seen = p.preview()
+    assert seen.waves == [["a", "c"], ["b"]] && seen.widest() == 2 && seen.unscoped == ["b"]
+    assert seen.collisions.len() == 1 && seen.collisions[0].describe() == "a and c — src/** overlaps src/x.rs"
+    let written = p.to_toml()
+    assert written.contains("title = 'B \"q\"'\nneeds = [\n    \"a\",\n    \"c\",\n]\n")
+    assert written.contains("body = \"\"\"\none\ntwo\"\"\"\n")
+    assert parse(written)?.to_toml() == written
+}
+
+priv fn block(name: str, more: str) -> str { "[[task]]\nname = \"$name\"\ntitle = \"T\"\n$more\n" }
+
+test "a plan that could not be filed says why" {
+    assert refusal("plan = \"p\"\n${block("schema", "")}${block("x", "needs = [\"schemas\"]")}").contains("Did you mean \"schema\"?")
+    assert refusal("plan = \"p\"\n${block("a", "needs = [\"b\"]")}${block("b", "needs = [\"a\"]")}").contains("in a circle: a → b → a.")
+    assert refusal("plan = \"p\"\n[[task]]\nnaem = \"a\"\n").contains("line 3, column 1\n  |\n3 | naem = \"a\"\n  | ^^^^\nunknown field `naem`, expected one of `name`, `title`")
+    assert refusal("plan = 3\n").contains("  |        ^\ninvalid type: integer `3`, expected a string")
+    assert refusal("plan = \"p\"\n[[task]]\nname = \"a\"\n").contains("missing field `title`")
+}

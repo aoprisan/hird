@@ -330,8 +330,8 @@ would lose track of its own claims. What hird has never used, and does not
 start using now, are the three features this revision deprecates: no roots, no
 sampling, no protocol logging.
 
-`blood/` holds an experimental second implementation of `hird mcp`, written in
-Blood. It works the same database; see [blood/README.md](blood/README.md).
+`blood/` holds an experimental second hird, the same programs written in Blood.
+It works the same database; see [blood/README.md](blood/README.md).
 
 ### When the agent says it has no hird tools
 

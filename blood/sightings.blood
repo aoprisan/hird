@@ -231,3 +231,65 @@ pub fn prune_blobs(c: db.Conn, before: str) needs { db.Sq } fails { db.Refused }
                AND hash NOT IN (SELECT hash FROM task_changes)
                AND hash NOT IN (SELECT hash FROM tenure_changes)"#, [db.t(before)])?
 }
+
+/// The tree an earlier holding of a task started from.
+pub fn tenure_baseline(c: db.Conn, task_id: str, n: i64) -> Option<Baseline> needs { db.Sq } fails { db.Refused } {
+    let found = db.one(c, r#"SELECT t.seq, w.task_id, w.head, w.tree
+                 FROM task_tenures w JOIN tasks t ON t.id = w.task_id
+                 WHERE t.id = ?1 AND w.n = ?2"#, [db.t(task_id), db.n(n)])?
+    match found {
+        .Some(row) => .Some(baseline(row))
+        .None => .None
+    }
+}
+
+/// The footprint of every task the witness watched.
+pub fn footprints(c: db.Conn, project: Option<str>) -> std.Map<i64, model.Footprint> needs { db.Sq } fails { db.Refused } {
+    let out: std.Map<i64, model.Footprint> = std.Map.new()
+    for row in db.rows(c, "SELECT t.seq FROM task_witness w JOIN tasks t ON t.id = w.task_id WHERE (?1 IS NULL OR t.project = ?1)", [db.opt(project)])? {
+        out.insert(row.int(0), .ReadOnly)
+    }
+    let found = db.rows(c, r#"SELECT t.seq, COUNT(*), MAX(held.n > 1)
+             FROM task_changes c JOIN tasks t ON t.id = c.task_id
+             JOIN (SELECT o.project AS project, d.path AS path, COUNT(*) AS n
+                   FROM task_changes d JOIN tasks o ON o.id = d.task_id
+                   GROUP BY o.project, d.path) held
+               ON held.project = t.project AND held.path = c.path
+             WHERE (?1 IS NULL OR t.project = ?1) GROUP BY t.seq"#, [db.opt(project)])?
+    for row in found { out.insert(row.int(0), .Modified { paths: row.int(1), shared: row.flag(2) }) }
+    out
+}
+
+/// One task that was in a file: `round` is set for an earlier holding.
+pub struct Touch {
+    pub seq: i64
+    pub title: str
+    pub status: str
+    pub holder: Option<str>
+    pub round: Option<i64>
+    pub kind: str
+    pub last_seen: str
+}
+
+/// Everyone the witness ever saw in one file, the latest last.
+pub fn history_of(c: db.Conn, project: str, path: str) -> Vec<Touch> needs { db.Sq } fails { db.Refused } {
+    let out: Vec<Touch> = []
+    let found = db.rows(c, r#"SELECT t.seq, t.title, t.status, t.claimed_by, NULL, NULL, c.kind, c.last_seen
+             FROM task_changes c JOIN tasks t ON t.id = c.task_id
+             WHERE t.project = ?1 AND c.path = ?2
+             UNION ALL
+             SELECT t.seq, t.title, t.status, t.claimed_by, r.n, NULLIF(r.holder, ''), c.kind, c.last_seen
+             FROM tenure_changes c
+             JOIN task_tenures r ON r.id = c.tenure_id
+             JOIN tasks t ON t.id = r.task_id
+             WHERE t.project = ?1 AND c.path = ?2
+             ORDER BY 8 ASC, 1 ASC"#, [db.t(project), db.t(path)])?
+    for row in found {
+        let round = row.maybe_int(4)
+        out.push(Touch {
+            seq: row.int(0), title: row.text(1), status: row.text(2), round
+            holder: if round is .None { row.maybe(3) } else { row.maybe(5) }, kind: row.text(6), last_seen: row.text(7)
+        })
+    }
+    out
+}

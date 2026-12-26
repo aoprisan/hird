@@ -1,0 +1,340 @@
+/// Every way into the central queue: a door for each token, the sessions
+/// open behind it, and what each request is answered.
+namespace fleet
+
+/// How long a session is kept with nobody asking it anything, and how long
+/// an answer can still be had again.
+const IDLE_MS: u64 = 300_000
+const REPLAY_MS: u64 = 60_000
+
+/// One agent and its side of the protocol.
+priv struct Held {
+    id: str
+    agent: session.Session
+    wire: mcp.Session
+    client: str = ""
+    /// When it was last heard from.
+    at: u64
+    /// How many requests it has answered, which numbers the next one.
+    asked: u64 = 0
+    sent: Vec<Sent> = []
+}
+
+priv struct Sent { number: u64, at: u64, message: str }
+
+/// One worker's way in, by lifecycle. A client that sends `initialize` gets
+/// a session, and each session is an agent of its own, as a local `hird mcp`
+/// process is. A 2026-07-28 client has none, so all its requests share one
+/// agent: a fresh one for each could never update the task it had claimed.
+priv struct Door {
+    sessions: Vec<Held> = []
+    stateless: Held
+}
+
+pub struct Fleet {
+    priv floor: watch.Floor
+    /// One for each worker of the roster, in its order.
+    priv doors: Vec<Door>
+    /// Sessions that ended, whose open streams end with them.
+    priv ended: Vec<str> = []
+}
+
+pub fn assemble(who: roster.Roster, c: db.Conn, db_path: str, settings: config.Config) -> Fleet needs { session.Live } fails { db.Refused } {
+    let keeper = session.Session {
+        c, db_path: db_path.clone(), config: settings.clone(), project: "", capabilities: [], witness: .None, declared: ""
+        agent: identity.Agent { harness: .None, person: .None, model: .None, session: "" }
+    }
+    let floor = watch.Floor { roster: who.clone(), keeper }
+    let doors: Vec<Door> = []
+    for i in 0..who.workers.len() { doors.push(Door { stateless: connect(floor, i, "")? }) }
+    Fleet { floor, doors }
+}
+
+/// One connection for a worker: its identity and, in a factory, its roles,
+/// stamped on everything it does and enforced on every claim and finish.
+priv fn connect(floor: watch.Floor, i: u64, id: str) -> Held needs { session.Live } fails { db.Refused } {
+    let w = floor.roster.workers[i].clone()
+    let settings = floor.keeper.config.clone()
+    let agent = identity.Agent {
+        harness: w.harness.clone(), person: identity.clamp(w.identity, 32)
+        model: identity.model_name(w.model ?? ""), session: identity.session_id()
+    }
+    let witness: Option<eyes.Witness> = .None
+    if settings.witness { witness = eyes.discover(w.project, settings.exhibit) }
+    // Every worker in a factory gets a gate, roles or none: a token with no
+    // role may read the board and do nothing else.
+    let gate: Option<factory_gate.Gate> = .None
+    if floor.roster.factory is .Some(policy) { gate = .Some(factory_gate.Gate { roles: w.roles, policy }) }
+    let s = session.Session {
+        c: floor.keeper.c, db_path: floor.keeper.db_path.clone(), config: settings, agent, project: w.project.clone()
+        capabilities: w.capabilities.clone(), witness, declared: "", gate
+    }
+    let wire = wired(s) catch { mcp.Error { message, .. } => { fail db.Refused { msg: message.clone() } } }
+    Held { id: id.clone(), agent: s, wire, at: now_ms() }
+}
+
+priv fn wired(s: session.Session) -> mcp.Session fails { mcp.Error } {
+    let offered = catalog.tools()?
+    let .Some(gate) = s.gate else { return server.opened(prose.instructions(s.setting()), move offered)? }
+    offered.append_move(factory_catalog.tools()?)
+    server.opened("${prose.instructions(s.setting())}\n\n${factory_tools.about(gate)}", move offered)?
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// The sessions that have ended since this was last asked.
+pub fn Fleet.take_ended(mut f: Fleet) -> Vec<str> needs { std.sys.Clock } {
+    f.expire()
+    std.mem.take(mut f.ended)
+}
+
+/// End the sessions nobody has used for a while.
+priv fn Fleet.expire(mut f: Fleet) needs { std.sys.Clock } {
+    let now = now_ms()
+    for d in 0..f.doors.len() {
+        let i: u64 = 0
+        while i < f.doors[d].sessions.len() {
+            if now - f.doors[d].sessions[i].at < IDLE_MS {
+                i += 1
+                continue
+            }
+            f.ended.push(f.doors[d].sessions[i].id.clone())
+            let _ = try f.doors[d].sessions.remove(i)
+        }
+    }
+}
+
+/// Answer any request the server gets: the floor under `/watch`, and MCP
+/// everywhere else, at the door its token names. A request whose token names
+/// nobody is refused before anything else is read of it.
+pub fn Fleet.answer(mut f: Fleet, ask: streamable.Ask) -> streamable.Answer needs { session.Live } {
+    if f.floor.answer(ask) is .Some(said) { return said }
+    let .Some(d) = f.floor.roster.caller(ask) else { return watch.unauthorized() }
+    f.expire()
+    if ask.wrong_host() is .Some(no) { return no }
+    try {
+        match ask.method {
+            "POST" => f.post(d, ask)?
+            "GET" => f.listen(d, ask)?
+            "DELETE" => f.leave(d, ask)?
+            _ => streamable.plain(405, "Method Not Allowed").with("allow", "GET, POST, DELETE")
+        }
+    } catch { no => no }
+}
+
+priv fn no_session() -> streamable.Answer { streamable.plain(400, "Bad Request: Session ID is required") }
+
+priv fn unknown_session() -> streamable.Answer { streamable.plain(404, "Not Found: Session not found") }
+
+priv fn Fleet.find(f: Fleet, d: u64, id: str) -> Option<u64> {
+    for i in 0..f.doors[d].sessions.len() { if f.doors[d].sessions[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn Fleet.post(mut f: Fleet, d: u64, ask: streamable.Ask) -> streamable.Answer needs { session.Live } fails { streamable.Answer } {
+    if ask.unreadable() is .Some(no) { fail no }
+    let sent = streamable.read(ask.body)?
+    if !ask.is_legacy(.Some(sent.clone()))? { return f.once(d, ask, sent)? }
+    let .Some(id) = ask.header("mcp-session-id") else {
+        ask.repeats(sent)?
+        if !sent.is_initialize() { fail no_session() }
+        return f.open(d, ask)?
+    }
+    let .Some(i) = f.find(d, id) else { fail unknown_session() }
+    ask.repeats(sent)?
+    f.doors[d].sessions[i].at = now_ms()
+    if sent.kind != .Request { return streamable.accepted() }
+    let message = f.doors[d].sessions[i].reply(sent, ask.body)
+    let number = f.doors[d].sessions[i].keep(message)
+    streamable.events("${streamable.priming("0/$number")}${streamable.event(message, .Some("1/$number"))}")
+}
+
+/// Begin a session: a new agent, with an id of its own.
+priv fn Fleet.open(mut f: Fleet, d: u64, ask: streamable.Ask) -> streamable.Answer needs { session.Live } fails { streamable.Answer } {
+    let sent = streamable.read(ask.body)?
+    let id = uuid()
+    let held = connect(f.floor, d, id) catch {
+        db.Refused { msg } => { fail streamable.words(500, "Encounter an error when get service, details: $msg") }
+    }
+    let message = held.reply(sent, ask.body)
+    f.doors[d].sessions.push(move held)
+    streamable.events("${streamable.priming("0")}${streamable.event(message, .None)}").with("mcp-session-id", id)
+}
+
+/// Answer one request that belongs to no session.
+priv fn Fleet.once(mut f: Fleet, d: u64, ask: streamable.Ask, sent: streamable.Message) -> streamable.Answer needs { session.Live } fails { streamable.Answer } {
+    ask.repeats(sent)?
+    match sent.kind {
+        .Notification => { return streamable.accepted() }
+        .Response => { fail streamable.json(400, streamable.failure("", -32600, "stateless server does not accept JSON-RPC responses")) }
+        .Request => ()
+    }
+    let known = [reply.quote(v) for v in revisions.all()]
+    if sent.version is .Some(asked) && !revisions.all().contains(asked) {
+        let data = "{\"requested\":${reply.quote(asked)},\"supported\":[${std.text.join(known, ",")}]}"
+        fail streamable.json(400, streamable.failure_with(sent.id, -32022, "Unsupported protocol version", data))
+    }
+    if !sent.missing.is_empty() {
+        fail streamable.json(400, streamable.failure(sent.id, -32602, "request _meta is missing or has malformed required fields: ${std.text.join(sent.missing, ", ")}"))
+    }
+    if !serves(sent, false) { fail streamable.json(404, streamable.failure(sent.id, -32601, sent.method)) }
+    streamable.events(streamable.event(f.doors[d].stateless.reply(sent, ask.body), .None))
+}
+
+/// Whether a method is one of ours. A session has `ping`; without one the
+/// protocol has no need of it.
+priv fn serves(sent: streamable.Message, in_session: bool) -> bool {
+    if sent.is_odd { return false }
+    match sent.method {
+        "tools/list" => true
+        "tools/call" => true
+        "initialize" => in_session
+        "ping" => in_session
+        "server/discover" => !in_session
+        _ => false
+    }
+}
+
+/// The JSON-RPC answer to one request.
+priv fn Held.reply(mut h: Held, sent: streamable.Message, body: [u8]) -> str needs { session.Live } {
+    let in_session = !h.id.is_empty()
+    if !serves(sent, in_session) { return streamable.failure(sent.id, -32601, sent.method) }
+    if sent.method == "tools/call" && !h.offers(sent.about ?? "") { return streamable.failure(sent.id, -32602, "tool not found") }
+    if sent.is_initialize() { return h.greet(sent, body) }
+    let said = h.ask(if sent.method == "tools/call" { without_null(body) } else { body.to_vec() })
+    if sent.is_discover() { return revisions.widened(said) }
+    // Only a discovery says who the server is, and a call always says
+    // whether it failed.
+    said = said.replace(SERVER_META, "")
+    if sent.method == "tools/call" && !said.contains("\"isError\":") { said = said.replace("\"result\":{", "\"result\":{\"isError\":false,") }
+    said
+}
+
+const SERVER_META: str = r#""_meta":{"io.modelcontextprotocol/serverInfo":{"name":"hird","version":"0.3.1","title":"hird work queue & memory"}},"#
+
+/// A call whose arguments are null is one without any.
+priv fn without_null(body: [u8]) -> Vec<u8> {
+    let out = body.to_vec()
+    let at = try { std.json.Cursor.new(body).field("params")?.field("arguments")? }
+    if at is .Ok(args) && (args.kind() ?? .Object) == .Null {
+        let from = args.offset()
+        while from < out.len() && out[from] != 'n' { from += 1 }
+        let empty = std.bytes.of_str("{}  ")
+        for i in 0..empty.len() { out[from + i] = empty[i] }
+    }
+    out
+}
+
+priv fn Held.offers(h: Held, name: str) -> bool {
+    if h.agent.gate is .Some(_) && factory_tools.owns(name) { return true }
+    handlers.owns(name)
+}
+
+/// Run a message through the protocol and give back what it says.
+priv fn Held.ask(mut h: Held, body: [u8]) -> str needs { session.Live } {
+    if h.wire.feed(body) is .Some(event) { h.act(event) }
+    let out: str = ""
+    for sent in h.wire.take_outbound() { out = sent.bytes.into_str_lossy() }
+    out
+}
+
+priv fn Held.act(mut h: Held, event: mcp.Event) needs { session.Live } {
+    match event {
+        .Initialized { client, .. } => { h.client = client.name.clone() }
+        .CallTool(call) => {
+            let name = if call.meta.client_info is .Some(who) { who.name.clone() } else { h.client.clone() }
+            h.agent.agent.name_from_client(name)
+            let result = run(mut h.agent, call) catch {
+                db.Refused { msg } => mcp.Tool.Result.error(msg)
+                bad => server.misread(call.arguments_raw, bad)
+            }
+            let _ = h.wire.reply_tool(call.id, move result)
+        }
+        _ => ()
+    }
+}
+
+priv fn run(mut s: session.Session, call: mcp.Tool.Call) -> mcp.Tool.Result needs { session.Live } fails { db.Refused, std.json.Bad } {
+    if s.gate is .Some(gate) && factory_tools.owns(call.name) { return factory_tools.answer(mut s, gate, call)? }
+    handlers.answer(mut s, call)?
+}
+
+/// Answer `initialize`. The session is taken to be ready at once: some clients call before they say so.
+priv fn Held.greet(mut h: Held, sent: streamable.Message, body: [u8]) -> str needs { session.Live } {
+    if (try wired(h.agent)) is .Ok(wire) { h.wire = wire }
+    let asked = sent.version ?? ""
+    let is_old = revisions.is_old(asked)
+    let said = if is_old { h.ask(std.bytes.of_str(revisions.raised(std.bytes.to_str(body) ?? "", asked))) } else { h.ask(body) }
+    let _ = h.ask(std.bytes.of_str(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#))
+    if is_old { revisions.lowered(said, asked) } else { said }
+}
+
+/// Keep an answer for a client that loses it, and give it its number.
+priv fn Held.keep(mut h: Held, message: str) -> u64 needs { std.sys.Clock } {
+    let now = now_ms()
+    let recent: Vec<Sent> = []
+    for old in h.sent { if now - old.at < REPLAY_MS { recent.push(old.clone()) } }
+    let number = h.asked
+    h.asked += 1
+    recent.push(Sent { number, at: now, message: message.clone() })
+    h.sent = recent
+    number
+}
+
+/// Open the stream a session's client listens on, or give back an answer it
+/// missed. This server never speaks first, so the stream only stays open.
+priv fn Fleet.listen(mut f: Fleet, d: u64, ask: streamable.Ask) -> streamable.Answer needs { session.Live } fails { streamable.Answer } {
+    if !ask.accepts("text/event-stream") { fail streamable.plain(406, "Not Acceptable: Client must accept text/event-stream") }
+    if !ask.is_legacy(.None)? { fail no_method() }
+    let .Some(id) = ask.header("mcp-session-id") else { fail no_session() }
+    let .Some(i) = f.find(d, id) else { fail unknown_session() }
+    f.doors[d].sessions[i].at = now_ms()
+    let .Some(last) = ask.header("last-event-id") else {
+        let out = streamable.events(streamable.priming("0"))
+        out.open = .Some(id)
+        return out
+    }
+    if (try watch.whole(last)) is .Ok(n) && n >= 0 {
+        let out = streamable.events("")
+        out.open = .Some(id)
+        return out
+    }
+    streamable.events(f.doors[d].sessions[i].replayed(last))
+}
+
+/// What came after event `last`, which is written `index/number`; the event
+/// itself comes again, as clients of rmcp expect.
+priv fn Held.replayed(h: Held, last: str) -> str {
+    let parts = last.split("/")
+    if parts.len() != 2 { return "" }
+    let index = watch.whole(parts[0]) catch { db.Refused { .. } => { return "" } }
+    let number = watch.whole(parts[1]) catch { db.Refused { .. } => { return "" } }
+    for old in h.sent {
+        if number < 0 || old.number != number.to_u64() { continue }
+        let rest = if index <= 1 { streamable.event(old.message, .Some("1/$number")) } else { "" }
+        return if index == 0 { "${streamable.priming("0/$number")}$rest" } else { rest }
+    }
+    ""
+}
+
+priv fn no_method() -> streamable.Answer { streamable.plain(405, "Method Not Allowed").with("allow", "POST") }
+
+/// End a session. One that is not there is as good as ended.
+priv fn Fleet.leave(mut f: Fleet, d: u64, ask: streamable.Ask) -> streamable.Answer needs { session.Live } fails { streamable.Answer } {
+    if !ask.is_legacy(.None)? { fail no_method() }
+    let .Some(id) = ask.header("mcp-session-id") else { fail no_session() }
+    if f.find(d, id) is .Some(i) {
+        let _ = try f.doors[d].sessions.remove(i)
+        f.ended.push(id)
+    }
+    streamable.accepted()
+}
+
+/// A random UUID, version 4.
+priv fn uuid() -> str needs { std.sys.Clock, std.sys.Random } {
+    let raw = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => std.bytes.of_str(text.new_id())[0..16].to_vec() }
+    raw[6] = raw[6] & 15 | 64
+    raw[8] = raw[8] & 63 | 128
+    let hex = std.enc.hex_str(raw)
+    "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+}

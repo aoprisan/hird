@@ -139,18 +139,117 @@ pub fn unmet_map(c: db.Conn, project: Option<str>, holds: bool) -> std.Map<i64, 
 @derive(Copy, Eq, Show) pub struct Edge { pub task: i64, pub on: i64 }
 
 /// Every dependency in a project, met or not.
-pub fn edges(c: db.Conn, project: str) -> Vec<Edge> needs { db.Sq } fails { db.Refused } {
+pub fn edges(c: db.Conn, project: str) -> Vec<Edge> needs { db.Sq } fails { db.Refused } { edges_in(c, .Some(project.clone()))? }
+
+/// Every dependency in a project, or in all of them.
+pub fn edges_in(c: db.Conn, project: Option<str>) -> Vec<Edge> needs { db.Sq } fails { db.Refused } {
     let out: Vec<Edge> = []
     let found = db.rows(c, r#"SELECT t.seq, dep.seq FROM task_deps d
              JOIN tasks t ON t.id = d.task_id
              JOIN tasks dep ON dep.id = d.depends_on_id
-             WHERE t.project = ?1
-             ORDER BY t.seq, dep.seq"#, [db.t(project)])?
+             WHERE (?1 IS NULL OR t.project = ?1)
+             ORDER BY t.seq, dep.seq"#, [db.opt(project)])?
     for row in found { out.push(Edge { task: row.int(0), on: row.int(1) }) }
     out
+}
+
+/// Unfinished tasks by how long a chain of unfinished work stands behind
+/// each: the first wave is workable now, and a task sits one wave after the
+/// last thing it waits for.
+pub fn dispatch_waves(pending: Vec<i64>, edges: Vec<Edge>) -> Vec<Vec<i64>> {
+    let depth: std.Map<i64, u64> = std.Map.new()
+    for seq in pending { depth.insert(seq, 0) }
+    // The graph has no cycles, so the depths settle within a pass per task.
+    for _ in 0..=pending.len() {
+        let changed = false
+        for edge in edges {
+            let .Some(behind) = depth.lookup(edge.on) else { continue }
+            let .Some(mine) = depth.lookup(edge.task) else { continue }
+            if mine > behind { continue }
+            depth.insert(edge.task, behind + 1)
+            changed = true
+        }
+        if !changed { break }
+    }
+    let order = pending.clone()
+    order.sort()
+    let waves: Vec<Vec<i64>> = []
+    for seq in order {
+        let level = depth.lookup(seq) ?? 0
+        while waves.len() <= level { waves.push([]) }
+        waves[level].push(seq)
+    }
+    waves
 }
 
 pub fn insert(c: db.Conn, task_id: str, on_id: str, actor: str, now: str) needs { db.Sq } fails { db.Refused } {
     let _ = db.exec(c, "INSERT OR IGNORE INTO task_deps (task_id, depends_on_id, actor, created_at) VALUES (?1, ?2, ?3, ?4)",
         [db.t(task_id), db.t(on_id), db.t(actor), db.t(now)])?
+}
+
+/// Make one task wait for another; false when it already did.
+pub fn add(c: db.Conn, seq: i64, on_seq: i64, actor: str) -> bool needs { db.Store } fails { db.Refused } {
+    if seq == on_seq { fail db.Refused { msg: "task $seq cannot depend on itself" } }
+    db.tx(c) { link(c, tasks.get(c, seq)?.id, seq, tasks.get(c, on_seq)?.id, on_seq, actor, text.now())? }?
+}
+
+/// `add` inside the caller's transaction. An edge that would close a circle
+/// is refused with the chain that closes it.
+pub fn link(c: db.Conn, task_id: str, seq: i64, on_id: str, on_seq: i64, actor: str, now: str) -> bool needs { db.Store } fails { db.Refused } {
+    let chain = path_between(c, on_id, task_id)?
+    if !chain.is_empty() {
+        let steps: Vec<str> = []
+        for step in chain { steps.push("$step") }
+        fail db.Refused { msg: "task $seq cannot depend on task $on_seq: task $on_seq already depends on task $seq (${std.text.join(steps, " -> ")}), and that would be a cycle" }
+    }
+    let added = db.exec(c, "INSERT OR IGNORE INTO task_deps (task_id, depends_on_id, actor, created_at) VALUES (?1, ?2, ?3, ?4)",
+        [db.t(task_id), db.t(on_id), db.t(actor), db.t(now)])?
+    if added > 0 { audit.event(c, task_id, now, actor, "dep_added", "now waits for task $on_seq")? }
+    added > 0
+}
+
+/// Stop one task waiting for another; false when it was not.
+pub fn remove(c: db.Conn, seq: i64, on_seq: i64, actor: str) -> bool needs { db.Store } fails { db.Refused } {
+    db.tx(c) {
+        let task_id = tasks.get(c, seq)?.id.clone()
+        let on_id = tasks.get(c, on_seq)?.id.clone()
+        let removed = db.exec(c, "DELETE FROM task_deps WHERE task_id = ?1 AND depends_on_id = ?2", [db.t(task_id), db.t(on_id)])?
+        if removed > 0 { audit.event(c, task_id, text.now(), actor, "dep_removed", "no longer waits for task $on_seq")? }
+        removed > 0
+    }?
+}
+
+/// The shortest chain of dependencies between two tasks, as task numbers, or
+/// nothing when there is none.
+priv fn path_between(c: db.Conn, from: str, to: str) -> Vec<i64> needs { db.Sq } fails { db.Refused } {
+    let parents: std.Map<str, str> = std.Map.new()
+    let queue: Vec<str> = [from.clone()]
+    let at: u64 = 0
+    while at < queue.len() {
+        let current = queue[at].clone()
+        at += 1
+        if current == to {
+            let chain: Vec<i64> = []
+            let step = to.clone()
+            loop {
+                chain.push(db.number(c, "SELECT seq FROM tasks WHERE id = ?1", [db.t(step)])?)
+                if step == from { break }
+                step = parents.lookup(step) ?? from.clone()
+            }
+            chain.reverse()
+            return chain
+        }
+        for next in db.texts(c, "SELECT depends_on_id FROM task_deps WHERE task_id = ?1", [db.t(current)])? {
+            if next == from || parents.contains(next) { continue }
+            parents.insert(next.clone(), current.clone())
+            queue.push(next.clone())
+        }
+    }
+    []
+}
+
+test "a task sits one wave after the last thing it waits for" {
+    let edges: Vec<Edge> = [Edge { task: 2, on: 1 }, Edge { task: 3, on: 1 }, Edge { task: 3, on: 2 }, Edge { task: 4, on: 9 }]
+    assert dispatch_waves([4, 3, 2, 1], edges) == [[1, 4], [2], [3]]
+    assert dispatch_waves([], edges).is_empty()
 }

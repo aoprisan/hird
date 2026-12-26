@@ -1,0 +1,50 @@
+/// The revisions of MCP a client may ask for. The protocol package speaks the
+/// last three. The two before them differ from 2025-06-18 in nothing the tools
+/// use, so a client of either is served as one of that and told its own.
+namespace revisions
+
+const OLD: [str; 2] = ["2024-11-05", "2025-03-26"]
+const SPOKEN: [str; 3] = ["2025-06-18", "2025-11-25", "2026-07-28"]
+
+pub fn all() -> Vec<str> {
+    let out: Vec<str> = []
+    for v in OLD { out.push(v.clone()) }
+    for v in SPOKEN { out.push(v.clone()) }
+    out
+}
+
+pub fn is_old(asked: str) -> bool { OLD[0] == asked || OLD[1] == asked }
+
+/// An `initialize` from an old client, as the package will take it.
+pub fn raised(message: str, asked: str) -> str { renamed(message, asked, SPOKEN[0]) }
+
+/// The answer to it, naming the revision the client asked for.
+pub fn lowered(answer: str, asked: str) -> str { renamed(answer, SPOKEN[0], asked) }
+
+/// `message` with the revision it names changed.
+priv fn renamed(message: str, from: str, to: str) -> str {
+    let key = message.find("\"protocolVersion\"") ?? message.len()
+    let rest = message[key..].clone()
+    let at = rest.find(from) ?? rest.len()
+    if at == rest.len() { return message.clone() }
+    "${message[0..key]}${rest[0..at]}$to${rest[at + from.len()..]}"
+}
+
+/// The list of revisions in a discovery or a refusal, with the older ones.
+pub fn widened(said: str) -> str {
+    said.replace(":[\"2026-07-28\",\"2025-11-25\",\"2025-06-18\"]", ":[${std.text.join([reply.quote(v) for v in all()], ",")}]")
+}
+
+test "an old client is told its own revision, and nothing else changes" {
+    let asked = r#"{"id":"2024-11-05","params":{"protocolVersion":"2024-11-05"},"method":"initialize"}"#
+    let sent = raised(asked, "2024-11-05")
+    assert sent == r#"{"id":"2024-11-05","params":{"protocolVersion":"2025-06-18"},"method":"initialize"}"#
+    assert lowered(sent, "2024-11-05") == asked
+    assert is_old("2025-03-26") && !is_old("2025-06-18")
+}
+
+test "a discovery lists every revision" {
+    assert widened(r#"{"supportedVersions":["2026-07-28","2025-11-25","2025-06-18"],"a":1}"#)
+        == r#"{"supportedVersions":["2024-11-05","2025-03-26","2025-06-18","2025-11-25","2026-07-28"],"a":1}"#
+    assert widened("{}") == "{}"
+}

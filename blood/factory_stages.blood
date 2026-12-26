@@ -1,0 +1,112 @@
+/// Where a piece of work stands in the factory. Never stored: every stage is
+/// a reading of the queue, so nothing here can drift from what it holds.
+namespace factory_stages
+
+@derive(Copy, Eq, Show) pub enum Stage {
+    /// Open: claimable, or waiting on dependencies.
+    Ready
+    Claimed
+    /// Completed by its builder; nobody has taken its review.
+    Built
+    InReview
+    /// Its latest review upheld it; not merged yet.
+    Approved
+    Merged
+    /// The work failed or waits on an answer: a human must act.
+    Escalated
+    Cancelled
+}
+
+pub fn all() -> Vec<Stage> { [.Ready, .Claimed, .Built, .InReview, .Approved, .Merged, .Escalated, .Cancelled] }
+
+pub fn Stage.name(s: Stage) -> str {
+    match s {
+        .Ready => "ready"
+        .Claimed => "claimed"
+        .Built => "built"
+        .InReview => "in_review"
+        .Approved => "approved"
+        .Merged => "merged"
+        .Escalated => "escalated"
+        .Cancelled => "cancelled"
+    }
+}
+
+pub fn parse(raw: str) -> Stage fails { db.Refused } {
+    for s in all() { if s.name() == raw.trim() { return s } }
+    fail db.Refused { msg: "unknown stage ${text.quoted(raw)}" }
+}
+
+/// What a task is to the factory: work at some stage, or the review of some.
+@derive(Copy, Eq, Show) pub enum Place {
+    Work { stage: Stage }
+    Review { of: i64 }
+}
+
+pub fn of(c: db.Conn, task: model.Task) -> Place needs { db.Sq } fails { db.Refused } {
+    if reviewed_work(c, task.id)? is .Some(work) { return .Review(work) }
+    .Work(work_stage(c, task)?)
+}
+
+priv fn work_stage(c: db.Conn, task: model.Task) -> Stage needs { db.Sq } fails { db.Refused } {
+    match task.status {
+        "cancelled" => .Cancelled
+        "failed" => .Escalated
+        "open" => if questions.unanswered(c, task.id)? is .Some(_) { .Escalated } else { .Ready }
+        "done" => {
+            if moves.is_merged(c, task.id)? { return .Merged }
+            if is_upheld(c, task.id)? { return .Approved }
+            for review in reviews(c, task.id)? { if model.is_active(review.status) { return .InReview } }
+            .Built
+        }
+        _ => .Claimed
+    }
+}
+
+/// The work a review task reviews, if it is one.
+pub fn reviewed_work(c: db.Conn, task_id: str) -> Option<i64> needs { db.Sq } fails { db.Refused } {
+    match db.one(c, r#"SELECT t.seq FROM task_recusals r JOIN tasks t ON t.id = r.from_task_id
+             WHERE r.task_id = ?1 ORDER BY t.seq LIMIT 1"#, [db.t(task_id)])? {
+        .Some(row) => .Some(row.int(0))
+        .None => .None
+    }
+}
+
+pub struct Review { pub seq: i64, pub status: str }
+
+/// Every review of a piece of work, newest first.
+pub fn reviews(c: db.Conn, work_id: str) -> Vec<Review> needs { db.Sq } fails { db.Refused } {
+    let out: Vec<Review> = []
+    for row in db.rows(c, r#"SELECT t.seq, t.status FROM task_recusals r JOIN tasks t ON t.id = r.task_id
+         WHERE r.from_task_id = ?1 ORDER BY t.seq DESC"#, [db.t(work_id)])? {
+        out.push(Review { seq: row.int(0), status: row.text(1) })
+    }
+    out
+}
+
+/// The newest review of the work that is not finished.
+pub fn unfinished_review(c: db.Conn, work_id: str) -> Option<i64> needs { db.Sq } fails { db.Refused } {
+    for review in reviews(c, work_id)? { if !model.is_terminal(review.status) { return .Some(review.seq) } }
+    .None
+}
+
+/// Whether the latest verdict upheld the work and came after its latest
+/// completion: a verdict on an earlier round says nothing about this one.
+priv fn is_upheld(c: db.Conn, work_id: str) -> bool needs { db.Sq } fails { db.Refused } {
+    let .Some(latest) = db.one(c, r#"SELECT verdict, at FROM task_verdicts WHERE task_id = ?1
+             ORDER BY at DESC, rowid DESC LIMIT 1"#, [db.t(work_id)])? else { return false }
+    let completed = db.texts(c, "SELECT MAX(at) FROM task_events WHERE task_id = ?1 AND kind = 'completed'", [db.t(work_id)])?
+    latest.text(0) == "upheld" && !(latest.text(1) < completed[0])
+}
+
+/// The dependencies of a task that are not merged, by number: in a factory,
+/// work is not ground to build on until it is in.
+pub fn unmerged(c: db.Conn, task_id: str) -> Vec<model.Task> needs { db.Sq } fails { db.Refused } {
+    let out: Vec<model.Task> = []
+    for row in db.rows(c, r#"SELECT t.seq FROM task_deps d JOIN tasks t ON t.id = d.depends_on_id
+         WHERE d.task_id = ?1 ORDER BY t.seq"#, [db.t(task_id)])? {
+        let task = tasks.get(c, row.int(0))?
+        if !moves.is_merged(c, task.id)? { out.push(task) }
+    }
+    out
+}

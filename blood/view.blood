@@ -1,0 +1,655 @@
+/// The screens of `hird tui`: a desk in, a grid of cells out.
+namespace view
+
+const RED: u8 = 1
+const GREEN: u8 = 2
+const YELLOW: u8 = 3
+const BLUE: u8 = 4
+const MAGENTA: u8 = 5
+const CYAN: u8 = 6
+const GRAY: u8 = 8
+const WHITE: u8 = 15
+
+priv fn dim() -> terminal.Style { paint.ink(GRAY) }
+
+/// What has the focus, and every heading.
+priv fn strong() -> terminal.Style { paint.bold(paint.ink(WHITE)) }
+
+/// Two agents in the same files: a standing fact to read.
+priv fn clash() -> terminal.Style { paint.bold(paint.ink(RED)) }
+
+/// A clash that has happened, and the loudest thing on the board.
+priv fn alarm() -> terminal.Style { paint.bold(paint.ink(9)) }
+
+/// What the working tree was seen to do, quieter than what was declared.
+priv fn seen() -> terminal.Style { paint.tint(120, 150, 140) }
+
+priv fn status_style(status: str) -> terminal.Style {
+    paint.ink(if status == "open" { CYAN } else if status == "claimed" { YELLOW } else if status == "in_progress" { GREEN }
+        else if status == "done" { BLUE } else if status == "failed" { RED } else { GRAY })
+}
+
+/// A colour for a harness: its own for the known ones, and for any other one
+/// that its name always hashes to.
+priv fn badge(harness: str) -> terminal.Style {
+    if harness == "claude-code" { return paint.bold(paint.tint(217, 119, 87)) }
+    if harness == "codex" { return paint.bold(paint.tint(120, 180, 255)) }
+    if harness == "copilot" { return paint.bold(paint.tint(160, 140, 220)) }
+    if harness == "cli" || harness == "tui" || harness == "web" || harness == "hird" { return paint.bold(dim()) }
+    let hash: u64 = 0xcbf2_9ce4_8422_2325
+    for b in std.bytes.of_str(harness) { hash = (hash ^ b.to_u64()).wrapping_mul(0x0000_0100_0000_01b3) }
+    let palette: Vec<u8> = [10, 11, 13, 14, 9, 12]
+    paint.bold(paint.ink(palette[hash % 6]))
+}
+
+priv fn state_style(state: str) -> terminal.Style {
+    if state == "done" { status_style("done") } else if state == "needs_attention" { status_style("failed") }
+    else if state == "active" { status_style("in_progress") } else if state == "ready" { status_style("open") }
+    else if state == "blocked" { paint.ink(YELLOW) } else { dim() }
+}
+
+priv fn standing_style(s: model.Standing) -> terminal.Style {
+    match s {
+        .Firm(_) => paint.ink(GREEN)
+        .Unanchored => dim()
+        .Shaky { .. } => paint.ink(YELLOW)
+        .Orphaned(_) => paint.bold(paint.ink(9))
+    }
+}
+
+/// Draw everything.
+pub fn draw(mut g: terminal.Grid, d: desk.Desk, now: std.time.Timestamp) {
+    let whole = paint.Rect { x: 0, y: 0, w: g.cols, h: g.rows }
+    header(mut g, whole, d)
+    let rest = paint.below(whole, 1)
+    let body = paint.Rect { x: 0, y: rest.y, w: rest.w, h: if rest.h == 0 { 0 } else { rest.h - 1 } }
+    match d.screen {
+        .Queue => queue(mut g, body, d, now)
+        .Memory => facts(mut g, body, d, now)
+        .Swarm => {
+            let cut = paint.share(body.w, 3, 5)
+            agents(mut g, paint.slice_across(body, 0, cut), d, now)
+            pipeline(mut g, paint.slice_across(body, cut, body.w), d)
+        }
+        .Graph => graph(mut g, body, d, now)
+        .Groups => tree(mut g, body, d)
+    }
+    status_bar(mut g, paint.below(whole, whole.h - std.num.min(whole.h, 1)), d, now)
+    match d.mode {
+        .Help => help(mut g, whole, d)
+        .Add { title, body: brief, on_body } => {
+            overlay(mut g, whole, " New task ", 70, 8, [
+                field("title  ", title, !on_body),
+                field("body   ", brief, on_body),
+                [],
+                [paint.span("Tab switches field · Enter saves · Esc cancels", dim())],
+            ])
+        }
+        .Supersede { typed, .. } => {
+            let old = if d.fact_at < d.facts.len() { d.facts[d.fact_at].content.clone() } else { "" }
+            overlay(mut g, whole, " Supersede assertion ", 76, 10, [
+                [paint.span("replacing", dim())],
+                [paint.span(old, paint.with(dim(), terminal.ATTR_STRIKE))],
+                [],
+                [paint.span("with   ", strong()), paint.plain(typed), paint.span("▌", strong())],
+                [],
+                [paint.span("Enter saves · empty text records a retraction · Esc cancels", dim())],
+            ])
+        }
+        .Answer { seq, question, typed } => overlay(mut g, whole, " Answer task #$seq ", 78, 10, [
+            [paint.span("question", dim())],
+            [paint.plain(question)],
+            [],
+            [paint.span("answer  ", strong()), paint.plain(typed), paint.span("▌", strong())],
+            [],
+            [paint.span("Enter answers and makes the task claimable · Esc cancels", dim())],
+        ])
+        .Tag(typed) => tag_prompt(mut g, whole, d, typed)
+        .Task(detail) => overlay(mut g, whole, " Task ", 96, 32, describe(detail, now))
+        .Fact { fact, voices } => overlay(mut g, whole, " Assertion ", 86, 16, provenance(d, fact, voices, now))
+        _ => ()
+    }
+}
+
+/// A titled box in the middle of the screen, over whatever is there.
+priv fn overlay(mut g: terminal.Grid, whole: paint.Rect, title: str, width: u64, height: u64, lines: Vec<Vec<paint.Span>>) {
+    let r = paint.centered(whole, width, height)
+    paint.wipe(mut g, r)
+    let inner = paint.frame(mut g, r, [paint.span(title, strong())], strong())
+    paint.text(mut g, inner, lines)
+}
+
+priv fn field(label: str, value: str, on: bool) -> Vec<paint.Span> {
+    [paint.span(label, if on { strong() } else { dim() }), paint.plain(value), paint.span(if on { "▌" } else { "" }, strong())]
+}
+
+/// One dim sentence where a list would be.
+priv fn hint(mut g: terminal.Grid, r: paint.Rect, said: str) { paint.line(mut g, r, [paint.span(said, dim())]) }
+
+priv fn header(mut g: terminal.Grid, r: paint.Rect, d: desk.Desk) {
+    let line: Vec<paint.Span> = [paint.span(" hird ", strong())]
+    let tabs: Vec<(desk.Screen, str)> = [(.Queue, " Queue "), (.Memory, " Memory "), (.Swarm, " Swarm "), (.Graph, " Graph "), (.Groups, " Groups ")]
+    for (screen, label) in tabs {
+        line.push(paint.span(label, if d.screen == screen { paint.with(strong(), terminal.ATTR_REVERSE) } else { dim() }))
+    }
+    line.push(paint.span("  Tab switches · ? help · q quit", dim()))
+    paint.line(mut g, r, line)
+}
+
+priv fn input(mut g: terminal.Grid, r: paint.Rect, label: str, value: str, active: bool) {
+    paint.line(mut g, r, [
+        paint.span(" $label ", if active { paint.with(strong(), terminal.ATTR_REVERSE) } else { dim() })
+        paint.plain(" $value"), paint.span(if active { "▌" } else { "" }, strong())
+    ])
+}
+
+priv fn marked(seqs: Vec<i64>, between: str) -> str { std.text.join(board.marked(seqs), between) }
+
+// Groups.
+
+priv fn tree(mut g: terminal.Grid, r: paint.Rect, d: desk.Desk) {
+    let title: Vec<paint.Span> = [paint.span(" Groups (${d.rollups.len()}) ", strong())]
+    if d.rollups.is_empty() {
+        let inner = paint.frame(mut g, r, title, strong())
+        return paint.text(mut g, inner, [[paint.span(if d.all_projects {
+            "groups belong to one project; press p to show this one"
+        } else {
+            "no groups yet — hird group add v1.2 makes one, and agents can with group_add"
+        }, dim())]])
+    }
+    let cut = paint.share(r.w, 1, 2)
+    let inner = paint.frame(mut g, paint.slice_across(r, 0, cut), title, strong())
+    let rows: Vec<Vec<Vec<paint.Span>>> = []
+    for group in d.rollups { rows.push([group_row(group, if cut < 4 { 0 } else { cut - 4 }, (d.group_focus ?? "") == group.path)]) }
+    paint.list(mut g, inner, rows, .Some(d.group_at))
+    if d.group_at < d.rollups.len() { group_detail(mut g, paint.slice_across(r, cut, r.w), d, d.rollups[d.group_at]) }
+}
+
+/// Indented name, state, a bar as wide as there is room for, and the count.
+priv fn group_row(r: rollup.Rollup, width: u64, focused: bool) -> Vec<paint.Span> {
+    let steps = r.path.split("/")
+    let name = if r.depth == 0 { r.path.clone() } else { steps[steps.len() - 1].clone() }
+    let indent = "  ".repeat(r.depth)
+    let of = r.counts.in_scope()
+    let count = if of > 0 { " ${r.counts.done}/$of" } else { "" }
+    let state = r.state.replace("_", " ")
+    let taken = 2 * r.depth + name.char_count() + state.len() + count.len() + 5
+    let bar = if taken >= width { 0 } else { std.num.min(width - taken, 16) }
+    let room = if width > 4 + 2 * r.depth { width - 4 - 2 * r.depth } else { 0 }
+    let line: Vec<paint.Span> = [
+        paint.span("$indent${text.truncate(name, room)}", if focused { strong() } else { terminal.default_style() })
+        paint.plain("  "), paint.span(state, state_style(r.state)), paint.plain(" ")
+    ]
+    if bar >= 4 {
+        let filled = if of > 0 { (r.counts.done * 100 / of).to_u64() * bar / 100 } else { 0 }
+        line.push(paint.span("${"█".repeat(filled)}${"░".repeat(bar - filled)}", status_style("done")))
+    }
+    line.push(paint.span(count, dim()))
+    line
+}
+
+priv fn group_detail(mut g: terminal.Grid, r: paint.Rect, d: desk.Desk, group: rollup.Rollup) {
+    let lines: Vec<Vec<paint.Span>> = []
+    if !group.title.is_empty() { lines.push([paint.span(group.title, strong())]) }
+    lines.push([paint.span("state     ", dim()), paint.span(group.state.replace("_", " "), state_style(group.state))])
+    let progress = group.progress()
+    if group.waves_to_go > 0 { progress.push(", ${group.waves_to_go} wave${text.plural(group.waves_to_go.to_u64())} to go") }
+    lines.push([paint.span("progress  ", dim()), paint.plain(progress)])
+    if !group.body.is_empty() { lines.push([paint.span("done when ", dim()), paint.plain(group.body.trim())]) }
+    let attention: Vec<str> = []
+    for n in group.attention { attention.push("${named(d, n.seq)}  ${n.note}") }
+    let active: Vec<str> = []
+    for n in group.active { active.push("${named(d, n.seq)}  [${n.note}]") }
+    section(mut lines, "needs attention", attention, status_style("failed"))
+    section(mut lines, "active", active, status_style("in_progress"))
+    section(mut lines, "ready", all_named(d, group.ready), status_style("open"))
+    section(mut lines, "blocked", all_named(d, group.blocked), paint.ink(YELLOW))
+    section(mut lines, "waits on work outside", all_named(d, group.waits_outside), dim())
+    lines.push([])
+    lines.push([paint.span("Enter focuses the board on this group", dim())])
+    let inner = paint.frame(mut g, r, [paint.span(" ${group.path} ", strong())], dim())
+    paint.text(mut g, inner, lines)
+}
+
+priv fn named(d: desk.Desk, seq: i64) -> str {
+    if d.titles.lookup(seq) is .Some(title) { "#$seq ${text.truncate(title, 40)}" } else { "#$seq" }
+}
+
+priv fn all_named(d: desk.Desk, seqs: Vec<i64>) -> Vec<str> {
+    let out: Vec<str> = []
+    for seq in seqs { out.push(named(d, seq)) }
+    out
+}
+
+priv fn section(mut lines: Vec<Vec<paint.Span>>, title: str, rows: Vec<str>, style: terminal.Style) {
+    if rows.is_empty() { return }
+    lines.push([])
+    lines.push([paint.span(title, style)])
+    for said in rows { lines.push([paint.plain("  $said")]) }
+}
+
+// The queue board.
+
+priv fn queue(mut g: terminal.Grid, r: paint.Rect, d: desk.Desk, now: std.time.Timestamp) {
+    let area = r
+    if d.mode is .Filter || !d.filter.is_empty() {
+        input(mut g, r, "filter", d.filter, d.mode is .Filter)
+        area = paint.below(r, 1)
+    }
+    for column in 0..desk.COLUMNS {
+        let place = paint.slice_across(area, paint.share(area.w, column, desk.COLUMNS), paint.share(area.w, column + 1, desk.COLUMNS))
+        let listed = d.column_tasks(column)
+        let focused = d.column == column && !d.mode.is_typing()
+        let inner = paint.frame(mut g, place,
+            [paint.span(" ${desk.column_title(column)} ", strong()), paint.span("${listed.len()} ", dim())], if focused { strong() } else { dim() })
+        if listed.is_empty() {
+            hint(mut g, inner, if d.filter.is_empty() { "—" } else { "no match" })
+            continue
+        }
+        let cards: Vec<Vec<Vec<paint.Span>>> = []
+        for t in listed { cards.push(card(d, t, if place.w < 4 { 0 } else { place.w - 4 }, now)) }
+        paint.list(mut g, inner, cards, if focused { .Some(d.at[column]) } else { .None })
+    }
+}
+
+/// `#seq title`, then a line of badges when there is anything to say. The
+/// badges that decide whether the card can be worked come first, because a
+/// narrow column loses the last ones.
+priv fn card(d: desk.Desk, t: model.Summary, width: u64, now: std.time.Timestamp) -> Vec<Vec<paint.Span>> {
+    let marker = if t.priority > 0 { "▲${t.priority} " } else if t.priority < 0 { "▼${-t.priority} " } else { "" }
+    let taken = marker.len() + 5
+    let lines: Vec<Vec<paint.Span>> = [[
+        paint.span("#${t.seq} ", status_style(t.status)), paint.span(marker, if t.priority > 0 { paint.ink(YELLOW) } else { dim() })
+        paint.plain(text.truncate(t.title, std.num.max(if width > taken { width - taken } else { 0 }, 8)))
+    ]]
+    let badges: Vec<Vec<paint.Span>> = []
+    if t.claimed_by is .Some(holder) {
+        let harness = identity.harness_of(holder).clone()
+        let held: Vec<paint.Span> = [paint.span(harness, badge(harness))]
+        if t.lease_expires_at is .Some(expires) {
+            held.push(paint.plain(" "))
+            held.push(lease(expires, now, ""))
+        }
+        badges.push(held)
+    } else if t.status != "open" {
+        badges.push([paint.span(text.age_phrase(t.updated_at, now), dim())])
+    }
+    let waits = d.waits(t.seq)
+    if !waits.is_empty() { badges.push([paint.span("waits ${marked(waits, " ")}", paint.ink(YELLOW))]) }
+    if d.questions.contains(t.seq) { badges.push([paint.span("awaits answer", paint.ink(YELLOW))]) }
+    if !t.requirements.is_empty() { badges.push([paint.span("requires ${std.text.join(t.requirements, ",")}", paint.ink(CYAN))]) }
+    if !t.tags.is_empty() { badges.push([paint.span("tags ${std.text.join(t.tags, ",")}", dim())]) }
+    if d.reviews.lookup(t.seq) is .Some(judged) { badges.push([paint.span("reviews #$judged", paint.ink(MAGENTA))]) }
+    // Done, but only provisionally: a review could still send it back.
+    if t.status == "done" && d.under_review.lookup(t.seq) is .Some(review) { badges.push([paint.span("under review #$review", paint.ink(MAGENTA))]) }
+    // A verdict is shown while it still describes the card.
+    let verdict = d.verdicts.lookup(t.seq) ?? ""
+    if verdict == "upheld" && t.status == "done" { badges.push([paint.span("upheld", paint.ink(GREEN))]) }
+    if verdict == "sent_back" && t.status == "open" { badges.push([paint.span("sent back", paint.ink(YELLOW))]) }
+    match (d.footprints.lookup(t.seq) ?? .Unwatched) {
+        .Unwatched => ()
+        .ReadOnly => badges.push([paint.span("read-only", seen())])
+        .Modified { paths, .. } => badges.push([paint.span("modified $paths", seen())])
+    }
+    if !badges.is_empty() {
+        let line: Vec<paint.Span> = [paint.plain("   ")]
+        for i in 0..badges.len() {
+            if i > 0 { line.push(paint.plain("  ")) }
+            for part in badges[i] { line.push(part.clone()) }
+        }
+        lines.push(line)
+    }
+    lines
+}
+
+priv fn lease(expires: str, now: std.time.Timestamp, before: str) -> paint.Span {
+    let left = text.lease_remaining(expires, now)
+    paint.span("$before$left", if left == "overdue" { paint.ink(RED) } else { dim() })
+}
+
+// The swarm.
+
+/// One entry per live agent: what it said it would touch, under that what
+/// moved, and a red line for every overlap with somebody else.
+priv fn agents(mut g: terminal.Grid, r: paint.Rect, d: desk.Desk, now: std.time.Timestamp) {
+    let clashing: u64 = 0
+    let moving: u64 = 0
+    for a in d.agents {
+        if !a.overlaps.is_empty() { clashing += 1 }
+        if a.contended { moving += 1 }
+    }
+    let about = if moving > 0 { " · $moving in a moving file" } else if clashing > 0 { " · $clashing overlapping" } else { "" }
+    let inner = paint.frame(mut g, r, [paint.span(" Agents (${d.agents.len()})$about ", strong())],
+        if moving > 0 { alarm() } else if clashing > 0 { clash() } else { strong() })
+    if d.agents.is_empty() { return hint(mut g, inner, "no agent is holding a task right now") }
+    let width = if r.w < 4 { 0 } else { r.w - 4 }
+    let cards: Vec<Vec<Vec<paint.Span>>> = []
+    for a in d.agents {
+        let harness = identity.harness_of(a.holder)
+        let first: Vec<paint.Span> = [
+            paint.span("$harness ", badge(harness)), paint.span("#${a.seq} ", status_style(a.status))
+            paint.plain(text.truncate(a.title, if width > 32 { width - 24 } else { 8 }))
+        ]
+        if a.lease_expires_at is .Some(expires) { first.push(lease(expires, now, "  ")) }
+        let lines: Vec<Vec<paint.Span>> = [first]
+        lines.push([if a.patterns.is_empty() { paint.span("   (no files declared)", dim()) }
+            else { paint.span("   ${text.truncate(std.text.join(a.patterns, ", "), width)}", paint.ink(CYAN)) }])
+        // That nothing moved is said, because a tree hird cannot watch
+        // leaves the same blank.
+        if !a.changed.is_empty() { lines.push([paint.span("   ↳ ${text.truncate(std.text.join(a.changed, ", "), width)}", seen())]) }
+        else if a.footprint.label(true) is .Some(label) { lines.push([paint.span("   ↳ $label", dim())]) }
+        for o in a.overlaps {
+            lines.push([paint.span("   !! ${o.pattern} also in ${o.other_pattern} on #${o.other_seq} (${identity.harness_of(o.other_holder)})", clash())])
+        }
+        for said in a.alarms { lines.push([paint.span("   ⚠ ${text.truncate(said, width)}", alarm())]) }
+        cards.push(lines)
+    }
+    paint.list(mut g, inner, cards, .Some(d.agent_at))
+}
+
+/// What could go out now, then how much waits behind it.
+priv fn pipeline(mut g: terminal.Grid, r: paint.Rect, d: desk.Desk) {
+    let workable = d.workable()
+    let lines: Vec<Vec<paint.Span>> = []
+    if workable.is_empty() { lines.push([paint.span("nothing an agent could pick up", dim())]) }
+    for t in workable {
+        lines.push([paint.span("#${t.seq} ", status_style(t.status)), paint.plain(text.truncate(t.title, if r.w < 8 { 0 } else { r.w - 8 }))])
+    }
+    let later: u64 = 0
+    for i in 1..std.num.max(d.waves.len(), 1) { later += d.waves[i].len() }
+    if later > 0 {
+        lines.push([])
+        lines.push([paint.span("$later more behind them, across ${d.waves.len() - 1} later wave${text.plural(d.waves.len() - 1)}", dim())])
+        for i in 1..d.waves.len() { lines.push([paint.span("  wave ${i + 1}  ${marked(d.waves[i], " ")}", dim())]) }
+    }
+    let inner = paint.frame(mut g, r, [paint.span(" Ready to dispatch (${workable.len()}) ", strong())], dim())
+    paint.text(mut g, inner, lines)
+}
+
+// The graph.
+
+/// The narrowest column worth drawing.
+const NARROW: u64 = 26
+
+/// A column per wave, the finished ground on the left. Edges are said on the
+/// cards, and the neighbours of the task under the cursor are lit.
+priv fn graph(mut g: terminal.Grid, r: paint.Rect, d: desk.Desk, now: std.time.Timestamp) {
+    let waves = d.graph()
+    if waves.is_empty() {
+        let inner = paint.frame(mut g, r, [paint.span(" Graph ", strong())], dim())
+        return hint(mut g, inner, if d.tasks.is_empty() {
+            "nothing filed yet — hird add or hird plan apply puts work here"
+        } else {
+            "no unfinished tasks; the graph has run its course"
+        })
+    }
+    let chosen = d.graph_selected() ?? 0
+    let needs = d.needs_of(chosen)
+    let feeds = d.feeds_of(chosen)
+    // Where not every wave fits, the window slides along with the cursor.
+    let shown = std.num.min(std.num.max(r.w / NARROW, 1), waves.len())
+    let first = std.num.min(if d.wave_at + 1 > shown { d.wave_at + 1 - shown } else { 0 }, waves.len() - shown)
+    for slot in 0..shown {
+        let wave = waves[first + slot]
+        let focused = first + slot == d.wave_at
+        let title: Vec<paint.Span> = []
+        if slot == 0 && first > 0 { title.push(paint.span(" ◀", dim())) }
+        title.push(paint.span(" ${wave.title} ", strong()))
+        if slot + 1 == shown && first + shown < waves.len() { title.push(paint.span("▶ ${waves.len() - first - shown} more ", dim())) }
+        let place = paint.slice_across(r, paint.share(r.w, slot, shown), paint.share(r.w, slot + 1, shown))
+        let inner = paint.frame(mut g, place, title, if focused { strong() } else { dim() })
+        let cards: Vec<Vec<Vec<paint.Span>>> = []
+        for seq in wave.seqs {
+            for t in d.tasks {
+                if t.seq != seq { continue }
+                let lines = card(d, t, if place.w < 4 { 0 } else { place.w - 4 }, now)
+                let lit = paint.bold(paint.ink(CYAN))
+                if needs.contains(seq) { lines.push([paint.plain("   "), paint.span("▶ the selected task waits for this", lit)]) }
+                else if feeds.contains(seq) { lines.push([paint.plain("   "), paint.span("◀ waits for the selected task", lit)]) }
+                else {
+                    let edges: Vec<str> = []
+                    let before = d.needs_of(seq)
+                    let after = d.feeds_of(seq)
+                    if !before.is_empty() { edges.push("needs ${marked(before, " ")}") }
+                    if !after.is_empty() { edges.push("feeds ${marked(after, " ")}") }
+                    if !edges.is_empty() { lines.push([paint.plain("   "), paint.span(std.text.join(edges, " · "), dim())]) }
+                }
+                cards.push(lines)
+            }
+        }
+        paint.list(mut g, inner, cards, if focused { .Some(d.row_at) } else { .None })
+    }
+}
+
+// Memory.
+
+priv fn facts(mut g: terminal.Grid, r: paint.Rect, d: desk.Desk, now: std.time.Timestamp) {
+    input(mut g, r, "search", d.query, d.mode is .Search)
+    let title = if d.superseded { if d.shaky_only { " Assertions (shaky, including superseded) " } else { " Assertions (including superseded) " } }
+        else if d.shaky_only { " Assertions (shaky only) " } else { " Assertions " }
+    let area = paint.below(r, 1)
+    if d.facts.is_empty() {
+        // The box covers the search line too when there is nothing in it.
+        let inner = paint.frame(mut g, r, [paint.span(title, strong())], if d.mode.is_typing() { dim() } else { strong() })
+        return hint(mut g, inner, if d.shaky_only { "nothing shaky — every anchored assertion still matches the code it came from" }
+            else if d.query.trim().is_empty() { "nothing recorded yet — agents write here with mem_store" } else { "no match" })
+    }
+    let inner = paint.frame(mut g, area, [paint.span(title, strong())], if d.mode.is_typing() { dim() } else { strong() })
+    let width = if r.w < 4 { 0 } else { r.w - 4 }
+    let rows: Vec<Vec<Vec<paint.Span>>> = []
+    for fact in d.facts {
+        let harness = identity.harness_of(fact.actor).clone()
+        let meta: Vec<paint.Span> = [paint.span(harness, badge(harness)), paint.span("  ${text.age_phrase(fact.created_at, now)}", dim())]
+        if d.task_seqs.lookup(fact.task_id ?? "") is .Some(seq) { meta.push(paint.span("  learned on #$seq", dim())) }
+        let tags = text.pieces(fact.tags)
+        if !tags.is_empty() { meta.push(paint.span("  #${std.text.join(tags, " #")}", paint.ink(CYAN))) }
+        let gone = fact.superseded_by is .Some(_)
+        if gone { meta.push(paint.span("  superseded", paint.ink(RED))) }
+        if d.standings.lookup(fact.id) is .Some(standing) { meta.push(paint.span("  ${standing.name()}", standing_style(standing))) }
+        if d.all_projects { meta.push(paint.span("  ${fact.project}", dim())) }
+        rows.push([[paint.span(text.truncate(fact.content, width), if gone { paint.with(dim(), terminal.ATTR_STRIKE) } else { terminal.default_style() })], meta])
+    }
+    paint.list(mut g, inner, rows, .Some(d.fact_at))
+}
+
+// The bar at the bottom.
+
+priv fn status_bar(mut g: terminal.Grid, r: paint.Rect, d: desk.Desk, now: std.time.Timestamp) {
+    if d.toast is .Some(toast) {
+        return paint.line(mut g, r, [paint.span(" ${toast.text}", if toast.is_error { clash() } else { paint.ink(GREEN) })])
+    }
+    let line: Vec<paint.Span> = [
+        paint.span(" ${shorten(d.s.db_path)}  ", dim())
+        paint.span("${if d.all_projects { "all projects" } else { shorten(d.s.project) }}  ", paint.ink(CYAN))
+    ]
+    // Every count after this is of what the board is focused on.
+    let focus: Vec<str> = []
+    if d.group_focus is .Some(path) { focus.push("in $path") }
+    if d.tag_focus is .Some(tag) { focus.push("tagged $tag") }
+    if !focus.is_empty() { line.push(paint.span("${std.text.join(focus, ", ")} (Esc: all)  ", strong())) }
+    let statuses: Vec<str> = ["open", "claimed", "in_progress", "done", "failed", "cancelled"]
+    for status in statuses {
+        let count: u64 = 0
+        for t in d.tasks { if t.status == status { count += 1 } }
+        if count > 0 { line.push(paint.span("$count $status  ", status_style(status))) }
+    }
+    line.push(paint.span("· ${d.workable().len()} ready  ", status_style("open")))
+    if d.recess is .Some(standing) {
+        let why = if standing.reason.is_empty() { "" } else { " — ${text.truncate(standing.reason, 28)}" }
+        line.push(paint.span("· in recess$why  ", paint.ink(YELLOW)))
+    }
+    // The one kind of stall that nothing but the reader will clear.
+    if !d.questions.is_empty() { line.push(paint.span("· ${d.questions.len()} awaiting you  ", paint.ink(YELLOW))) }
+    line.push(paint.span("· ${d.fact_total} memory  ", dim()))
+    line.push(paint.span("· polled ${text.age_phrase(text.stamp(d.polled), now)}", dim()))
+    paint.line(mut g, r, line)
+}
+
+/// The last two steps of a path, where that makes it shorter.
+priv fn shorten(path: str) -> str {
+    let steps = path.split("/")
+    if steps.len() < 2 { return path.clone() }
+    let short = "…/${steps[steps.len() - 2]}/${steps[steps.len() - 1]}"
+    if short.char_count() < path.char_count() { short } else { path.clone() }
+}
+
+// Overlays.
+
+priv fn help(mut g: terminal.Grid, whole: paint.Rect, d: desk.Desk) {
+    let lines: Vec<Vec<paint.Span>> = []
+    keys(mut lines, "Anywhere", [
+        ("Tab", "next screen (Shift-Tab for the previous one)")
+        ("p", "toggle project filter (current / all)")
+        ("/ · t", "filter or search · focus the board on a tag")
+        ("? / q", "this help / quit")
+    ])
+    keys(mut lines, "Queue board", [
+        ("j / k", "move down / up")
+        ("h / l", "previous / next column")
+        ("g / G", "first / last card")
+        ("Enter", "open the task, its history and what was learned")
+        ("a", "add a task (Tab for the body, Enter to save)")
+        ("A", "answer the selected task's question")
+        ("c / r", "cancel / reopen the selected task")
+    ])
+    keys(mut lines, "Memory browser", [
+        ("j / k", "move down / up")
+        ("Enter", "show the assertion and its provenance")
+        ("d", "supersede it with something truer")
+        ("s", "show or hide superseded assertions")
+        ("f", "only the ones whose files have moved since")
+    ])
+    keys(mut lines, "Swarm · Graph · Groups", [
+        ("j / k", "move between agents, within a wave, or groups")
+        ("h / l", "previous / next wave (Graph)")
+        ("Enter", "open the task; on Groups, focus the board on it")
+        ("Esc", "let go of a focused group or tag (on any screen)")
+    ])
+    lines.push([paint.span("Leases last ${d.s.config.lease_ttl_minutes} minutes; expired claims return to Open automatically.", dim())])
+    overlay(mut g, whole, " Keys · any key closes ", 72, paint.rows_of(lines, 70) + 2, lines)
+}
+
+priv fn keys(mut lines: Vec<Vec<paint.Span>>, title: str, rows: Vec<(str, str)>) {
+    if !lines.is_empty() { lines.push([]) }
+    lines.push([paint.span(title, strong())])
+    for (key, does) in rows { lines.push([paint.span("  ${text.pad(key, 8)}", paint.ink(CYAN)), paint.plain(does)]) }
+}
+
+/// What is typed, and the tags in use that it finds, live.
+priv fn tag_prompt(mut g: terminal.Grid, whole: paint.Rect, d: desk.Desk, typed: str) {
+    let found = d.suggest(typed)
+    let lines: Vec<Vec<paint.Span>> = [[paint.span("tag  ", strong()), paint.plain(typed), paint.span("▌", strong())], []]
+    if d.used.is_empty() { lines.push([paint.span("no tags yet — `hird tag <seq> security` adds one", dim())]) }
+    else if found.is_empty() { lines.push([paint.span("no tag in use matches", dim())]) }
+    for i in 0..std.num.min(found.len(), 6) {
+        lines.push([paint.span("  ${found[i].tag}", paint.ink(CYAN)), paint.span("  ${text.count(found[i].count, "task")}", dim())])
+    }
+    if found.len() > 6 { lines.push([paint.span("  … ${found.len() - 6} more", dim())]) }
+    lines.push([])
+    lines.push([paint.span("Enter focuses · * searches, e.g. deploy.* · Tab completes · empty Enter clears · Esc cancels", dim())])
+    overlay(mut g, whole, " Focus the board on a tag ", 78, paint.rows_of(lines, 76) + 2, lines)
+}
+
+/// Everything about one task, in the order a reader needs it.
+priv fn describe(d: desk.Detail, now: std.time.Timestamp) -> Vec<Vec<paint.Span>> {
+    let t = d.task
+    let state = status_style(t.status)
+    let holding = match t.claimed_by {
+        .Some(holder) => if t.lease_expires_at is .Some(expires) { "$holder · ${text.lease_remaining(expires, now)}" } else { holder.clone() }
+        .None => "created ${text.age_phrase(t.created_at, now)}"
+    }
+    let lines: Vec<Vec<paint.Span>> = [
+        [paint.span("#${t.seq} ", state), paint.span(t.title, strong())]
+        [paint.span("${t.status}  ", state), paint.span(holding, dim())]
+    ]
+    if !d.waiting_for.is_empty() {
+        let waits: Vec<str> = []
+        for b in d.waiting_for {
+            waits.push(if b.status == "done" && b.pending_review is .Some(review) { "#${b.seq} (done, under review $review)" } else { "#${b.seq} (${b.status})" })
+        }
+        lines.push([paint.span("waits for  ", strong()), paint.span(std.text.join(waits, ", "), paint.ink(YELLOW))])
+    }
+    for q in d.questions {
+        lines.push([paint.span("question   ", strong()), paint.span(q.question, if q.answer is .Some(_) { dim() } else { paint.ink(YELLOW) })])
+        lines.push(match q.answer {
+            .Some(answer) => [paint.span("answer     ", strong()), paint.plain(answer)]
+            .None => [paint.span("           press A on the card to answer", paint.ink(YELLOW))]
+        })
+    }
+    for b in d.ground {
+        let result = if b.result is .Some(said) { " — ${text.truncate(said, 56)}" } else { "" }
+        lines.push([paint.span("built on   ", strong())
+            paint.span("#${b.seq} ${b.standing.describe()}$result", if b.is_provisional() { paint.ink(MAGENTA) } else { dim() })])
+    }
+    if !d.blocks.is_empty() { lines.push([paint.span("blocks     ", strong()), paint.span(marked(d.blocks, ", "), dim())]) }
+    if !d.paths.is_empty() { lines.push([paint.span("files      ", strong()), paint.plain(std.text.join(d.paths, ", "))]) }
+    if !d.requirements.is_empty() { lines.push([paint.span("requires   ", strong()), paint.span(std.text.join(d.requirements, ", "), paint.ink(CYAN))]) }
+    if !d.tags.is_empty() { lines.push([paint.span("tags       ", strong()), paint.plain(std.text.join(d.tags, ", "))]) }
+    if d.footprint.describe(model.is_active(t.status)) is .Some(sentence) { lines.push([paint.span("changed    ", strong()), paint.span(sentence, seen())]) }
+    if t.review { lines.push([paint.span("review     ", strong()), paint.plain("on finishing, by another harness")]) }
+    for r in d.recusals { lines.push([paint.span("recused    ${r.describe()}", paint.ink(MAGENTA))]) }
+    if !d.verdicts.is_empty() {
+        let latest = d.verdicts[d.verdicts.len() - 1]
+        let rounds = if d.verdicts.len() > 1 { ", verdict ${d.verdicts.len()} on this work" } else { "" }
+        lines.push([paint.span("verdict    ", strong()), paint.span("${latest.describe()}$rounds", paint.ink(if latest.verdict == "upheld" { GREEN } else { YELLOW }))])
+    }
+    for given in d.delivered { lines.push([paint.span("verdict    ", strong()), paint.plain("${given.verdict} on task ${given.task_seq}, delivered by this review")]) }
+    for c in d.conflicts { lines.push([paint.span("overlap    ${c.describe()}", clash())]) }
+    if !t.body.trim().is_empty() {
+        lines.push([])
+        for said in t.body.lines() { lines.push([paint.plain(said)]) }
+    }
+    if t.result is .Some(result) {
+        lines.push([])
+        lines.push([paint.span("result  ", strong()), paint.plain(result)])
+    }
+
+    lines.push([])
+    lines.push([paint.span("history", strong())])
+    for e in d.trail {
+        let harness = identity.harness_of(e.actor).clone()
+        lines.push([
+            paint.span("  ${text.pad_left(text.age_phrase(e.at, now), 9)}  ", dim()), paint.span(text.pad(e.kind, 14), status_style("open"))
+            paint.span(text.pad(harness, 18), badge(harness)), paint.plain(text.truncate(e.detail, 60))
+        ])
+    }
+    if !d.learned.is_empty() {
+        lines.push([])
+        lines.push([paint.span("learned while working this", strong())])
+        for fact in d.learned { lines.push([paint.plain("  · ${fact.content}")]) }
+    }
+    if !d.recalled.is_empty() {
+        lines.push([])
+        lines.push([paint.span("recalled from earlier work", strong())])
+        for item in d.recalled {
+            lines.push([paint.plain("  · ${item.assertion.content}")])
+            lines.push([paint.span("    ${item.why}", dim())])
+        }
+    }
+    lines.push([])
+    lines.push([paint.span("any key closes this", dim())])
+    lines
+}
+
+priv fn row(label: str, value: str) -> Vec<paint.Span> { [paint.span(text.pad(label, 10), dim()), paint.plain(value)] }
+
+/// One fact, who said it and whether it still stands.
+priv fn provenance(d: desk.Desk, fact: model.Assertion, voices: Option<str>, now: std.time.Timestamp) -> Vec<Vec<paint.Span>> {
+    let lines: Vec<Vec<paint.Span>> = [
+        [paint.plain(fact.content)], []
+        row("asserted", fact.actor), row("when", "${fact.created_at} (${text.age_phrase(fact.created_at, now)})"), row("project", fact.project)
+    ]
+    if !fact.tags.is_empty() { lines.push(row("tags", fact.tags.replace(",", ", "))) }
+    if d.task_seqs.lookup(fact.task_id ?? "") is .Some(seq) { lines.push(row("task", "#$seq")) }
+    if fact.superseded_by is .Some(by) { lines.push(row("superseded", "by $by")) }
+    lines.push(row("id", fact.id))
+    if d.standings.lookup(fact.id) is .Some(standing) {
+        lines.push([])
+        lines.push([paint.span("footing   ", dim()), paint.span(standing.name(), standing_style(standing)), paint.span("  ${std.text.join(standing.paths(), ", ")}", dim())])
+        if standing.describe() is .Some(why) { lines.push([paint.plain("          "), paint.span(why, dim())]) }
+    }
+    if voices is .Some(others) { lines.push([paint.span("voices    ", dim()), paint.plain(others)]) }
+    lines.push([])
+    lines.push([paint.span("any key closes this", dim())])
+    lines
+}

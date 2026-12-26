@@ -1,0 +1,243 @@
+/// `hird-server`'s command line, read and refused as the Rust binary does.
+namespace central_options
+
+/// A command line that cannot be read, and what to say about it.
+pub struct Usage { pub msg: str }
+
+const TAIL: str = "\n\nFor more information, try '--help'."
+const TOP_USAGE: str = "hird-server [OPTIONS] --roster <PATH>\n       hird-server [OPTIONS] <COMMAND>"
+
+/// What to do.
+pub enum Said {
+    Serve { serve: Serve }
+    Quickstart { start: Quickstart }
+    /// Print this and leave.
+    Show { text: str }
+}
+
+pub struct Serve {
+    pub roster: str
+    pub bind: str
+    pub port: u16
+    pub db: Option<str>
+}
+
+pub struct Quickstart {
+    pub dir: str
+    pub harnesses: Vec<str>
+    pub project: Option<str>
+    pub bind: str
+    pub port: u16
+    pub no_serve: bool
+    pub tour: bool
+}
+
+/// The options of one command as they came: each name with its value, or
+/// an empty value for a switch.
+priv struct Given {
+    command: str
+    /// Every option there is, with what its value is called.
+    known: Vec<(str, str)>
+    said: Vec<(str, str)> = []
+}
+
+priv fn top() -> Given {
+    Given { command: "hird-server", known: [("--roster", "PATH"), ("--bind", "ADDR"), ("--port", "PORT"), ("--db", "PATH")] }
+}
+
+priv fn starting() -> Given {
+    Given {
+        command: "hird-server quickstart"
+        known: [("--dir", "DIR"), ("--harness", "NAME"), ("--project", "PATH"), ("--bind", "ADDR"), ("--port", "PORT"), ("--no-serve", ""), ("--tour", "")]
+    }
+}
+
+priv fn bad(msg: str) -> Usage { Usage { msg: "error: $msg$TAIL" } }
+
+pub fn parse(args: Vec<str>) -> Said fails { Usage } {
+    let g = top()
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "quickstart" { return quickstart(args[i + 1..].to_vec())? }
+        if arg == "help" { return .Show(help_on(args[i + 1..].to_vec())?) }
+        if arg == "-V" || arg.starts_with("-V") || arg == "--version" { return .Show("hird-server 0.3.1\n") }
+        if arg == "--help" { return .Show(central_help.LONG.clone()) }
+        if arg.starts_with("-h") { return .Show(central_help.SHORT.clone()) }
+        if arg == "--" && i + 1 == args.len() { break }
+        if !arg.starts_with("-") || arg == "-" { fail bad("unrecognized subcommand '$arg'\n\nUsage: $TOP_USAGE") }
+        i = g.take(args, i)?
+    }
+    let port = g.port()?
+    let .Some(roster) = g.last("--roster") else {
+        fail bad("the following required arguments were not provided:\n  --roster <PATH>\n\nUsage: ${g.used("")}")
+    }
+    .Serve(Serve { roster, bind: g.last("--bind") ?? "127.0.0.1", port, db: g.last("--db") })
+}
+
+priv fn quickstart(args: Vec<str>) -> Said fails { Usage } {
+    let g = starting()
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--help" { return .Show(central_help.QUICKSTART_LONG.clone()) }
+        if arg.starts_with("-h") { return .Show(central_help.QUICKSTART_SHORT.clone()) }
+        i = g.take(args, i)?
+    }
+    let port = g.port()?
+    let tour = g.last("--tour") is .Some(_)
+    let no_serve = g.last("--no-serve") is .Some(_)
+    if tour && no_serve {
+        let first = if g.place("--tour") < g.place("--no-serve") { "--tour" } else { "--no-serve" }
+        let second = if first == "--tour" { "--no-serve" } else { "--tour" }
+        fail bad("the argument '$first' cannot be used with '$second'\n\nUsage: ${g.used(second)}")
+    }
+    let harnesses = [value.clone() for (name, value) in g.said if name == "--harness"]
+    if harnesses.is_empty() { harnesses = ["claude-code", "codex"] }
+    .Quickstart(Quickstart {
+        dir: g.last("--dir") ?? "hird-factory", harnesses, project: g.last("--project")
+        bind: g.last("--bind") ?? "127.0.0.1", port, no_serve, tour
+    })
+}
+
+priv fn help_on(words: Vec<str>) -> str fails { Usage } {
+    if words.is_empty() { return central_help.LONG.clone() }
+    if words[0] == "help" {
+        if words.len() > 1 { fail Usage { msg: "error: unrecognized subcommand '${words[1]}'\n\nUsage: hird-server help [COMMAND]..." } }
+        return HELP_ON_HELP.clone()
+    }
+    if words[0] != "quickstart" { fail bad("unrecognized subcommand '${words[0]}'\n\nUsage: $TOP_USAGE") }
+    if words.len() > 1 { fail bad("unrecognized subcommand '${words[1]}'\n\nUsage: hird-server quickstart [OPTIONS]") }
+    central_help.QUICKSTART_LONG.clone()
+}
+
+/// Read the option at `i`, with its value, and say where the next one is.
+priv fn Given.take(mut g: Given, args: Vec<str>, i: u64) -> u64 fails { Usage } {
+    let arg = args[i].clone()
+    let name = if arg.starts_with("--") { text.before(arg, "=").clone() } else { arg.clone() }
+    let joined: Option<str> = .None
+    if name.len() < arg.len() { joined = .Some(arg[name.len() + 1..].clone()) }
+    let is_top = g.command == "hird-server"
+    if name == "--help" || name == "--version" && is_top {
+        let usage = "${g.command}${if is_top { " --roster <PATH>" } else { "" }} $name"
+        fail bad("unexpected value '${joined ?? ""}' for '$name' found; no more were expected\n\nUsage: $usage")
+    }
+    let .Some(kind) = g.kind(name) else {
+        let is_option = arg.starts_with("-") && arg != "-" && arg != "--"
+        fail bad("unexpected argument '$name' found\n\nUsage: ${if is_option && !g.said.is_empty() { g.used("") } else { g.usage() }}")
+    }
+    if kind.is_empty() {
+        if joined is .Some(value) {
+            g.said.push((name.clone(), ""))
+            fail bad("unexpected value '$value' for '$name' found; no more were expected\n\nUsage: ${g.used("")}")
+        }
+        if g.last(name) is .Some(_) { fail g.twice(name, kind) }
+        g.said.push((name.clone(), ""))
+        return i + 1
+    }
+    let next = i + 1
+    let value = joined.clone()
+    if value is .None && next < args.len() && (!args[next].starts_with("-") || args[next] == "-") {
+        value = .Some(args[next].clone())
+        next += 1
+    }
+    let .Some(found) = value else {
+        // An option that does not exist is the first thing wrong here.
+        if next < args.len() && args[next] != "--" && !g.has(args[next]) { fail bad("unexpected argument '${text.before(args[next], "=")}' found\n\nUsage: ${if g.said.is_empty() { g.usage() } else { g.used("") }}") }
+        fail bad("a value is required for '${spelled(name, kind)}' but none was supplied")
+    }
+    // A path cannot be empty; a port or a name says so for itself.
+    if found.is_empty() && (kind == "PATH" || kind == "DIR") {
+        fail bad("a value is required for '${spelled(name, kind)}' but none was supplied")
+    }
+    if name != "--harness" && g.last(name) is .Some(_) {
+        let _ = g.port()?
+        fail g.twice(name, kind)
+    }
+    g.said.push((name, found))
+    next
+}
+
+priv fn Given.twice(g: Given, name: str, kind: str) -> Usage {
+    bad("the argument '${spelled(name, kind)}' cannot be used multiple times\n\nUsage: ${g.usage()}")
+}
+
+/// Whether `arg` is an option of this command, help and version included.
+priv fn Given.has(g: Given, arg: str) -> bool {
+    let is_top = g.command == "hird-server"
+    if arg == "--help" || arg.starts_with("-h") || is_top && (arg == "--version" || arg.starts_with("-V")) { return true }
+    g.kind(text.before(arg, "=")) is .Some(_)
+}
+
+priv fn Given.kind(g: Given, name: str) -> Option<str> {
+    for (known, kind) in g.known { if known == name { return .Some(kind.clone()) } }
+    .None
+}
+
+priv fn Given.last(g: Given, name: str) -> Option<str> {
+    let out: Option<str> = .None
+    for (said, value) in g.said { if said == name { out = .Some(value.clone()) } }
+    out
+}
+
+priv fn Given.place(g: Given, name: str) -> u64 {
+    for i in 0..g.said.len() { if g.said[i].0 == name { return i } }
+    g.said.len()
+}
+
+priv fn spelled(name: str, kind: str) -> str { if kind.is_empty() { name.clone() } else { "$name <$kind>" } }
+
+priv fn Given.usage(g: Given) -> str {
+    if g.command == "hird-server" { TOP_USAGE.clone() } else { "${g.command} [OPTIONS]" }
+}
+
+/// The command with the options it was given, and the one it cannot do
+/// without, but for `except`.
+priv fn Given.used(g: Given, except: str) -> str {
+    let out = g.command.clone()
+    let shown: Vec<str> = []
+    if out == "hird-server" { shown.push("--roster") }
+    for (name, _) in g.said { if name != except && !shown.contains(name) { shown.push(name.clone()) } }
+    for name in shown { out.push(" ${spelled(name, g.kind(name) ?? "")}") }
+    out
+}
+
+priv fn Given.port(g: Given) -> u16 fails { Usage } {
+    let raw = g.last("--port") ?? "7474"
+    let n = watch.whole(raw) catch { db.Refused { msg } => { fail bad("invalid value '$raw' for '--port <PORT>': $msg") } }
+    if n < 0 || n > 65535 { fail bad("invalid value '$raw' for '--port <PORT>': $n is not in 0..=65535") }
+    n.to_u16()
+}
+
+const HELP_ON_HELP: str = r#"Print this message or the help of the given subcommand(s)
+
+Usage: hird-server help [COMMAND]...
+
+Arguments:
+  [COMMAND]...  Print help for the subcommand(s)
+"#
+
+priv fn refusal(args: Vec<str>) -> str {
+    match (try parse(args)) {
+        .Ok(_) => "accepted"
+        .Err(e) => text.before(e.msg, "\n\nFor more").clone()
+    }
+}
+
+test "a bare server needs a roster and has the usual address" {
+    let .Serve(s) = parse(["--db", "x", "--roster=r.toml"])? else { fail Usage { msg: "not a server" } }
+    assert s.roster == "r.toml" && s.bind == "127.0.0.1" && s.port == 7474 && s.db == .Some("x")
+    assert refusal(["--port", "1"]) == "error: the following required arguments were not provided:\n  --roster <PATH>\n\nUsage: hird-server --roster <PATH> --port <PORT>"
+}
+
+test "quickstart takes harnesses more than once and one of two endings" {
+    let .Quickstart(q) = parse(["quickstart", "--harness", "a", "--harness=b", "--tour"])? else { fail Usage { msg: "not a quickstart" } }
+    assert q.harnesses == ["a", "b"] && q.tour && !q.no_serve && q.dir == "hird-factory"
+    assert refusal(["quickstart", "--no-serve", "--tour"]) == "error: the argument '--no-serve' cannot be used with '--tour'\n\nUsage: hird-server quickstart --no-serve"
+    assert refusal(["quickstart", "--dir", "--tour"]) == "error: a value is required for '--dir <DIR>' but none was supplied"
+}
+
+test "ports are numbers a port can have" {
+    assert refusal(["--roster", "x", "--port", "70000"]) == "error: invalid value '70000' for '--port <PORT>': 70000 is not in 0..=65535"
+    assert refusal(["--roster", "x", "--port="]) == "error: invalid value '' for '--port <PORT>': cannot parse integer from empty string"
+}

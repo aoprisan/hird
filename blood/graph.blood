@@ -1,0 +1,512 @@
+/// The board as one value: tasks, the dependencies between them, the waves
+/// they fall into. `hird graph --json` and the page both send it, and the
+/// other pictures of the queue are drawn from the same tasks and edges.
+namespace graph
+
+/// What a snapshot is narrowed to. Nothing set is the whole board.
+pub struct Lens {
+    pub plan: Option<str> = .None
+    /// This group and every group under it.
+    pub group: Option<str> = .None
+    /// A tag, or a pattern with `*`.
+    pub tag: Option<str> = .None
+    /// Whether dependents wait for a review's verdict, which decides what a
+    /// rollup calls blocked.
+    pub holds: bool = false
+}
+
+/// The plan a task was filed from, and its name in that plan.
+priv struct Origin { seq: i64, project: str, plan: str, node: str }
+
+priv fn origins(c: db.Conn, project: Option<str>) -> Vec<Origin> needs { db.Sq } fails { db.Refused } {
+    let out: Vec<Origin> = []
+    let found = db.rows(c, r#"SELECT t.seq, n.project, n.plan, n.node FROM task_plan_nodes n
+             JOIN tasks t ON t.id = n.task_id
+             WHERE (?1 IS NULL OR n.project = ?1)
+             ORDER BY t.seq"#, [db.opt(project)])?
+    for row in found { out.push(Origin { seq: row.int(0), project: row.text(1), plan: row.text(2), node: row.text(3) }) }
+    out
+}
+
+/// Tasks and the edges between them, cut down together.
+priv struct Drawing { tasks: Vec<model.Summary>, edges: Vec<deps.Edge> }
+
+priv fn Drawing.keep(mut d: Drawing, members: Set<i64>) {
+    d.tasks.retain({ t => members.contains(t.seq) })
+    d.edges.retain({ e => members.contains(e.task) && members.contains(e.on) })
+}
+
+priv fn set_of(items: Vec<i64>) -> Set<i64> {
+    let out: Set<i64> = Set.new()
+    for item in items { let _ = out.insert(item) }
+    out
+}
+
+priv fn Drawing.shown(d: Drawing) -> Set<i64> {
+    let out: Set<i64> = Set.new()
+    for task in d.tasks { let _ = out.insert(task.seq) }
+    out
+}
+
+priv fn Drawing.waves(d: Drawing) -> Vec<Vec<i64>> {
+    let pending: Vec<i64> = []
+    for task in d.tasks { if !model.is_terminal(task.status) { pending.push(task.seq) } }
+    deps.dispatch_waves(pending, d.edges)
+}
+
+priv fn tagged(tasks: Vec<model.Summary>, pattern: str) -> Set<i64> {
+    let out: Set<i64> = Set.new()
+    for task in tasks {
+        for tag in task.tags { if labels.tag_matches(pattern, tag) { let _ = out.insert(task.seq) } }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- snapshots
+
+/// The board as it stands, as JSON.
+pub fn live(c: db.Conn, project: Option<str>, lens: Lens) -> str needs { db.Store } fails { db.Refused } {
+    let all = tasks.list(c, project, .None)?
+    let asking = set_of(questions.unanswered_map(c, project)?.keys())
+    let reviews = recusals.reviews(c, project)?
+    let picture = assemble(c, project, all, asking, reviews, lens)?
+    if project is .Some(p) {
+        for group in rollup.of_project(c, p, lens.holds)? { picture.rollups.push(group.json()) }
+    }
+    // A finished task whose review is still open is done provisionally.
+    let status = picture.statuses()
+    let filed = reviews.keys()
+    filed.sort()
+    for review in filed {
+        let .Some(standing) = status.lookup(review) else { continue }
+        if !model.is_terminal(standing) { picture.under_review.insert(reviews.lookup(review) ?? 0, review) }
+    }
+    picture.verdicts = verdicts.standing(c, project)?
+    picture.as_of = text.now()
+    picture.live = true
+    picture.json()
+}
+
+/// The board as the trail says it stood at `cutoff`, as JSON. The trail holds
+/// statuses, holders and questions; everything else is today's.
+pub fn at(c: db.Conn, project: Option<str>, cutoff: str, lens: Lens) -> str needs { db.Store } fails { db.Refused } {
+    let present: std.Map<i64, model.Summary> = std.Map.new()
+    for task in tasks.list(c, project, .None)? { present.insert(task.seq, task.clone()) }
+    let asking: Set<i64> = Set.new()
+    let then: Vec<model.Summary> = []
+    for old in events.board_at(c, project, cutoff)? {
+        let .Some(now) = present.lookup(old.seq) else { continue }
+        if old.awaiting { let _ = asking.insert(old.seq) }
+        then.push(model.Summary {
+            seq: old.seq, project: old.project.clone(), title: old.title.clone(), status: old.status.clone(), priority: now.priority
+            claimed_by: old.holder.clone(), lease_expires_at: .None, updated_at: ""
+            requirements: now.requirements.clone(), tags: now.tags.clone()
+        })
+    }
+    let picture = assemble(c, project, then, asking, recusals.reviews(c, project)?, lens)?
+    picture.as_of = cutoff.clone()
+    picture.json()
+}
+
+/// Everything a snapshot says, gathered and ready to write.
+priv struct Picture {
+    project: Option<str>
+    as_of: str
+    live: bool
+    lens: Lens
+    drawing: Drawing
+    /// Waves of the whole scope, so a plan's task that waits for work outside
+    /// the plan still sits in the wave the queue will hand it out in.
+    waves: Vec<Vec<i64>>
+    origins: Vec<Origin>
+    membership: std.Map<i64, str>
+    groups: Vec<str>
+    tags: Vec<str>
+    rollups: Vec<str>
+    recess: Option<model.Recess>
+    bounds: events.Bounds
+    asking: Set<i64>
+    reviews: std.Map<i64, i64>
+    under_review: std.Map<i64, i64>
+    verdicts: std.Map<i64, str>
+}
+
+/// What a live and a replayed snapshot work out the same way.
+priv fn assemble(c: db.Conn, project: Option<str>, all: Vec<model.Summary>, asking: Set<i64>, reviews: std.Map<i64, i64>, lens: Lens) -> Picture needs { db.Sq } fails { db.Refused } {
+    let known = origins(c, project)?
+    let drawing = Drawing { tasks: all.clone(), edges: deps.edges_in(c, project)? }
+    drawing.tasks.sort_by_key { t => t.seq }
+    let waves = drawing.waves()
+    if lens.plan is .Some(plan) {
+        let members: Set<i64> = Set.new()
+        for origin in known { if origin.plan == plan { let _ = members.insert(origin.seq) } }
+        drawing.keep(members)
+    }
+    // Groups are per project: across projects there is no one tree to draw.
+    let membership: std.Map<i64, str> = std.Map.new()
+    let shown_groups: Vec<str> = []
+    if project is .Some(p) {
+        membership = groups.membership(c, project)?
+        for entry in groups.list(c, p)? {
+            let o = reply.new()
+            o.put("path", entry.group.path)
+            o.filled("title", entry.group.title)
+            o.count("depth", rollup.depth(entry.group.path))
+            shown_groups.push(o.done())
+        }
+    }
+    let settled = lens.clone()
+    if lens.group is .Some(path) {
+        let .Some(p) = project else { fail db.Refused { msg: "a group belongs to one project; narrow to a project to show it" } }
+        drawing.keep(set_of(groups.tasks_under(c, p, path)?))
+        settled.group = .Some(groups.normalize_path(path)?)
+    }
+    // Counted before the cut to one, so a selector can offer the way back.
+    let used = count_tags(drawing.tasks)
+    let wanted = lens.tag ?? ""
+    settled.tag = .None
+    if !wanted.trim().is_empty() {
+        let pattern = labels.tag_pattern(wanted)?
+        drawing.keep(tagged(drawing.tasks, pattern))
+        settled.tag = .Some(pattern)
+    }
+    drawing.keep(drawing.shown())
+    Picture {
+        project: project.clone(), as_of: "", live: false, lens: settled, drawing, waves, origins: known, membership
+        groups: shown_groups, tags: used, rollups: []
+        recess: if project is .Some(p) { recess.current(c, p)? } else { .None }
+        bounds: events.bounds(c, project)?
+        asking: asking.clone(), reviews: reviews.clone(), under_review: std.Map.new(), verdicts: std.Map.new()
+    }
+}
+
+/// Each tag in use, alphabetically, with how many tasks carry it.
+priv fn count_tags(tasks: Vec<model.Summary>) -> Vec<str> {
+    let counts: std.Map<str, i64> = std.Map.new()
+    for task in tasks { for tag in task.tags { counts.insert(tag.clone(), (counts.lookup(tag) ?? 0) + 1) } }
+    let names = counts.keys()
+    names.sort()
+    let out: Vec<str> = []
+    for name in names {
+        let o = reply.new()
+        o.put("tag", name)
+        o.int("tasks", counts.lookup(name) ?? 0)
+        out.push(o.done())
+    }
+    out
+}
+
+priv fn Picture.statuses(p: Picture) -> std.Map<i64, str> {
+    let out: std.Map<i64, str> = std.Map.new()
+    for task in p.drawing.tasks { out.insert(task.seq, task.status.clone()) }
+    out
+}
+
+priv fn text_or_null(value: Option<str>) -> str { if value is .Some(v) { reply.quote(v) } else { "null" } }
+
+priv fn int_or_null(value: Option<i64>) -> str { if value is .Some(v) { "$v" } else { "null" } }
+
+priv fn ints(items: Vec<i64>) -> str { "[${text.numbers(items).replace(" ", "")}]" }
+
+priv fn strings(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items { out.push(reply.quote(item)) }
+    out
+}
+
+priv fn Picture.json(p: Picture) -> str {
+    let plans: Vec<str> = []
+    for origin in p.origins { plans.push(origin.plan.clone()) }
+    let shown = p.drawing.shown()
+    let waves: Vec<str> = []
+    for wave in p.waves {
+        let left: Vec<i64> = []
+        for seq in wave { if shown.contains(seq) { left.push(seq) } }
+        if !left.is_empty() { waves.push(ints(left)) }
+    }
+    let edges: Vec<str> = []
+    for edge in p.drawing.edges {
+        let e = reply.new()
+        e.int("from", edge.on)
+        e.int("to", edge.task)
+        edges.push(e.done())
+    }
+    let o = reply.new()
+    o.raw("project", text_or_null(p.project))
+    o.put("as_of", p.as_of)
+    o.bool("live", p.live)
+    o.raw("plan", text_or_null(p.lens.plan))
+    o.array("plans", strings(text.sorted_unique(plans)))
+    o.raw("group", text_or_null(p.lens.group))
+    o.array("groups", p.groups)
+    o.raw("tag", text_or_null(p.lens.tag))
+    o.array("tags", p.tags)
+    o.array("rollups", p.rollups)
+    if p.recess is .Some(called) {
+        let r = reply.new()
+        r.put("reason", called.reason)
+        r.put("at", called.at)
+        o.raw("recess", r.done())
+    } else { o.raw("recess", "null") }
+    o.int("cursor", p.bounds.cursor)
+    o.raw("first_at", text_or_null(p.bounds.first))
+    o.array("waves", waves)
+    o.array("tasks", p.nodes(shown))
+    o.array("edges", edges)
+    o.done()
+}
+
+priv fn Picture.nodes(p: Picture, shown: Set<i64>) -> Vec<str> {
+    let status = p.statuses()
+    let waits: std.Map<i64, Vec<i64>> = std.Map.new()
+    let feeds: std.Map<i64, Vec<i64>> = std.Map.new()
+    for edge in p.drawing.edges {
+        feeds.push_entry(edge.on, edge.task)
+        if !model.is_terminal(status.lookup(edge.on) ?? "done") { waits.push_entry(edge.task, edge.on) }
+    }
+    let wave_of: std.Map<i64, i64> = std.Map.new()
+    for i in 0..p.waves.len() { for seq in p.waves[i] { wave_of.insert(seq, i.to_i64()) } }
+    let from: std.Map<i64, u64> = std.Map.new()
+    for i in 0..p.origins.len() { from.insert(p.origins[i].seq, i) }
+    let out: Vec<str> = []
+    for task in p.drawing.tasks {
+        let plan: Option<str> = .None
+        let node: Option<str> = .None
+        if from.lookup(task.seq) is .Some(i) {
+            plan = .Some(p.origins[i].plan.clone())
+            node = .Some(p.origins[i].node.clone())
+        }
+        let review_of = p.reviews.lookup(task.seq)
+        if review_of is .Some(judged) && !shown.contains(judged) { review_of = .None }
+        let o = reply.new()
+        o.int("seq", task.seq)
+        o.put("title", task.title)
+        o.put("status", task.status)
+        o.int("priority", task.priority)
+        o.put("project", task.project)
+        o.raw("holder", text_or_null(task.claimed_by))
+        o.raw("lease_expires_at", text_or_null(task.lease_expires_at))
+        o.array("requires", strings(task.requirements))
+        o.raw("plan", text_or_null(plan))
+        o.raw("node", text_or_null(node))
+        o.raw("group", text_or_null(p.membership.lookup(task.seq)))
+        o.array("tags", strings(task.tags))
+        o.raw("wave", int_or_null(wave_of.lookup(task.seq)))
+        o.raw("waits_for", ints(waits.lookup(task.seq) ?? []))
+        o.raw("feeds", ints(feeds.lookup(task.seq) ?? []))
+        o.bool("awaits_answer", p.asking.contains(task.seq))
+        o.raw("review_of", int_or_null(review_of))
+        o.raw("under_review", int_or_null(p.under_review.lookup(task.seq)))
+        o.raw("verdict", text_or_null(p.verdicts.lookup(task.seq)))
+        out.push(o.done())
+    }
+    out
+}
+
+// -------------------------------------------------------------- hird graph
+
+pub fn command(s: session.Session, args: options.GraphArgs) needs { hird.World } fails { db.Refused } {
+    let project = s.scope(args.scope.all_projects)
+    if args.json {
+        let lens = Lens { plan: args.plan.clone(), group: args.group.clone(), tag: args.tag.clone(), holds: s.config.holds_for_review }
+        let board = live(s.c, project, lens)?
+        let shown = std.json.format_pretty(board) catch {
+            std.json.Bad { .. } => { fail db.Refused { msg: "the graph is not valid JSON; this is a bug in hird" } }
+        }
+        hird.say("$shown\n")
+        return
+    }
+    let drawing = drawn(s.c, project, args)?
+    if args.mermaid { hird.say(drawing.mermaid()) }
+    else if args.dot { hird.say(drawing.dot()) }
+    else { print(s.c, project, drawing)? }
+}
+
+/// What a picture is drawn from. Its waves are those of the tasks it keeps,
+/// so one that waits only for work outside the picture reads as workable;
+/// `--json` keeps the queue's own.
+priv fn drawn(c: db.Conn, project: Option<str>, args: options.GraphArgs) -> Drawing needs { db.Store } fails { db.Refused } {
+    let under: Option<Vec<i64>> = .None
+    if args.group is .Some(path) {
+        let .Some(p) = project else { fail db.Refused { msg: "--group names a group in this project; drop --all-projects" } }
+        under = .Some(groups.tasks_under(c, p, path)?)
+    }
+    let pattern: Option<str> = .None
+    if args.tag is .Some(raw) { pattern = .Some(labels.tag_pattern(raw)?) }
+    let drawing = Drawing { tasks: tasks.list(c, project, .None)?, edges: deps.edges_in(c, project)? }
+    if under is .Some(members) { drawing.keep(set_of(members)) }
+    if pattern is .Some(wanted) { drawing.keep(tagged(drawing.tasks, wanted)) }
+    let .Some(plan) = args.plan else { return drawing }
+    let here: Vec<str> = []
+    for task in drawing.tasks { here.push(task.project.clone()) }
+    let members: Set<i64> = Set.new()
+    for origin in origins(c, project)? {
+        if origin.plan == plan && here.contains(origin.project) { let _ = members.insert(origin.seq) }
+    }
+    if members.is_empty() {
+        fail db.Refused { msg: "no task here was filed from plan ${text.quoted(plan)}; `hird plan apply` records the plan a task came from, and `hird plan export` lists the names in use" }
+    }
+    drawing.keep(members)
+    drawing
+}
+
+/// The queue as waves: how much of it can run at once, and what comes after.
+priv fn print(c: db.Conn, project: Option<str>, drawing: Drawing) needs { hird.World } fails { db.Refused } {
+    let asking = questions.unanswered_map(c, project)?
+    // Nothing is workable while a recess stands, so it speaks first.
+    if project is .Some(p) {
+        if recess.current(c, p)? is .Some(called) {
+            let why = if called.reason.is_empty() { "" } else { " (${text.quoted(called.reason)})" }
+            hird.say("in recess$why — called ${text.age_phrase(called.at, std.sys.Clock.wall())}; nothing new is handed out, hird resume lifts it\n")
+        }
+    }
+    let waves = drawing.waves()
+    if waves.is_empty() { return hird.say("no unfinished tasks\n") }
+    let waiting: std.Map<i64, Vec<i64>> = std.Map.new()
+    for edge in drawing.edges { waiting.push_entry(edge.task, edge.on) }
+    let by_seq = drawing.places()
+    let out: str = ""
+    for i in 0..waves.len() {
+        out.push(if i == 0 { "wave 1  (workable now)\n" } else { "wave ${i + 1}  (after wave $i)\n" })
+        for seq in waves[i] {
+            let task = drawing.tasks[by_seq.lookup(seq) ?? 0].clone()
+            out.push("  ${text.pad("#$seq", 5)} ${text.pad(task.status, 12)} ${text.truncate(task.title, 44)}")
+            if waiting.lookup(seq) is .Some(needs_) { out.push("   waits for #${text.numbers(needs_).replace(" ", " #")}") }
+            if asking.contains(seq) { out.push("   awaits answer") }
+            out.push("\n")
+        }
+    }
+    hird.say(out)
+}
+
+/// Where each task sits in the list.
+priv fn Drawing.places(d: Drawing) -> std.Map<i64, u64> {
+    let out: std.Map<i64, u64> = std.Map.new()
+    for i in 0..d.tasks.len() { out.insert(d.tasks[i].seq, i) }
+    out
+}
+
+/// A picture for a renderer: a box for each unfinished task, by wave, then
+/// the finished ones something unfinished stands on, then the arrows.
+priv struct Boxes {
+    waves: Vec<Vec<model.Summary>>
+    ground: Vec<model.Summary>
+    arrows: Vec<deps.Edge>
+}
+
+priv fn Drawing.boxes(d: Drawing) -> Boxes {
+    let by_seq = d.places()
+    let waves: Vec<Vec<model.Summary>> = []
+    let pending: Set<i64> = Set.new()
+    for wave in d.waves() {
+        let row: Vec<model.Summary> = []
+        for seq in wave {
+            let _ = pending.insert(seq)
+            row.push(d.tasks[by_seq.lookup(seq) ?? 0].clone())
+        }
+        waves.push(row)
+    }
+    let below: Vec<i64> = []
+    for edge in d.edges {
+        if pending.contains(edge.task) && !pending.contains(edge.on) && !below.contains(edge.on) { below.push(edge.on) }
+    }
+    below.sort()
+    let ground: Vec<model.Summary> = []
+    for seq in below { if by_seq.lookup(seq) is .Some(i) { ground.push(d.tasks[i].clone()) } }
+    let arrows: Vec<deps.Edge> = []
+    for edge in d.edges {
+        let from = pending.contains(edge.on) || below.contains(edge.on)
+        if from && (pending.contains(edge.task) || below.contains(edge.task)) { arrows.push(edge) }
+    }
+    Boxes { waves, ground, arrows }
+}
+
+/// A box's two lines, with DOT's `\n` between them.
+priv fn label(t: model.Summary) -> str {
+    let title = text.truncate(t.title, 40).replace("\"", "'")
+    let who = if t.claimed_by is .Some(holder) { " · $holder" } else { "" }
+    "#${t.seq} $title\\n${t.status}$who"
+}
+
+priv fn colour(status: str) -> str {
+    match status {
+        "open" => "#ffffff"
+        "claimed" => "#fff3b0"
+        "in_progress" => "#ffe066"
+        "done" => "#c7f0c2"
+        "failed" => "#f5b7b1"
+        _ => "#dddddd"
+    }
+}
+
+/// The same two lines, the way Mermaid breaks them.
+priv fn broken(t: model.Summary) -> str { label(t).replace("\\n", "<br/>") }
+
+priv fn Drawing.mermaid(d: Drawing) -> str {
+    let boxes = d.boxes()
+    let out: str = "flowchart LR\n"
+    let shown: Vec<model.Summary> = []
+    for i in 0..boxes.waves.len() {
+        out.push("  subgraph wave${i + 1} [\"wave ${i + 1}\"]\n")
+        for t in boxes.waves[i] {
+            out.push("    t${t.seq}[\"${broken(t)}\"]\n")
+            shown.push(t.clone())
+        }
+        out.push("  end\n")
+    }
+    for t in boxes.ground {
+        out.push("  t${t.seq}([\"${broken(t)}\"])\n")
+        shown.push(t.clone())
+    }
+    for edge in boxes.arrows { out.push("  t${edge.on} --> t${edge.task}\n") }
+    shown.sort_by_key { t => t.seq }
+    for t in shown { out.push("  style t${t.seq} fill:${colour(t.status)},stroke:#555\n") }
+    out
+}
+
+priv fn Drawing.dot(d: Drawing) -> str {
+    let boxes = d.boxes()
+    let out: str = "digraph hird {\n  rankdir=LR;\n  node [shape=box, style=\"rounded,filled\", fontname=\"Helvetica\"];\n"
+    for i in 0..boxes.waves.len() {
+        out.push("  subgraph cluster_wave${i + 1} {\n    label=\"wave ${i + 1}\"; color=\"#999999\";\n")
+        for t in boxes.waves[i] { out.push("    t${t.seq} [label=\"${label(t)}\", fillcolor=\"${colour(t.status)}\"];\n") }
+        out.push("  }\n")
+    }
+    for t in boxes.ground {
+        out.push("  t${t.seq} [label=\"${label(t)}\", fillcolor=\"${colour(t.status)}\", style=\"rounded,filled,dashed\"];\n")
+    }
+    for edge in boxes.arrows { out.push("  t${edge.on} -> t${edge.task};\n") }
+    out.push("}\n")
+    out
+}
+
+priv fn sample() -> Drawing {
+    let tasks: Vec<model.Summary> = []
+    let made: Vec<(i64, str)> = [(3, "open"), (2, "claimed"), (1, "done"), (9, "done")]
+    for (seq, status) in made {
+        tasks.push(model.Summary {
+            seq, project: "/p", title: "say \"$seq\"", status: status.clone(), priority: 0
+            claimed_by: if status == "claimed" { .Some("codex:1") } else { .None }, lease_expires_at: .None, updated_at: ""
+            requirements: [], tags: if seq == 3 { ["deploy.prod"] } else { [] }
+        })
+    }
+    Drawing { tasks, edges: [deps.Edge { task: 2, on: 1 }, deps.Edge { task: 3, on: 2 }] }
+}
+
+test "a picture shows finished work only as the ground under something live" {
+    let dot = sample().dot()
+    assert dot.contains("    t2 [label=\"#2 say '2'\\nclaimed · codex:1\", fillcolor=\"#fff3b0\"];")
+    assert dot.contains("  t1 [label=\"#1 say '1'\\ndone\", fillcolor=\"#c7f0c2\", style=\"rounded,filled,dashed\"];")
+    assert dot.contains("  t1 -> t2;\n  t2 -> t3;\n}") && !dot.contains("t9")
+    let mermaid = sample().mermaid()
+    assert mermaid.contains("  subgraph wave2 [\"wave 2\"]\n    t3[\"#3 say '3'<br/>open\"]\n  end\n  t1([")
+    assert mermaid.ends_with("  style t1 fill:#c7f0c2,stroke:#555\n  style t2 fill:#fff3b0,stroke:#555\n  style t3 fill:#ffffff,stroke:#555\n")
+}
+
+test "a cut keeps the edges between what it keeps" {
+    let d = sample()
+    d.keep(set_of([1, 2]))
+    assert d.tasks.len() == 2 && d.edges == [deps.Edge { task: 2, on: 1 }]
+    d.keep(tagged(d.tasks, "deploy.*"))
+    assert d.tasks.is_empty() && d.edges.is_empty()
+}

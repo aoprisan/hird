@@ -1,0 +1,321 @@
+/// Filing a plan, and the commands that read, check and write plans.
+namespace plans
+
+/// A task in the queue, under the name its plan gave it.
+pub struct Placed {
+    pub name: str
+    pub seq: i64
+    pub title: str
+}
+
+/// A filed task the plan now describes differently.
+pub struct Drift {
+    pub name: str
+    pub seq: i64
+    pub field: str
+}
+
+pub struct Applied {
+    pub created: Vec<Placed> = []
+    pub reused: Vec<Placed> = []
+    pub drifted: Vec<Drift> = []
+    pub edges_added: u64 = 0
+    pub conflicts: Vec<model.Conflict> = []
+}
+
+struct Known { id: str, seq: i64 }
+
+/// File every task of a plan that is not filed yet, all of them or none.
+/// Tasks an earlier apply filed are found by name and never rewritten.
+pub fn apply(c: db.Conn, project: str, p: plan.Plan, actor: str) -> Applied needs { db.Store } fails { db.Refused } {
+    let now = text.now()
+    db.tx(c) {
+        let out = Applied {}
+        let known: Vec<Known> = []
+        for item in p.tasks {
+            let row = db.one(c, r#"SELECT t.id, t.seq, t.title, t.body, t.priority
+             FROM task_plan_nodes n JOIN tasks t ON t.id = n.task_id
+             WHERE n.project = ?1 AND n.plan = ?2 AND n.node = ?3"#, [db.t(project), db.t(p.name), db.t(item.name)])?
+            if row is .Some(there) {
+                let id = there.text(0)
+                let seq = there.int(1)
+                if drift(c, p, item, id, there)? is .Some(field) { out.drifted.push(Drift { name: item.name.clone(), seq, field: field.clone() }) }
+                out.reused.push(Placed { name: item.name.clone(), seq, title: there.text(2) })
+                known.push(Known { id, seq })
+                continue
+            }
+            let task = tasks.create(c, project, item.title, item.body, item.priority, actor)?
+            labels.set_requirements(c, task.id, tokens.normalize_all(item.requires_all, "capability")?, actor, text.now())?
+            labels.set_tags(c, task.id, tokens.normalize_all(item.tags, "tag")?, actor, text.now())?
+            let _ = db.exec(c, "INSERT INTO task_plan_nodes (task_id, project, plan, node, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                [db.t(task.id), db.t(project), db.t(p.name), db.t(item.name), db.t(now)])?
+            audit.event(c, task.id, now, actor, "note", "filed from plan ${text.quoted(p.name)} as ${text.quoted(item.name)}")?
+            if p.group_of(item) is .Some(path) {
+                let group_id = groups.ensure(c, project, groups.normalize_path(path)?, actor)?
+                let _ = groups.join(c, task.id, task.seq, group_id, actor, now, "")?
+            }
+            out.created.push(Placed { name: item.name.clone(), seq: task.seq, title: task.title.clone() })
+            known.push(Known { id: task.id.clone(), seq: task.seq })
+        }
+        // Everything exists now, so files and dependencies may name any of it.
+        // Only patterns that are new get the overlap check: applying a plan
+        // again should not warn about tasks it leaves alone.
+        for i in 0..known.len() {
+            let fresh = tokens.missing(scopes.normalize_all(p.tasks[i].paths)?, scopes.patterns(c, known[i].id)?)
+            if !fresh.is_empty() { out.conflicts.append_move(scopes.declare(c, known[i].id, known[i].seq, fresh, actor, false)?) }
+        }
+        for i in 0..known.len() { if p.tasks[i].review { tasks.mark_for_review(c, known[i].seq, actor)? } }
+        for i in 0..known.len() {
+            for need in p.tasks[i].needs_all {
+                let .Some(on) = p.find(need) else { continue }
+                if deps.link(c, known[i].id, known[i].seq, known[on].id, known[on].seq, actor, now)? { out.edges_added += 1 }
+            }
+        }
+        out
+    }?
+}
+
+/// The first thing a plan and the queue disagree about, for a filed task.
+priv fn drift(c: db.Conn, p: plan.Plan, item: plan.Item, id: str, row: db.Row) -> Option<str> needs { db.Sq } fails { db.Refused } {
+    if row.text(2) != item.title.trim() { return .Some("title") }
+    if row.text(3) != item.body { return .Some("body") }
+    if row.int(4) != item.priority { return .Some("priority") }
+    if labels.requirements(c, id)? != tokens.normalize_all(item.requires_all, "capability")? { return .Some("requirements") }
+    if p.group_of(item) is .Some(path) {
+        if groups.of_task(c, id)? != .Some(groups.normalize_path(path)?) { return .Some("group") }
+    }
+    let tags = tokens.normalize_all(item.tags, "tag")?
+    if !tags.is_empty() && labels.tags(c, id)? != tags { return .Some("tags") }
+    .None
+}
+
+/// Where each planned task in a project came from: its plan and its name.
+pub struct Origin { pub plan: str, pub node: str }
+
+pub fn origins(c: db.Conn, project: str) -> std.Map<i64, Origin> needs { db.Sq } fails { db.Refused } {
+    let out: std.Map<i64, Origin> = std.Map.new()
+    let found = db.rows(c, "SELECT t.seq, n.plan, n.node FROM task_plan_nodes n JOIN tasks t ON t.id = n.task_id WHERE n.project = ?1", [db.t(project)])?
+    for row in found { out.insert(row.int(0), Origin { plan: row.text(1), node: row.text(2) }) }
+    out
+}
+
+// The commands.
+
+pub fn command(s: session.Session, cmd: options.PlanCommand) needs { hird.World } fails { db.Refused } {
+    match cmd {
+        .Export { plan: only, name, all, project } => export(s, commands.project_named(s, project), only, name, all)?
+        .Lint { file, project } => {
+            let p = read(file)?
+            hird.say(lint(s, commands.project_named(s, project), p)?)
+        }
+        .Apply { file, dry_run, project } => {
+            let p = read(file)?
+            let where_to = commands.project_named(s, project)
+            if dry_run { hird.say(preview(s, where_to, p)?) } else { file_it(s, where_to, p)? }
+        }
+    }
+}
+
+priv fn read(file: str) -> plan.Plan needs { hird.World } fails { db.Refused } {
+    let source = commands.read_text(file)?
+    plan.parse(source) catch { db.Refused { msg } => { fail db.Refused { msg: "reading the plan in $file: $msg" } } }
+}
+
+priv fn file_it(s: session.Session, project: str, p: plan.Plan) needs { hird.World } fails { db.Refused } {
+    let done = apply(s.c, project, p, session.HUMAN)?
+    // Only the tasks that can start now are announced.
+    for placed in done.created { s.announce_claimable("filed", placed.seq) }
+    let name = text.quoted(p.name)
+    let out: str = ""
+    if done.created.is_empty() {
+        out.push("plan $name is already filed in full; nothing to do\n")
+    } else {
+        out.push("filed ${text.count(done.created.len(), "task")} from plan $name\n")
+        for placed in done.created {
+            out.push("  #${text.pad("${placed.seq}", 4)} ${text.pad(text.truncate(placed.name, 14), 14)} ${text.truncate(placed.title, 44)}\n")
+        }
+        if !done.reused.is_empty() {
+            let numbers: Vec<str> = []
+            for placed in done.reused { numbers.push("#${placed.seq}") }
+            out.push("${text.count(done.reused.len(), "task")} already filed: ${std.text.join(numbers, ", ")}\n")
+        }
+    }
+    if done.edges_added > 0 { out.push("${text.count(done.edges_added, "dependency")} recorded\n") }
+    for d in done.drifted {
+        out.push("note: #${d.seq} (${d.name}) — the plan's ${d.field} differs from the queue's, and the queue's was kept; edit it with the task, not the file\n")
+    }
+    for conflict in done.conflicts { out.push("warning: ${conflict.describe()}\n") }
+    hird.say(out)
+}
+
+/// What a plan would become, printed and not written.
+priv fn preview(s: session.Session, project: str, p: plan.Plan) -> str needs { hird.World } fails { db.Refused } {
+    let seen = p.preview()
+    let filed: std.Map<str, i64> = std.Map.new()
+    for row in db.rows(s.c, "SELECT n.node, t.seq FROM task_plan_nodes n JOIN tasks t ON t.id = n.task_id WHERE n.project = ?1 AND n.plan = ?2", [db.t(project), db.t(p.name)])? {
+        filed.insert(row.text(0), row.int(1))
+    }
+    let out = "plan ${text.quoted(p.name)} — ${text.count(p.tasks.len(), "task")}, ${text.count(seen.waves.len(), "wave")}, at most ${seen.widest()} at once\n"
+    for i in 0..seen.waves.len() {
+        out.push(if i == 0 { "\nwave 1  (workable now)\n" } else { "\nwave ${i + 1}  (after wave $i)\n" })
+        for name in seen.waves[i] {
+            let .Some(at) = p.find(name) else { continue }
+            let task = p.tasks[at].clone()
+            let number = if filed.lookup(name) is .Some(seq) { "#$seq" } else { "new" }
+            out.push("  ${text.pad(number, 5)} ${text.pad(text.truncate(name, 14), 14)} ${text.truncate(task.title, 40)}")
+            if !task.needs_all.is_empty() { out.push("   waits for ${std.text.join(task.needs_all, ", ")}") }
+            out.push("\n")
+            if !task.paths.is_empty() { out.push("      files  ${std.text.join(task.paths, ", ")}\n") }
+            if !task.requires_all.is_empty() { out.push("      requires ${std.text.join(task.requires_all, ", ")}\n") }
+            if !task.tags.is_empty() { out.push("      tags   ${std.text.join(task.tags, ", ")}\n") }
+        }
+    }
+    if !seen.collisions.is_empty() {
+        out.push("\nsame files, nothing ordering them — the queue hands these out one at a time, so the waves above are wider than the work really is\n")
+        for collision in seen.collisions { out.push("  ${collision.describe()}\n") }
+    }
+    if !seen.unscoped.is_empty() {
+        out.push("\ndeclaring no files: ${std.text.join(seen.unscoped, ", ")}\n  the queue cannot keep another agent out of what these touch, and what earlier work learned reaches them by title alone\n")
+    }
+    if filed.is_empty() {
+        out.push("\nnothing was written; drop --dry-run to file it\n")
+    } else {
+        let left = p.tasks.len().to_i64() - filed.len().to_i64()
+        out.push("\nnothing was written; ${filed.len()} of these already filed, so applying would file the other $left\n")
+    }
+    out
+}
+
+/// What is likely to go wrong with a plan that would file.
+priv fn lint(s: session.Session, project: str, p: plan.Plan) -> str needs { hird.World } fails { db.Refused } {
+    let seen = p.preview()
+    let advice: u64 = 0
+    let out = "plan ${text.quoted(p.name)} parses — ${text.count(p.tasks.len(), "task")}, ${text.count(seen.waves.len(), "wave")}, at most ${seen.widest()} at once\n"
+    for collision in seen.collisions {
+        advice += 1
+        out.push("collision ${collision.describe()}\n          nothing orders them, so the queue hands them out one at a time\n")
+    }
+    if !seen.unscoped.is_empty() {
+        advice += 1
+        out.push("unscoped  ${std.text.join(seen.unscoped, ", ")}\n          declaring no files, the queue cannot keep another agent out of what these touch\n")
+    }
+    let reviewed = false
+    for task in p.tasks {
+        if !task.review { continue }
+        reviewed = true
+        if task.paths.is_empty() {
+            advice += 1
+            out.push("review    ${task.name} declares no files — if the witness sees nothing move, finishing it files no review\n")
+        }
+    }
+    if reviewed {
+        let harnesses = harnesses_seen(s.c, project)?
+        if harnesses.len() < 2 {
+            advice += 1
+            let present = if harnesses.is_empty() { "none has acted here yet" } else { "this board has only seen ${std.text.join(harnesses, ", ")}" }
+            out.push("review    a review is refused to the harness that did the work, and $present — a second harness is what makes these claimable\n")
+        }
+    }
+    out.push(if advice == 0 { "\nnothing to flag; hird plan apply files it\n" } else { "\n${text.count(advice, "advisory")}; the plan files either way\n" })
+    out
+}
+
+/// Every harness that ever acted in a project. An agent's name has a colon.
+priv fn harnesses_seen(c: db.Conn, project: str) -> Vec<str> needs { db.Sq } fails { db.Refused } {
+    let out: Vec<str> = []
+    for actor in db.texts(c, "SELECT DISTINCT e.actor FROM task_events e JOIN tasks t ON t.id = e.task_id WHERE t.project = ?1", [db.t(project)])? {
+        if actor.contains(":") { out.push(identity.harness_of(actor).clone()) }
+    }
+    text.sorted_unique(out)
+}
+
+/// The board, written as the plan that would file it.
+priv fn export(s: session.Session, project: str, only: Option<str>, called: Option<str>, all: bool) needs { hird.World } fails { db.Refused } {
+    let from = origins(s.c, project)?
+    let kept: Vec<model.Summary> = []
+    for task in tasks.list(s.c, .Some(project.clone()), .None)? {
+        if !all && model.is_terminal(task.status) { continue }
+        if only is .Some(name) {
+            let .Some(origin) = from.lookup(task.seq) else { continue }
+            if origin.plan != name { continue }
+        }
+        kept.push(task.clone())
+    }
+    kept.sort_by_key { t => t.seq }
+    if kept.is_empty() {
+        hird.say(if only is .Some(name) { "# plan ${text.quoted(name)} has filed nothing here to export\n" }
+            else if all { "# nothing filed in this project to export\n" }
+            else { "# no unfinished tasks to export; --all includes the finished ones\n" })
+        return
+    }
+
+    // A task keeps the name its plan gave it, or gets one from its title. A
+    // name that is taken gets the queue number too.
+    let taken: Vec<str> = []
+    let names: std.Map<i64, str> = std.Map.new()
+    for task in kept {
+        let name = slug(task.title)
+        if from.lookup(task.seq) is .Some(origin) {
+            if only is .None || only == .Some(origin.plan.clone()) { name = origin.node.clone() }
+        }
+        if taken.contains(name) { name = "$name-${task.seq}" }
+        taken.push(name.clone())
+        names.insert(task.seq, name)
+    }
+
+    let dropped: Vec<str> = []
+    let waits: std.Map<i64, Vec<str>> = std.Map.new()
+    for edge in deps.edges(s.c, project)? {
+        let .Some(mine) = names.lookup(edge.task) else { continue }
+        match names.lookup(edge.on) {
+            .Some(on) => waits.push_entry(edge.task, on.clone())
+            .None => dropped.push("$mine waited for #${edge.on}")
+        }
+    }
+
+    // One group for everything goes at the top of the file.
+    let membership = groups.membership(s.c, .Some(project.clone()))?
+    let shared = membership.lookup(kept[0].seq)
+    for task in kept { if membership.lookup(task.seq) != shared { shared = .None } }
+    let base = project.rsplit_once("/") catch { std.NotFound { .. } => std.text.Pair { before: "", after: project.clone() } }
+    let fallback = if base.after.is_empty() { "board" } else { base.after.clone() }
+    let p = plan.Plan { name: called.clone() ?? only.clone() ?? fallback, group: shared.clone(), tasks: [] }
+    for summary in kept {
+        let task = tasks.get(s.c, summary.seq)?
+        p.tasks.push(plan.Item {
+            name: names.lookup(task.seq) ?? "", title: task.title.clone(), body: task.body.trim(), priority: task.priority
+            paths: scopes.patterns(s.c, task.id)?, requires_all: labels.requirements(s.c, task.id)?, needs_all: waits.lookup(task.seq) ?? []
+            review: task.review, group: if shared is .Some(_) { .None } else { membership.lookup(task.seq) }, tags: summary.tags.clone()
+        })
+    }
+    let toml = p.to_toml()
+    // What this prints must be a plan `apply` takes, so read it back first.
+    let _ = plan.parse(toml) catch {
+        db.Refused { msg } => { fail db.Refused { msg: "the exported plan does not read back; this is a bug in hird: $msg" } }
+    }
+    let out = "# hird plan export, ${text.first_chars(text.now(), 10)}: ${text.count(kept.len(), "task")} from $project\n"
+    for task in kept { out.push("#   ${names.lookup(task.seq) ?? ""} was #${task.seq}\n") }
+    for line in dropped { out.push("# dropped: $line, which is not in this export\n") }
+    hird.say("$out\n$toml")
+}
+
+/// A plan name made of a title: lowercase words joined by hyphens.
+priv fn slug(title: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let gap = false
+    for b in std.bytes.of_str(title) {
+        if !std.text.is_ascii_alnum(b) { gap = true; continue }
+        if gap && out.len() > 0 { out.push_byte('-') }
+        gap = false
+        out.push_byte(b)
+    }
+    let name = std.text.ascii_lower_str(std.bytes.Bytes.into_vec(move out).to_str() ?? "")
+    if name.len() > 40 { name = name[0..40].clone() }
+    while name.ends_with("-") { name = name[0..name.len() - 1].clone() }
+    if name.is_empty() { "task" } else { name }
+}
+
+test "titles become names" {
+    assert slug("Port the (repo) layer!") == "port-the-repo-layer" && slug("…") == "task"
+    assert slug("aaaaaaaaa bbbbbbbbb ccccccccc ddddddddd eeee") == "aaaaaaaaa-bbbbbbbbb-ccccccccc-ddddddddd"
+}

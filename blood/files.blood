@@ -1,0 +1,105 @@
+/// Reading and writing other programs' files, with the refusals worded as
+/// Rust's `anyhow` words them.
+namespace files
+
+/// Why the system said no, as Rust prints an `io::Error`.
+pub fn why(kind: std.sys.IoKind) -> str {
+    let code: i32 = match kind {
+        .NotFound => 2
+        .Denied => 13
+        .Exists => 17
+        .NotDir => 20
+        .IsDir => 21
+        .Invalid => 22
+        .BrokenPipe => 32
+        .Other { code } => code
+        _ => { return kind.message() }
+    }
+    "${kind.message()} (os error $code)"
+}
+
+/// The whole file, or nothing when there is none.
+pub fn read(path: str) -> Option<str> needs { std.sys.Fs } fails { db.Refused } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound { return .None }
+            fail db.Refused { msg: "reading $path: ${why(kind)}" }
+        }
+        std.Malformed { .. } => { fail db.Refused { msg: "reading $path: stream did not contain valid UTF-8" } }
+    }
+    .Some(text)
+}
+
+/// Overwrite the file where it stands, so that a link to it stays a link, and
+/// make the folders above a new one.
+pub fn write(path: str, text: str) needs { std.sys.Fs } fails { db.Refused } {
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() { make_dir(dir)? }
+    put(path, text) catch { std.sys.IoError { kind, .. } => { fail db.Refused { msg: "writing $path: ${why(kind)}" } } }
+}
+
+pub fn make_dir(dir: str) needs { std.sys.Fs } fails { db.Refused } {
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { kind, .. } => {
+            // Something on the way that is no folder is only "exists" when it is `dir` itself.
+            let blocked = kind is std.sys.IoKind.Exists && !(std.sys.Fs.exists(dir) ?? false)
+            fail db.Refused { msg: "creating $dir: ${why(if blocked { std.sys.IoKind.NotDir } else { kind })}" }
+        }
+    }
+}
+
+pub fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o666)?
+    let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+    std.sys.Fs.close(move fd)?
+    wrote?
+}
+
+/// Whether `text` is nothing but white space, of any script.
+pub fn blank(text: str) -> bool { trimmed_end(text).is_empty() }
+
+pub fn trimmed_end(text: str) -> str {
+    let end: u64 = 0
+    let at: u64 = 0
+    for c in text.chars() {
+        at += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        if !std.text.is_whitespace(c) { end = at }
+    }
+    text[0..end].clone()
+}
+
+/// Whether something is there once links are followed.
+pub fn there(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok()
+}
+
+/// The absolute path of the running binary, or the bare name if the system will
+/// not say, which is the one case where the human has to fix it by hand.
+pub fn this_binary() -> str needs { std.sys.Fs, db.Sq } { running() ?? "hird" }
+
+/// The absolute path of the running binary, with every link followed.
+pub fn running() -> Option<str> needs { std.sys.Fs, db.Sq } {
+    let buf: Vec<u8> = Vec.filled(4096, 0u8)
+    let n = db.Sq.this_binary(mut buf).to_u64()
+    if n == 0 { return .None }
+    let path = std.text.from_utf8_slice(buf[0..n]) ?? { return .None }
+    .Some(std.sys.Fs.resolve(path) ?? path)
+}
+
+test "white space of any script counts as blank" {
+    assert blank(" \r\n\u{a0}\u{2003}") && !blank("\u{feff}")
+    assert trimmed_end("a é\u{a0}\n") == "a é"
+}
+
+test "a file is written in place and read back" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("hird-files")?)
+        let path = std.path.join(dir, "a/b.txt")
+        assert read(path)? is .None && !there(path)
+        write(path, "one")?
+        write(path, "2")?
+        assert read(path)? == .Some("2") && there(path)
+        assert (try read(dir)).err() is .Some(_)
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

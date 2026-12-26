@@ -18,6 +18,30 @@ pub fn of_task(c: db.Conn, task_id: str) -> Vec<model.Recusal> needs { db.Sq } f
     out
 }
 
+/// Bar whoever worked `from_seq` from working `seq`.
+pub fn add(c: db.Conn, seq: i64, from_seq: i64, reason: str, actor: str) needs { db.Store } fails { db.Refused } {
+    if seq == from_seq { fail db.Refused { msg: "task $seq cannot be recused from itself" } }
+    db.tx(c) {
+        let task_id = tasks.get(c, seq)?.id.clone()
+        let from_id = tasks.get(c, from_seq)?.id.clone()
+        let now = text.now()
+        let added = db.exec(c, r#"INSERT INTO task_recusals (task_id, from_task_id, reason, actor, at)
+         VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(task_id, from_task_id) DO NOTHING"#,
+            [db.t(task_id), db.t(from_id), db.t(reason.trim()), db.t(actor), db.t(now)])?
+        if added > 0 { audit.event(c, task_id, now, actor, "recused", "recused from task $from_seq")? }
+    }?
+}
+
+/// Lift every bar on a task, answering with how many there were.
+pub fn clear(c: db.Conn, seq: i64, actor: str) -> i64 needs { db.Store } fails { db.Refused } {
+    db.tx(c) {
+        let task_id = tasks.get(c, seq)?.id.clone()
+        let removed = db.exec(c, "DELETE FROM task_recusals WHERE task_id = ?1", [db.t(task_id)])?
+        if removed > 0 { audit.event(c, task_id, text.now(), actor, "recused", "recusals lifted")? }
+        removed
+    }?
+}
+
 /// The harnesses that may not take a task, each once.
 pub fn barred_harnesses(c: db.Conn, task_id: str) -> Vec<str> needs { db.Sq } fails { db.Refused } {
     let out: Vec<str> = []
@@ -50,7 +74,8 @@ pub fn worker_of(c: db.Conn, task_id: str) -> Option<str> needs { db.Sq } fails 
     }
 }
 
-priv fn holders_of(c: db.Conn, task_id: str) -> Vec<str> needs { db.Sq } fails { db.Refused } {
+/// Everyone who ever held a task, oldest first.
+pub fn holders_of(c: db.Conn, task_id: str) -> Vec<str> needs { db.Sq } fails { db.Refused } {
     db.texts(c, r#"SELECT actor FROM task_events
          WHERE task_id = ?1 AND kind IN ('claimed','completed','failed')
          GROUP BY actor ORDER BY MIN(rowid)"#, [db.t(task_id)])?
@@ -69,9 +94,13 @@ pub fn reviews(c: db.Conn, project: Option<str>) -> std.Map<i64, i64> needs { db
 }
 
 /// File the review a finished task asked for, unless one is already under
-/// way or there is nothing anyone could look at.
-pub fn file_review(c: db.Conn, task: model.Task, actor: str, result: str, exhibit: str) -> Option<i64> needs { db.Store } fails { db.Refused } {
-    if !task.review { return .None }
+/// way or there is nothing anyone could look at. A factory forces one for
+/// all work, whatever was seen of it, but never a review of a review.
+pub fn file_review(c: db.Conn, task: model.Task, actor: str, result: str, exhibit: str, forced: bool) -> Option<i64> needs { db.Store } fails { db.Refused } {
+    if !task.review {
+        let is_review = db.number(c, "SELECT COUNT(*) FROM task_recusals WHERE task_id = ?1", [db.t(task.id)])? > 0
+        if !forced || is_review { return .None }
+    }
     let pending = db.number(c, r#"SELECT COUNT(*) FROM task_recusals r JOIN tasks t ON t.id = r.task_id
          WHERE r.from_task_id = ?1 AND t.status NOT IN ('done','failed','cancelled')"#, [db.t(task.id)])?
     if pending > 0 { return .None }
@@ -82,7 +111,7 @@ pub fn file_review(c: db.Conn, task: model.Task, actor: str, result: str, exhibi
         paths.push(seen.path.clone())
     }
     let declared = scopes.patterns(c, task.id)?
-    if observed.is_empty() && declared.is_empty() { return .None }
+    if observed.is_empty() && declared.is_empty() && !forced { return .None }
     let body = review_body(task, result, observed, declared, exhibit)
     let review = tasks.create(c, task.project, "Review: ${task.title}", body, task.priority, actor)?
     labels.set_requirements(c, review.id, labels.requirements(c, task.id)?, actor, text.now())?

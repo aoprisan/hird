@@ -3,6 +3,13 @@ namespace handlers
 
 const EVENT_WINDOW: i64 = 20
 
+pub fn owns(name: str) -> bool {
+    for tool in ["task_list", "task_get", "task_claim", "task_next", "task_scope", "task_split", "task_release", "task_update",
+                 "task_complete", "task_fail", "group_list", "group_add", "group_put", "group_take", "group_move", "group_remove",
+                 "mem_store", "mem_search"] { if tool == name { return true } }
+    false
+}
+
 /// Run one tool call. A refusal is a plain sentence for the model to relay;
 /// `std.json.Bad` means the arguments themselves could not be read.
 pub fn answer(mut s: session.Session, call: mcp.Tool.Call) -> mcp.Tool.Result needs { session.Live } fails { db.Refused, std.json.Bad } {
@@ -188,7 +195,7 @@ priv fn get(s: session.Session, a: SeqArgs) -> str needs { session.Live } fails 
     o.done()
 }
 
-priv fn links_json(l: model.Links) -> str {
+pub fn links_json(l: model.Links) -> str {
     let o = reply.new()
     o.maybe("branch", l.branch)
     o.maybe("worktree", l.worktree)
@@ -304,8 +311,15 @@ priv fn claimed(s: session.Session, got: tasks.Claim) -> str needs { session.Liv
     o.list("recalled", recall_rows(recalled))
     o.list("built_on", ground_rows(got.ground))
     o.list("questions", question_rows(got.questions))
-    let attempts: Vec<str> = []
-    for t in got.attempts {
+    o.list("attempts", attempt_rows(got.attempts))
+    o.maybe("previously", previously)
+    o.put("reminder", reminder(got, s.heartbeat(), !recalled.is_empty(), previously is .Some(_)))
+    o.done()
+}
+
+pub fn attempt_rows(attempts: Vec<model.Attempt>) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in attempts {
         let r = reply.new()
         r.int("n", t.n)
         r.put("holder", t.holder)
@@ -315,12 +329,9 @@ priv fn claimed(s: session.Session, got: tasks.Claim) -> str needs { session.Liv
         r.put("actor", t.actor)
         r.put("output", t.output)
         r.put("at", t.at)
-        attempts.push(r.done())
+        out.push(r.done())
     }
-    o.list("attempts", attempts)
-    o.maybe("previously", previously)
-    o.put("reminder", reminder(got, s.heartbeat(), !recalled.is_empty(), previously is .Some(_)))
-    o.done()
+    out
 }
 
 /// What to do first, most pressing at the front.
@@ -395,6 +406,14 @@ priv fn next(s: session.Session, a: NextArgs) -> str needs { session.Live } fail
         recused.push(r.done())
     }
     o.list("recused", recused)
+    let gated: Vec<str> = []
+    for w in d.gated {
+        let r = reply.new()
+        r.int("seq", w.seq)
+        r.put("why", w.why)
+        gated.push(r.done())
+    }
+    o.list("gated", gated)
     let incompatible: Vec<str> = []
     for w in d.incompatible {
         let r = reply.new()
@@ -420,6 +439,10 @@ priv fn idle_reason(d: tasks.Dispatch) -> str {
     let deferred = d.deferred.len()
     let incompatible = d.incompatible.len()
     let every = recused + held + awaiting + blocked + deferred + incompatible
+    if every == 0 && !d.gated.is_empty() {
+        let n = d.gated.len()
+        return "$n task${are(n)} ready, but this connection may not take ${if n == 1 { "it" } else { "them" }}: task ${d.gated[0].seq}: ${d.gated[0].why}"
+    }
     if recused > 0 && recused == every {
         return "$recused task${are(recused)} ready, but every one of them is a review of work this harness did — they need an agent in another harness. Tell the human; waiting will not change it"
     }
@@ -474,7 +497,7 @@ priv fn declare(s: session.Session, a: ScopeArgs) -> str needs { session.Live } 
     o.done()
 }
 
-priv fn quoted(items: Vec<str>) -> Vec<str> {
+pub fn quoted(items: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     for item in items { out.push(reply.quote(item)) }
     out
@@ -648,7 +671,7 @@ priv fn complete(s: session.Session, a: CompleteArgs) -> str needs { session.Liv
         if task.review && s.witness is .Some(w) { shown = exhibit.brief(s.c, w, task) ?? "" }
         let _ = try footing.settle(s.c, s.footing(), task.id)
     }
-    let done = tasks.complete(s.c, a.seq, s.agent.actor(), a.result, verdict, shown, s.config.max_attempts)?
+    let done = tasks.complete(s.c, a.seq, s.agent.actor(), a.result, verdict, shown, s.config.max_attempts, s.gate)?
     s.announce(s.dispatched(done))
     finished(done.task, done.task.result ?? "", evidence, done.review, done.verdicts).done()
 }
@@ -666,7 +689,7 @@ priv fn give_up(s: session.Session, a: FailArgs) -> str needs { session.Live } f
     put_on_record(s, a.seq, report)?
     let evidence = s.witnessed(a.seq)
     if (try tasks.get(s.c, a.seq)) is .Ok(task) { let _ = try footing.settle(s.c, s.footing(), task.id) }
-    let done = tasks.give_up(s.c, a.seq, s.agent.actor(), a.reason)?
+    let done = tasks.give_up(s.c, a.seq, s.agent.actor(), a.reason, s.gate)?
     finished(done.task, done.task.result ?? "", evidence, done.review, done.verdicts).done()
 }
 
@@ -686,7 +709,7 @@ priv fn group_list(s: session.Session, a: GroupListArgs) -> str needs { session.
     for r in rollup.of_project(s.c, s.project, s.config.holds_for_review)? {
         if !base.is_empty() && !rollup.under(r.path, base) { continue }
         if a.depth is .Some(levels) && r.depth >= top + levels { continue }
-        rows.push(r.json.clone())
+        rows.push(r.json())
     }
     let o = reply.new()
     o.put("project", s.project)

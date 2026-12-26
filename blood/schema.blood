@@ -1,0 +1,448 @@
+/// The database schema, as the numbered migrations every hird applies in order.
+/// Copied from `src/db.rs` by sync.py; do not edit it by hand.
+namespace schema
+
+pub fn migrations() -> Vec<str> {
+    [
+        // 1 — initial schema
+        r#"
+CREATE TABLE tasks (
+  id          TEXT PRIMARY KEY,
+  seq         INTEGER UNIQUE NOT NULL,
+  project     TEXT NOT NULL,
+  title       TEXT NOT NULL,
+  body        TEXT NOT NULL DEFAULT '',
+  status      TEXT NOT NULL DEFAULT 'open'
+              CHECK (status IN ('open','claimed','in_progress','done','failed','cancelled')),
+  priority    INTEGER NOT NULL DEFAULT 0,
+  claimed_by  TEXT,
+  lease_expires_at TEXT,
+  result      TEXT,
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE task_events (
+  id         TEXT PRIMARY KEY,
+  task_id    TEXT NOT NULL REFERENCES tasks(id),
+  at         TEXT NOT NULL,
+  actor      TEXT NOT NULL,
+  kind       TEXT NOT NULL,
+  detail     TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE assertions (
+  id         TEXT PRIMARY KEY,
+  project    TEXT NOT NULL,
+  content    TEXT NOT NULL,
+  tags       TEXT NOT NULL DEFAULT '',
+  actor      TEXT NOT NULL,
+  task_id    TEXT REFERENCES tasks(id),
+  superseded_by TEXT REFERENCES assertions(id),
+  created_at TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE assertions_fts USING fts5(
+  content, tags, content='assertions', content_rowid='rowid'
+);
+
+CREATE TRIGGER assertions_fts_ai AFTER INSERT ON assertions BEGIN
+  INSERT INTO assertions_fts(rowid, content, tags)
+  VALUES (new.rowid, new.content, new.tags);
+END;
+
+CREATE TRIGGER assertions_fts_ad AFTER DELETE ON assertions BEGIN
+  INSERT INTO assertions_fts(assertions_fts, rowid, content, tags)
+  VALUES ('delete', old.rowid, old.content, old.tags);
+END;
+
+CREATE TRIGGER assertions_fts_au AFTER UPDATE ON assertions BEGIN
+  INSERT INTO assertions_fts(assertions_fts, rowid, content, tags)
+  VALUES ('delete', old.rowid, old.content, old.tags);
+  INSERT INTO assertions_fts(rowid, content, tags)
+  VALUES (new.rowid, new.content, new.tags);
+END;
+
+CREATE INDEX idx_tasks_project_status ON tasks(project, status);
+CREATE INDEX idx_tasks_status_lease ON tasks(status, lease_expires_at);
+CREATE INDEX idx_task_events_task_at ON task_events(task_id, at);
+CREATE INDEX idx_assertions_project_current ON assertions(project, superseded_by);
+
+INSERT INTO meta(key, value) VALUES ('next_seq', '1');
+"#,
+        // 2 — dependencies between tasks, and the file scopes tasks declare
+        r#"
+CREATE TABLE task_deps (
+  task_id       TEXT NOT NULL REFERENCES tasks(id),
+  depends_on_id TEXT NOT NULL REFERENCES tasks(id),
+  actor         TEXT NOT NULL,
+  created_at    TEXT NOT NULL,
+  PRIMARY KEY (task_id, depends_on_id),
+  CHECK (task_id <> depends_on_id)
+);
+
+CREATE INDEX idx_task_deps_depends_on ON task_deps(depends_on_id);
+
+CREATE TABLE task_paths (
+  id          TEXT PRIMARY KEY,
+  task_id     TEXT NOT NULL REFERENCES tasks(id),
+  pattern     TEXT NOT NULL,
+  declared_by TEXT NOT NULL,
+  at          TEXT NOT NULL,
+  UNIQUE (task_id, pattern)
+);
+
+CREATE INDEX idx_task_paths_task ON task_paths(task_id);
+"#,
+        // 3 — the witness: what the working tree says actually happened
+        r#"
+CREATE TABLE task_witness (
+  task_id    TEXT PRIMARY KEY REFERENCES tasks(id),
+  head       TEXT NOT NULL DEFAULT '',
+  tree       TEXT NOT NULL DEFAULT '{}',
+  at         TEXT NOT NULL
+);
+
+CREATE TABLE task_changes (
+  id         TEXT PRIMARY KEY,
+  task_id    TEXT NOT NULL REFERENCES tasks(id),
+  path       TEXT NOT NULL,
+  kind       TEXT NOT NULL CHECK (kind IN ('added','modified','deleted')),
+  hash       TEXT NOT NULL DEFAULT '',
+  first_seen TEXT NOT NULL,
+  last_seen  TEXT NOT NULL,
+  UNIQUE (task_id, path)
+);
+
+CREATE INDEX idx_task_changes_path ON task_changes(path);
+CREATE INDEX idx_task_changes_task ON task_changes(task_id);
+"#,
+        // 4 — the name a plan file gave a task, so a plan can be applied twice
+        r#"
+CREATE TABLE task_plan_nodes (
+  task_id    TEXT PRIMARY KEY REFERENCES tasks(id),
+  project    TEXT NOT NULL,
+  plan       TEXT NOT NULL,
+  node       TEXT NOT NULL,
+  at         TEXT NOT NULL,
+  UNIQUE (project, plan, node)
+);
+"#,
+        // 5 — the footing under an assertion: the files it was read off, the
+        //     versions they were in, and everyone who has said it since
+        r#"
+CREATE TABLE assertion_footing (
+  assertion_id TEXT NOT NULL REFERENCES assertions(id),
+  path         TEXT NOT NULL,
+  hash         TEXT NOT NULL DEFAULT '',
+  -- 1 when the author named this file rather than hird deriving it from the
+  -- task. A named footing is never overruled by settling.
+  named        INTEGER NOT NULL DEFAULT 0,
+  at           TEXT NOT NULL,
+  PRIMARY KEY (assertion_id, path)
+);
+
+CREATE INDEX idx_assertion_footing_path ON assertion_footing(path);
+
+CREATE TABLE assertion_affirmations (
+  assertion_id TEXT NOT NULL REFERENCES assertions(id),
+  actor        TEXT NOT NULL,
+  at           TEXT NOT NULL,
+  PRIMARY KEY (assertion_id, actor)
+);
+"#,
+        // 6 — recusal: work one harness must not be the one to check
+        r#"
+CREATE TABLE task_recusals (
+  task_id      TEXT NOT NULL REFERENCES tasks(id),
+  -- Whoever worked this task is barred from working task_id.
+  from_task_id TEXT NOT NULL REFERENCES tasks(id),
+  reason       TEXT NOT NULL DEFAULT '',
+  actor        TEXT NOT NULL,
+  at           TEXT NOT NULL,
+  PRIMARY KEY (task_id, from_task_id),
+  CHECK (task_id <> from_task_id)
+);
+
+CREATE INDEX idx_task_recusals_from ON task_recusals(from_task_id);
+
+-- 1 when finishing this task should put its work in front of somebody else.
+ALTER TABLE tasks ADD COLUMN review INTEGER NOT NULL DEFAULT 0;
+"#,
+        // 7 — the verdict: what a review concluded, on the record, acted on
+        r#"
+CREATE TABLE task_verdicts (
+  id        TEXT PRIMARY KEY,
+  -- The review that delivered the verdict.
+  review_id TEXT NOT NULL REFERENCES tasks(id),
+  -- The work it judged.
+  task_id   TEXT NOT NULL REFERENCES tasks(id),
+  verdict   TEXT NOT NULL CHECK (verdict IN ('upheld','sent_back')),
+  -- Whoever's work was judged: the holder of record when the verdict landed.
+  worker    TEXT NOT NULL DEFAULT '',
+  -- Whoever delivered it.
+  reviewer  TEXT NOT NULL,
+  at        TEXT NOT NULL,
+  CHECK (review_id <> task_id)
+);
+
+CREATE INDEX idx_task_verdicts_task ON task_verdicts(task_id);
+CREATE INDEX idx_task_verdicts_review ON task_verdicts(review_id);
+"#,
+        // 8 — the exhibit: the file versions the witness saw, kept by content
+        r#"
+CREATE TABLE witness_blobs (
+  -- The same content hash the witness records everywhere else, so a hash in
+  -- a baseline or a change row is also the key to what the file said.
+  hash    TEXT PRIMARY KEY,
+  content BLOB NOT NULL,
+  size    INTEGER NOT NULL,
+  -- When this version was last seen, not first: re-sighting refreshes it,
+  -- which is what keeps pruning from throwing away versions still in play.
+  at      TEXT NOT NULL
+);
+"#,
+        // 9 — the tenure: a task remembers every hand that held it. A fresh claim
+        //     used to overwrite the previous holder's baseline and footprint; now
+        //     it archives them first, one row per holding.
+        r#"
+-- Who the baseline was taken for, so an archived tenure can say whose
+-- holding it describes without replaying the event trail.
+ALTER TABLE task_witness ADD COLUMN holder TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE task_tenures (
+  id       TEXT PRIMARY KEY,
+  task_id  TEXT NOT NULL REFERENCES tasks(id),
+  -- 1-based per task, in the order the holdings ended.
+  n        INTEGER NOT NULL,
+  holder   TEXT NOT NULL DEFAULT '',
+  began_at TEXT NOT NULL,
+  -- How the holding ended: completed, failed, released, lease_expired or
+  -- cancelled. Empty when the trail could not say.
+  ended    TEXT NOT NULL DEFAULT '',
+  ended_at TEXT NOT NULL DEFAULT '',
+  -- The baseline the holding was measured against, verbatim from
+  -- task_witness: the commit and the fingerprint of what was dirty.
+  head     TEXT NOT NULL DEFAULT '',
+  tree     TEXT NOT NULL DEFAULT '{}',
+  archived_at TEXT NOT NULL,
+  UNIQUE (task_id, n)
+);
+
+CREATE INDEX idx_task_tenures_task ON task_tenures(task_id);
+
+CREATE TABLE tenure_changes (
+  tenure_id  TEXT NOT NULL REFERENCES task_tenures(id),
+  path       TEXT NOT NULL,
+  kind       TEXT NOT NULL CHECK (kind IN ('added','modified','deleted')),
+  hash       TEXT NOT NULL DEFAULT '',
+  first_seen TEXT NOT NULL,
+  last_seen  TEXT NOT NULL,
+  PRIMARY KEY (tenure_id, path)
+);
+
+CREATE INDEX idx_tenure_changes_hash ON tenure_changes(hash);
+"#,
+        // 10 — the question: work that waits for an answer rather than churning
+        //      through agents that cannot supply it
+        r#"
+CREATE TABLE task_questions (
+  id          TEXT PRIMARY KEY,
+  task_id     TEXT NOT NULL REFERENCES tasks(id),
+  n           INTEGER NOT NULL,
+  asked_by    TEXT NOT NULL,
+  question    TEXT NOT NULL,
+  asked_at    TEXT NOT NULL,
+  answer      TEXT,
+  answered_by TEXT,
+  answered_at TEXT,
+  UNIQUE (task_id, n)
+);
+
+CREATE INDEX idx_task_questions_task ON task_questions(task_id, n);
+CREATE UNIQUE INDEX idx_task_questions_one_open
+  ON task_questions(task_id) WHERE answer IS NULL;
+"#,
+        // 11 — the fit: work states what a claimant must be equipped to do
+        r#"
+CREATE TABLE task_requirements (
+  task_id    TEXT NOT NULL REFERENCES tasks(id),
+  capability TEXT NOT NULL,
+  PRIMARY KEY (task_id, capability)
+);
+
+CREATE INDEX idx_task_requirements_capability
+  ON task_requirements(capability, task_id);
+"#,
+        // 12 — the recess: a project's queue stood down by the human. A row here
+        //      is the whole state: while it exists nothing is handed out, and
+        //      `hird resume` deletes it.
+        r#"
+CREATE TABLE project_recess (
+  project TEXT PRIMARY KEY,
+  reason  TEXT NOT NULL DEFAULT '',
+  actor   TEXT NOT NULL,
+  at      TEXT NOT NULL
+);
+"#,
+        // 13 — the audit: every event says which model and role acted, which
+        //      state it moved the task between and on what evidence; the trail
+        //      becomes append-only by construction rather than by convention; and
+        //      a merge is a fact the queue can hold.
+        r#"
+ALTER TABLE task_events ADD COLUMN model      TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_events ADD COLUMN role       TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_events ADD COLUMN from_state TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_events ADD COLUMN to_state   TEXT NOT NULL DEFAULT '';
+-- JSON when present: whatever the actor offered to justify the move.
+ALTER TABLE task_events ADD COLUMN evidence   TEXT NOT NULL DEFAULT '';
+
+-- What an actor string was running as. Written once per session, the first
+-- time it acts with a model or role to declare; events are stamped from it.
+CREATE TABLE agent_sessions (
+  actor      TEXT PRIMARY KEY,
+  model      TEXT NOT NULL DEFAULT '',
+  role       TEXT NOT NULL DEFAULT '',
+  first_seen TEXT NOT NULL
+);
+
+CREATE TABLE task_merges (
+  id       TEXT PRIMARY KEY,
+  task_id  TEXT NOT NULL REFERENCES tasks(id),
+  actor    TEXT NOT NULL,
+  model    TEXT NOT NULL DEFAULT '',
+  -- A commit SHA or a PR URL: what says the work is in.
+  evidence TEXT NOT NULL,
+  at       TEXT NOT NULL
+);
+
+CREATE INDEX idx_task_merges_task ON task_merges(task_id);
+
+CREATE TRIGGER task_events_no_update BEFORE UPDATE ON task_events
+BEGIN SELECT RAISE(ABORT, 'task_events is append-only'); END;
+CREATE TRIGGER task_events_no_delete BEFORE DELETE ON task_events
+BEGIN SELECT RAISE(ABORT, 'task_events is append-only'); END;
+CREATE TRIGGER task_merges_no_update BEFORE UPDATE ON task_merges
+BEGIN SELECT RAISE(ABORT, 'task_merges is append-only'); END;
+CREATE TRIGGER task_merges_no_delete BEFORE DELETE ON task_merges
+BEGIN SELECT RAISE(ABORT, 'task_merges is append-only'); END;
+CREATE TRIGGER agent_sessions_no_update BEFORE UPDATE ON agent_sessions
+BEGIN SELECT RAISE(ABORT, 'agent_sessions is written once per session'); END;
+"#,
+        // 14 — attempts: every time a task's work was rejected, by whom, and what
+        //      the gate said. Backfilled from the verdicts that sent work back
+        //      before this table existed, so no history is lost to the upgrade.
+        r#"
+CREATE TABLE task_attempts (
+  id       TEXT PRIMARY KEY,
+  task_id  TEXT NOT NULL REFERENCES tasks(id),
+  -- 1-based per task, in the order the rejections landed.
+  n        INTEGER NOT NULL,
+  -- Whose work was rejected, and what it ran.
+  holder   TEXT NOT NULL DEFAULT '',
+  model    TEXT NOT NULL DEFAULT '',
+  outcome  TEXT NOT NULL
+           CHECK (outcome IN ('sent_back','ci_failed','failed','human_rejected')),
+  -- Who rejected it: a review's seq, `CI`, or the holder itself.
+  source   TEXT NOT NULL DEFAULT '',
+  actor    TEXT NOT NULL,
+  -- What the gate said: findings, test output, the failure reason.
+  output   TEXT NOT NULL DEFAULT '',
+  at       TEXT NOT NULL,
+  UNIQUE (task_id, n)
+);
+
+CREATE INDEX idx_task_attempts_task ON task_attempts(task_id, n);
+
+CREATE TRIGGER task_attempts_no_update BEFORE UPDATE ON task_attempts
+BEGIN SELECT RAISE(ABORT, 'task_attempts is append-only'); END;
+CREATE TRIGGER task_attempts_no_delete BEFORE DELETE ON task_attempts
+BEGIN SELECT RAISE(ABORT, 'task_attempts is append-only'); END;
+
+INSERT INTO task_attempts (id, task_id, n, holder, outcome, source, actor, output, at)
+SELECT v.id,
+       v.task_id,
+       ROW_NUMBER() OVER (PARTITION BY v.task_id ORDER BY v.at, v.rowid),
+       v.worker,
+       'sent_back',
+       'review ' || r.seq,
+       v.reviewer,
+       COALESCE(r.result, ''),
+       v.at
+FROM task_verdicts v JOIN tasks r ON r.id = v.review_id
+WHERE v.verdict = 'sent_back';
+"#,
+        // 15 — links: where a task's work lives — its branch, its worktree, its
+        //      pull request. Current state only; every change also lands on the
+        //      append-only trail as a `linked` event, so the history is kept there.
+        r#"
+CREATE TABLE task_links (
+  task_id    TEXT PRIMARY KEY REFERENCES tasks(id),
+  branch     TEXT NOT NULL DEFAULT '',
+  worktree   TEXT NOT NULL DEFAULT '',
+  pr_url     TEXT NOT NULL DEFAULT '',
+  updated_by TEXT NOT NULL,
+  at         TEXT NOT NULL
+);
+"#,
+        // 16 — groups: a tree of named groups (a release, a feature) and at most
+        //      one group per task. A group is not a task: nothing claims it, and
+        //      its state is derived from the tasks under it, never stored.
+        //      Membership changes land on the trail as `grouped` events.
+        r#"
+CREATE TABLE task_groups (
+  id         TEXT PRIMARY KEY,
+  project    TEXT NOT NULL,
+  parent_id  TEXT REFERENCES task_groups(id),
+  slug       TEXT NOT NULL,
+  title      TEXT NOT NULL DEFAULT '',
+  body       TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+-- Not a table UNIQUE: SQLite treats NULLs as distinct, which would let two
+-- roots share a slug.
+CREATE UNIQUE INDEX task_groups_path
+  ON task_groups(project, COALESCE(parent_id, ''), slug);
+CREATE INDEX task_groups_parent ON task_groups(parent_id);
+
+CREATE TABLE task_group_members (
+  task_id  TEXT PRIMARY KEY REFERENCES tasks(id),
+  group_id TEXT NOT NULL REFERENCES task_groups(id),
+  actor    TEXT NOT NULL,
+  at       TEXT NOT NULL
+);
+CREATE INDEX task_group_members_group ON task_group_members(group_id);
+"#,
+        // 17 — tags: free-form labels that cut across groups (`security`, `perf`).
+        //      A tag decides nothing about who works what; it is for finding and
+        //      reading work. Changes land on the trail as `tagged` events.
+        r#"
+CREATE TABLE task_tags (
+  task_id  TEXT NOT NULL REFERENCES tasks(id),
+  tag      TEXT NOT NULL,
+  PRIMARY KEY (task_id, tag)
+);
+CREATE INDEX task_tags_tag ON task_tags(tag, task_id);
+"#,
+        // 18 — usage: the tokens each holder reports spending on a task. One row
+        //      per report, append-only; a task's total is the sum, never stored.
+        r#"
+CREATE TABLE task_usage (
+  id            TEXT PRIMARY KEY,
+  task_id       TEXT NOT NULL REFERENCES tasks(id),
+  holder        TEXT NOT NULL,
+  model         TEXT NOT NULL DEFAULT '',
+  input_tokens  INTEGER NOT NULL CHECK (input_tokens >= 0),
+  output_tokens INTEGER NOT NULL CHECK (output_tokens >= 0),
+  at            TEXT NOT NULL
+);
+CREATE INDEX idx_task_usage_task ON task_usage(task_id);
+
+CREATE TRIGGER task_usage_no_update BEFORE UPDATE ON task_usage
+BEGIN SELECT RAISE(ABORT, 'task_usage is append-only'); END;
+CREATE TRIGGER task_usage_no_delete BEFORE DELETE ON task_usage
+BEGIN SELECT RAISE(ABORT, 'task_usage is append-only'); END;
+"#,
+    ]
+}

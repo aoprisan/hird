@@ -6,6 +6,8 @@
 
 mod support;
 
+use std::process::Command;
+
 use serde_json::json;
 use support::{McpSession, Sandbox};
 
@@ -2028,7 +2030,7 @@ fn codex_and_gemini_hooks_report_through_the_holders_call_too() {
 }
 
 /// Another implementation offers the same tools and tells agents the same
-/// rules. Without `HIRD_MCP_BIN` this compares the Rust server with itself.
+/// rules. Without `HIRD_BIN` this compares the Rust server with itself.
 #[test]
 fn every_implementation_describes_itself_alike() {
     let sandbox = Sandbox::new();
@@ -2040,8 +2042,13 @@ fn every_implementation_describes_itself_alike() {
         session.shutdown();
         (hello["result"].clone(), tools["result"]["tools"].clone())
     };
-    let mut native = sandbox.command();
-    native.arg("mcp");
+    let mut native = Command::new(support::rust_bin());
+    native
+        .arg("mcp")
+        .current_dir(sandbox.project())
+        .env("HIRD_DB", sandbox.db())
+        .env("XDG_CONFIG_HOME", sandbox.dir.path().join("config"))
+        .env("HIRD_PROJECT", sandbox.project());
     let (rust_hello, rust_tools) = open(native);
     let (hello, tools) = open(sandbox.mcp_command());
 

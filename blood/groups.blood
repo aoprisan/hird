@@ -77,7 +77,7 @@ priv fn insert(c: db.Conn, project: str, parent: Option<str>, slug: str, title: 
 }
 
 /// Every level of `path`, created where it is missing.
-priv fn ensure(c: db.Conn, project: str, path: str, actor: str) -> str needs { db.Store } fails { db.Refused } {
+pub fn ensure(c: db.Conn, project: str, path: str, actor: str) -> str needs { db.Store } fails { db.Refused } {
     let parent: Option<str> = .None
     let so_far: Vec<str> = []
     for slug in path.split("/") {
@@ -212,7 +212,7 @@ pub fn put(c: db.Conn, project: str, raw: str, seqs: Vec<i64>, actor: str) -> Ve
     }?
 }
 
-priv fn join(c: db.Conn, task_id: str, seq: i64, group_id: str, actor: str, now: str, because: str) -> Placed needs { db.Store } fails { db.Refused } {
+pub fn join(c: db.Conn, task_id: str, seq: i64, group_id: str, actor: str, now: str, because: str) -> Placed needs { db.Store } fails { db.Refused } {
     let current = db.texts(c, "SELECT group_id FROM task_group_members WHERE task_id = ?1", [db.t(task_id)])?
     if current.contains(group_id) { return Placed { seq, joined: false, from: .None } }
     let to = path_of(c, group_id)?

@@ -3036,21 +3036,25 @@ may report and that the numbers are sane; it cannot check that they are
 true. The reliable source is a harness hook that reads the model's own
 usage and passes it through, not a model estimating its own spend.
 
-## 39. The Blood server — a second `hird mcp`
+## 39. The Blood hird — a second implementation
 
-`blood/` holds a second implementation of the MCP server, in Blood. The Rust
-one stays, and stays the one that ships. `blood/README.md` covers building it.
+`blood/` holds hird a second time, in Blood: the CLI, the MCP server, the board
+in the terminal and in the browser, the hooks, the installer and `hird-server`.
+The Rust one stays, and stays the one that ships. `blood/README.md` covers
+building it and lists where the two differ.
 
-- **Only the MCP server.** It is the part each agent session starts a copy of,
-  so a small, quick process pays off most, and stdio with a database behind it
-  is a narrow enough contract to test from outside. The CLI, TUI and web board
-  are not ported.
-- **Rust owns the schema.** Two programs migrating one database could disagree
-  about it, so the Blood server refuses any version but the one it knows.
-- **One set of tests.** `HIRD_MCP_BIN` points `tests/mcp_stdio.rs` at another
-  binary. One test there compares the two servers' tools and instructions, so
-  neither can change alone.
+- **Same database, either program.** Both create it and migrate it. The
+  migrations are copied out of `src/db.rs` by a script rather than ported by
+  hand, so there is one text of the schema. Each refuses a version newer than it
+  knows, and migrates inside the same kind of transaction, so they can start at
+  the same moment.
+- **One set of tests.** `HIRD_BIN` points every integration test at another
+  binary. They start hird the way a user or a harness does, so they hold for
+  any program that claims to be hird. One of them compares the two servers'
+  tools and instructions, so neither can change alone.
+- **Copies are generated.** The migrations, tool descriptions, skill, plugin and
+  web page come from the files the Rust build uses, through `blood/sync.py`.
 - **The same SQLite.** The C source comes from the crate the Rust build uses.
   Two builds sharing a WAL file is ordinary SQLite; a rewrite of it would not be.
 
-The cost is that every change to a tool, a rule or the schema is made twice.
+The cost is that every change to a command, a tool or a rule is made twice.

@@ -45,3 +45,78 @@ pub fn recent(c: db.Conn, task_id: str, limit: i64) -> Vec<Entry> needs { db.Sq 
     }
     out
 }
+
+/// One row of the trail with every column of it.
+pub struct Line {
+    pub at: str
+    pub actor: str
+    pub model: str
+    pub role: str
+    pub kind: str
+    pub from_state: str
+    pub to_state: str
+    pub detail: str
+    pub evidence: str
+}
+
+priv fn line(row: db.Row, at: u64) -> Line {
+    Line {
+        at: row.text(at), actor: row.text(at + 1), model: row.text(at + 2), role: row.text(at + 3), kind: row.text(at + 4)
+        from_state: row.text(at + 5), to_state: row.text(at + 6), detail: row.text(at + 7), evidence: row.text(at + 8)
+    }
+}
+
+/// The columns as fields of an answer.
+pub fn Line.write(l: Line, mut o: reply.Obj) {
+    o.put("at", l.at)
+    o.put("actor", l.actor)
+    o.put("model", l.model)
+    o.put("role", l.role)
+    o.put("kind", l.kind)
+    o.put("from_state", l.from_state)
+    o.put("to_state", l.to_state)
+    o.put("detail", l.detail)
+    o.put("evidence", l.evidence)
+}
+
+/// A task's whole trail, oldest first.
+pub fn of_task(c: db.Conn, task_id: str) -> Vec<Line> needs { db.Sq } fails { db.Refused } {
+    let out: Vec<Line> = []
+    for row in db.rows(c, r#"SELECT at, actor, model, role, kind, from_state, to_state, detail, evidence
+             FROM task_events WHERE task_id = ?1 ORDER BY at ASC, rowid ASC"#, [db.t(task_id)])? { out.push(line(row, 0)) }
+    out
+}
+
+/// A row of a project's trail: its place in the trail, which only grows, and
+/// the task it belongs to.
+pub struct Mark {
+    pub cursor: i64
+    pub seq: i64
+    pub title: str
+    pub line: Line
+}
+
+/// A project's trail in the order it was written: what came since `after`,
+/// or without it the latest rows, where a view starts before it follows.
+pub fn trail(c: db.Conn, project: Option<str>, after: Option<i64>, limit: i64) -> Vec<Mark> needs { db.Sq } fails { db.Refused } {
+    let order = if after is .Some(_) { "ASC" } else { "DESC" }
+    let most = std.num.max(std.num.min(limit, 1000), 1)
+    let out: Vec<Mark> = []
+    for row in db.rows(c, "SELECT e.rowid, t.seq, t.title, e.at, e.actor, e.model, e.role, e.kind,
+                          e.from_state, e.to_state, e.detail, e.evidence
+                   FROM task_events e JOIN tasks t ON t.id = e.task_id
+                   WHERE (?1 IS NULL OR t.project = ?1) AND e.rowid > ?2
+                   ORDER BY e.rowid $order LIMIT ?3", [db.opt(project), db.n(after ?? 0), db.n(most)])? {
+        out.push(Mark { cursor: row.int(0), seq: row.int(1), title: row.text(2), line: line(row, 3) })
+    }
+    if after is .None { out.reverse() }
+    out
+}
+
+/// When an actor whose name starts with `prefix` last wrote to the trail.
+pub fn last_seen(c: db.Conn, prefix: str) -> Option<str> needs { db.Sq } fails { db.Refused } {
+    match db.one(c, "SELECT MAX(at) FROM task_events WHERE substr(actor, 1, length(?1)) = ?1", [db.t(prefix)])? {
+        .Some(row) => row.maybe(0)
+        .None => .None
+    }
+}

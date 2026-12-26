@@ -1,0 +1,562 @@
+/// `hird-server quickstart`: a factory to try in five minutes, written into
+/// one directory: a roster with fresh tokens, a database, the snippet that
+/// connects each harness, the `ci` and `human` scripts for the moves no agent
+/// makes, and a guide. The directory is the state: run again, it reads the
+/// roster back, so tokens already in use keep working.
+namespace quickstart
+
+pub struct Prepared {
+    pub roster: str
+    pub db: str
+    pub guide: str
+    pub crew: Crew
+    /// The playground, when the project is one.
+    pub playground: Option<str>
+}
+
+/// Who holds which token, read back from the roster.
+pub struct Crew {
+    pub project: str
+    pub person: str
+    pub human: str
+    pub ci: str
+    /// Each agent harness and its token, in the harnesses' order.
+    pub agents: Vec<(str, str)>
+}
+
+/// The sample release filed into the playground: title, brief, and the task
+/// each one waits for.
+const SAMPLE: [(str, str, i64); 3] = [
+    ("Write fizzbuzz", "Create `fizzbuzz.py` with a function `fizzbuzz(n: int) -> str` that returns \"Fizz\" for multiples of 3, \"Buzz\" for multiples of 5, \"FizzBuzz\" for multiples of both, and the number otherwise. Running `python3 fizzbuzz.py` prints 1 to 100. Commit it.", 0)
+    ("Test fizzbuzz", "Add `test_fizzbuzz.py`, using `unittest`, covering 1, 3, 5, 15 and a large multiple of 15. `python3 -m unittest` must pass. Commit it.", 1)
+    ("Document fizzbuzz in the README", "Add a short section to `README.md`: what `fizzbuzz.py` does and how to run it and its tests. Commit it.", 1)
+]
+
+/// Set the directory up, or read it back, and say what to do next.
+pub fn prepare(o: central_options.Quickstart) -> Prepared needs { session.Live } fails { db.Refused } {
+    make_dir(o.dir)?
+    let dir = identity.canonical(o.dir)
+    let roster_path = "$dir/roster.toml"
+    let db_path = "$dir/factory.db"
+    let is_fresh = !there(db_path)
+    let notes: Vec<str> = []
+    if there(roster_path) {
+        notes.push("Using the factory already set up in $dir — same tokens, same board.")
+        let who = roster.load(roster_path)?
+        if o.project is .Some(path) {
+            let asked = identity.canonical(path)
+            let project = crew_of(who)?.project
+            if asked != project { fail db.Refused { msg: "$dir is already set up for $project; pass another --dir to set one up for $asked" } }
+        }
+    } else {
+        let names = harnesses(o.harnesses)?
+        let project = match o.project {
+            .Some(path) => {
+                if !is_dir(path) { fail db.Refused { msg: "--project $path is not a directory" } }
+                identity.canonical(path)
+            }
+            .None => playground("$dir/playground")?
+        }
+        write(roster_path, roster_text(project, person(), names)?, 0o600)?
+    }
+    let crew = crew_of(roster.load(roster_path)?)?
+    let play = "$dir/playground"
+    let is_playground = crew.project == identity.canonical(play)
+    if is_fresh && is_playground { seed(db_path, crew.project)? }
+    if crew.agents.len() < 2 {
+        notes.push("Only one agent harness is in the roster. No harness reviews work it built, so reviews will wait for you: approve them with `human approve <seq>`, or add a second harness to roster.toml.")
+    }
+    let url = "http://${o.bind}:${o.port}"
+    write_connect(dir, url, crew)?
+    write("$dir/ci", script(url, crew.ci, "ci", crew.project), 0o700)?
+    write("$dir/human", script(url, crew.human, "human", crew.project), 0o700)?
+    let words = guide(dir, url, crew, is_playground, notes)
+    write("$dir/GUIDE.md", words, 0o600)?
+    Prepared { roster: roster_path, db: db_path, guide: words, crew, playground: if is_playground { .Some(play) } else { .None } }
+}
+
+/// The harnesses asked for, cleaned, each once.
+priv fn harnesses(raw: Vec<str>) -> Vec<str> fails { db.Refused } {
+    let out: Vec<str> = []
+    for said in raw {
+        let .Some(name) = identity.clamp(said, 32) else { fail db.Refused { msg: "${text.quoted(said)} is not a harness name" } }
+        if name == "human" || name == "ci" {
+            fail db.Refused { msg: "${text.quoted(name)} is a role in the quickstart, not an agent harness" }
+        }
+        if !out.contains(name) { out.push(name) }
+    }
+    if out.is_empty() { fail db.Refused { msg: "name at least one agent harness with --harness" } }
+    out
+}
+
+/// Who is running this: the human in the roster.
+priv fn person() -> str needs { std.sys.Env } {
+    let user = std.sys.Env.var("USER") ?? std.sys.Env.var("USERNAME") ?? ""
+    identity.clamp(user, 32) ?? "you"
+}
+
+/// A fresh bearer token: 32 bytes of the system's randomness, as hex.
+priv fn token() -> str needs { std.sys.Random } fails { db.Refused } {
+    std.enc.hex_str(std.sys.Random.bytes(32) catch { std.os.Errno { .. } => { fail db.Refused { msg: "no randomness for a token" } } })
+}
+
+priv fn roster_text(project: str, person: str, names: Vec<str>) -> str needs { std.sys.Random } fails { db.Refused } {
+    let out = ROSTER_HEAD.replace("@PROJECT@", text.quoted(project))
+    for name in names { out.push(worker(token()?, person, name, r#""builder", "reviewer""#)) }
+    out.push("\n# Reports test runs and records merges: the `ci` script in this directory.")
+    out.push(worker(token()?, "ci", "ci", r#""ci""#))
+    out.push("\n# You: escalations, overrides, merges, and the /watch page. The `human` script.")
+    out.push(worker(token()?, person, "human", r#""human""#))
+    out
+}
+
+priv fn worker(token: str, person: str, harness: str, roles: str) -> str {
+    "\n[[worker]]\ntoken = \"$token\"\nidentity = ${text.quoted(person)}\nharness = ${text.quoted(harness)}\nroles = [$roles]\n"
+}
+
+/// Read the crew back out of a roster, whoever wrote it.
+priv fn crew_of(who: roster.Roster) -> Crew fails { db.Refused } {
+    let human: Option<(str, str)> = .None
+    let ci: Option<str> = .None
+    let agents: Vec<(str, str)> = []
+    for w in who.workers {
+        if w.roles.human && human is .None { human = .Some((w.identity.clone(), w.token.clone())) }
+        else if w.roles.ci && ci is .None { ci = .Some(w.token.clone()) }
+        else if w.roles.builder && w.harness is .Some(harness) { agents.push((harness.clone(), w.token.clone())) }
+    }
+    agents.sort_by_key { pair => pair.0.clone() }
+    if human is .Some(someone) && ci is .Some(tests) {
+        let (name, held) = someone
+        return Crew { project: who.workers[0].project.clone(), person: name, human: held, ci: tests, agents }
+    }
+    fail db.Refused { msg: "this roster has no worker with the human role, or none with ci: quickstart needs both" }
+}
+
+/// A fresh git repository to try the factory in. Agents work without git; it
+/// only makes the evidence of a merge a real commit.
+priv fn playground(path: str) -> str needs { std.sys.Fs, std.sys.Process } fails { db.Refused } {
+    make_dir(path)?
+    if !there("$path/README.md") {
+        let words = "# playground\n\nA project for trying the hird factory. The agents build here.\n"
+        publish("$path/README.md", words) catch { std.sys.IoError { kind, .. } => { fail no_file(kind) } }
+    }
+    if !there("$path/.git") && git(path, ["init", "--quiet"]) is .Some(_) {
+        let _ = git(path, ["add", "README.md"])
+        let _ = git(path, ["-c", "user.name=hird quickstart", "-c", "user.email=quickstart@hird.invalid", "commit", "--quiet", "-m", "playground"])
+    }
+    identity.canonical(path)
+}
+
+/// What git said, if it is there and did as it was told.
+pub fn git(dir: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let .Some(raw) = eyes.git(dir, args) else { return .None }
+    .Some((std.bytes.to_str(raw) ?? "").trim().clone())
+}
+
+/// File the sample release, as `hird add` would.
+priv fn seed(db_path: str, project: str) needs { session.Live } fails { db.Refused } {
+    let c = db.connect(db_path)?
+    for (title, body, needed) in SAMPLE {
+        let task = tasks.create(c, project, title, body, 0, session.HUMAN)?
+        if needed > 0 { let _ = deps.add(c, task.seq, needed, session.HUMAN)? }
+    }
+}
+
+/// How one harness connects: where it goes, and what to write or run.
+pub fn snippet(harness: str, url: str, token: str) -> (str, str) {
+    let (place, what) = match harness {
+        "claude-code" => ("Run this in the project directory:", CLAUDE_CODE)
+        "codex" => (CODEX_PLACE, CODEX)
+        "copilot" => ("Write this to .vscode/mcp.json in the project:", COPILOT)
+        "copilot-cli" => ("Merge this into ~/.copilot/mcp-config.json:", COPILOT_CLI)
+        "gemini" => ("Merge this into .gemini/settings.json in the project:", GEMINI)
+        "opencode" => ("Merge this into opencode.json in the project:", OPENCODE)
+        _ => ("Point the harness at this MCP server (streamable HTTP) with this header:", ANY_HARNESS)
+    }
+    let marks: Vec<(str, str)> = [("@MCP@", "$url/mcp"), ("@TOKEN@", token.clone())]
+    (filled(place, marks), filled(what, marks))
+}
+
+/// `words` with each mark replaced by its value.
+priv fn filled(words: str, marks: Vec<(str, str)>) -> str {
+    let out = words.clone()
+    for (mark, value) in marks { out = out.replace(mark, value) }
+    out
+}
+
+priv fn write_connect(dir: str, url: str, crew: Crew) needs { std.sys.Fs } fails { db.Refused } {
+    make_dir("$dir/connect")?
+    for (harness, token) in crew.agents {
+        let (place, what) = snippet(harness, url, token)
+        let words = filled(CONNECTING, [
+            ("@PLACE@", place), ("@WHAT@", what), ("@HARNESS@", harness.clone()), ("@PROJECT@", crew.project.clone()), ("@URL@", url.clone())
+        ])
+        write("$dir/connect/$harness.md", words, 0o600)?
+    }
+}
+
+/// The `ci` or `human` script: one tool call for each command, over curl.
+priv fn script(url: str, token: str, role: str, project: str) -> str {
+    let is_ci = role == "ci"
+    filled(SCRIPT, [
+        ("@USAGE@", if is_ci { CI_USAGE.clone() } else { HUMAN_USAGE.clone() })
+        ("@COMMANDS@", if is_ci { CI_COMMANDS.clone() } else { HUMAN_COMMANDS.clone() })
+        ("@ROLE@", role.clone()), ("@URL@", url.clone()), ("@TOKEN@", token.clone()), ("@PROJECT@", project.clone())
+    ])
+}
+
+priv fn guide(dir: str, url: str, crew: Crew, is_playground: bool, notes: Vec<str>) -> str {
+    let project = crew.project.clone()
+    let who = "${crew.person} (human)"
+    for (harness, _) in crew.agents { who.push(" · $harness (builder, reviewer)") }
+    let agents: str = ""
+    for (harness, token) in crew.agents {
+        if harness == "claude-code" {
+            let (_, what) = snippet(harness, url, token)
+            agents.push("- **claude-code**: in `$project`, run\n\n      ${what.replace("\n", "\n      ")}\n\n")
+        } else {
+            agents.push("- **$harness**: `$dir/connect/$harness.md`\n")
+        }
+    }
+    let said: str = ""
+    for note in notes { said.push("> $note\n\n") }
+    filled(GUIDE, [
+        ("@NOTES@", said), ("@AGENTS@", agents), ("@CREW@", "$who · ci")
+        ("@ABOUT@", if is_playground { " — a playground with a three-task sample release" } else { "" })
+        ("@SAMPLE@", if is_playground { SAMPLE_FILED.clone() } else { "" })
+        ("@TEST@", if is_playground { "python3 -m unittest" } else { "<run your tests>" })
+        ("@DIR@", dir.clone()), ("@URL@", url.clone()), ("@TOKEN@", crew.human.clone()), ("@PROJECT@", project)
+    ])
+}
+
+/// Write a file only its owner may read: it holds tokens.
+priv fn write(path: str, words: str, mode: u32) needs { std.sys.Fs } fails { db.Refused } {
+    // A mode is given to a file as it is made, so one that others may read
+    // is made again.
+    try {
+        if std.sys.Fs.exists(path)? && (std.sys.Fs.stat(path)?.mode.to_u32() & 0o777) != mode { std.sys.Fs.remove(path)? }
+        put(path, words, mode)?
+    } catch { std.sys.IoError { kind, .. } => { fail no_file(kind) } }
+}
+
+/// Write a file like any other in a project.
+pub fn publish(path: str, words: str) needs { std.sys.Fs } fails { std.sys.IoError } { put(path, words, 0o666)? }
+
+priv fn put(path: str, words: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, mode)?
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    std.sys.Fs.write_all(fd, std.bytes.of_str(words))?
+}
+
+priv fn make_dir(path: str) needs { std.sys.Fs } fails { db.Refused } {
+    std.sys.Fs.make_dir_all(path) catch { std.sys.IoError { kind, .. } => { fail no_file(kind) } }
+}
+
+priv fn no_file(kind: std.sys.IoKind) -> db.Refused { db.Refused { msg: roster.reason(kind) } }
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let found = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => { return false } }
+    found.kind == .Dir
+}
+
+const ROSTER_HEAD: str = r#"# Written by `hird-server quickstart`. Every token here is a credential:
+# keep this file private, and out of any repository.
+#
+# Each agent harness gets one token with both roles. A harness never
+# reviews work it built, so with two or more harnesses each reviews the
+# others' work. See examples/factory-roster.toml for every option.
+
+project = @PROJECT@
+
+[factory]
+reviewer_harness_differs = true
+max_attempts = 3
+require_ci_to_merge = true
+require_ci_before_review = false
+"#
+
+const CLAUDE_CODE: str = r#"claude mcp add --transport http hird @MCP@ \
+    --header "Authorization: Bearer @TOKEN@""#
+
+const CODEX_PLACE: str = r#"Add this to ~/.codex/config.toml. Codex reads the token from the environment, so also run this in the shell that starts it:
+
+```
+export HIRD_TOKEN=@TOKEN@
+```
+
+The config:"#
+
+const CODEX: str = r#"[mcp_servers.hird]
+url = "@MCP@"
+bearer_token_env_var = "HIRD_TOKEN""#
+
+const COPILOT: str = r#"{
+  "servers": {
+    "hird": {
+      "type": "http",
+      "url": "@MCP@",
+      "headers": { "Authorization": "Bearer @TOKEN@" }
+    }
+  }
+}"#
+
+const COPILOT_CLI: str = r#"{
+  "mcpServers": {
+    "hird": {
+      "type": "http",
+      "url": "@MCP@",
+      "headers": { "Authorization": "Bearer @TOKEN@" },
+      "tools": ["*"]
+    }
+  }
+}"#
+
+const GEMINI: str = r#"{
+  "mcpServers": {
+    "hird": {
+      "httpUrl": "@MCP@",
+      "headers": { "Authorization": "Bearer @TOKEN@" }
+    }
+  }
+}"#
+
+const OPENCODE: str = r#"{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "hird": {
+      "type": "remote",
+      "url": "@MCP@",
+      "headers": { "Authorization": "Bearer @TOKEN@" }
+    }
+  }
+}"#
+
+const ANY_HARNESS: str = r#"url:     @MCP@
+header:  Authorization: Bearer @TOKEN@"#
+
+const CONNECTING: str = r#"# Connecting @HARNESS@ to the factory
+
+This token is @HARNESS@'s alone: the server pins it to that harness and
+gives it the builder and reviewer roles. Keep it private.
+
+@PLACE@
+
+```
+@WHAT@
+```
+
+Then start @HARNESS@ in @PROJECT@ and say: *work the hird queue*.
+
+If your version of @HARNESS@ spells remote MCP servers differently, the
+parts are: streamable HTTP, `@URL@/mcp`, and the header
+`Authorization: Bearer <the token above>`.
+"#
+
+const SAMPLE_FILED: str = r#"The sample release is already filed: **#1** *Write fizzbuzz*, then **#2** *Test fizzbuzz* and **#3** *Document fizzbuzz*, which both wait on #1 — until it is **merged**, not merely done.
+
+"#
+
+const GUIDE: str = r##"# Your hird factory
+
+@NOTES@| | |
+|---|---|
+| project | `@PROJECT@`@ABOUT@ |
+| roster | `@DIR@/roster.toml` (tokens: keep it private) |
+| database | `@DIR@/factory.db` |
+| crew | @CREW@ |
+
+## 1. Watch the floor
+
+Open this while the server runs. It is read-only, and the link carries your token:
+
+    @URL@/watch#token=@TOKEN@
+
+## 2. Connect your agents
+
+Each harness has its own token and its own snippet in `@DIR@/connect/`:
+
+@AGENTS@
+## 3. Put them to work
+
+Start each agent in `@PROJECT@` and tell it: *work the hird queue*.
+
+A builder pulls the next task it may build and claims it. When it finishes, the factory files a review that only a **different** harness may take: no harness reviews its own work. Upheld work is *approved* — but not yet *merged*.
+
+@SAMPLE@## 4. Be CI
+
+CI is a role with a token, and here it is you, with a script. Run the tests, then report:
+
+    cd @PROJECT@ && @TEST@
+    @DIR@/ci pass 1
+    @DIR@/ci fail 1 "what broke"     # back to ready, the output handed to the next builder
+
+## 5. Merge
+
+Only approved work that CI last passed can merge, and a merge names its evidence:
+
+    @DIR@/ci merge 1                   # uses the project's git HEAD
+
+Whatever waited on it is free now.
+
+## 6. Decide what agents may not
+
+    @DIR@/human board
+    @DIR@/human approve 2 "looks right"     # or reject · answer · reopen · cancel
+
+The third rejection of the same work asks you instead of retrying: `@DIR@/human answer <seq> "..."`.
+
+## Next
+
+- **A guided tour first**: `hird-server quickstart --tour --dir <another dir>` plays a sample task through every gate, step by step.
+- **Add work**: `hird add --db @DIR@/factory.db --project @PROJECT@ "title" --body "..."` (`cargo install hird --locked`).
+- **Come back**: `hird-server quickstart --dir @DIR@` — same tokens, same board.
+- **Your own repository**: `hird-server quickstart --dir <another dir> --project /path/to/repo`.
+- **Read more**: https://aoprisan.github.io/hird/factory.html
+
+"##
+
+const CI_USAGE: str = r#"usage: ci pass <seq> [evidence]      report a passing test run
+       ci fail <seq> <output>       report a failure: the work goes back with it
+       ci merge <seq> [evidence]    record approved work as in (default: the project's HEAD)
+       ci board                     every task's stage"#
+
+const HUMAN_USAGE: str = r#"usage: human board                        every task's stage
+       human approve <seq> [why]          approve built or in-review work
+       human reject <seq> <findings>      send it back, as an attempt
+       human answer <seq> <answer>        answer an escalation
+       human reopen <seq> [why]           reopen escalated, approved or merged work
+       human cancel <seq> [why]           cancel unfinished work
+       human merge <seq> [evidence]       record approved work as in (default: the project's HEAD)"#
+
+const CI_COMMANDS: str = r##"  pass)  need 1; call factory_gate "{\"seq\":$1,\"outcome\":\"pass\",\"evidence\":\"$(esc "${2:-}")\"}" ;;
+  fail)  need 2; call factory_gate "{\"seq\":$1,\"outcome\":\"fail\",\"output\":\"$(esc "$2")\"}" ;;"##
+
+const HUMAN_COMMANDS: str = r##"  approve|reject|answer|reopen|cancel)
+         need 1; text="${2:-}"
+         if [ -z "$text" ] && { [ "$cmd" = reject ] || [ "$cmd" = answer ]; }; then usage; fi
+         call factory_decide "{\"seq\":$1,\"action\":\"$cmd\",\"text\":\"$(esc "${text:-$cmd}")\"}" ;;"##
+
+const SCRIPT: str = r##"#!/usr/bin/env bash
+# Written by `hird-server quickstart`: the @ROLE@ role, one tool call per command.
+# It holds the @ROLE@ token, so keep it private.
+set -euo pipefail
+
+URL="@URL@/mcp"
+TOKEN="@TOKEN@"
+PROJECT="@PROJECT@"
+
+usage() {
+    cat >&2 <<'USAGE'
+@USAGE@
+USAGE
+    exit 2
+}
+
+# JSON-escape one string argument.
+esc() {
+    local s="$1"
+    s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="${s//$'\n'/\\n}"; s="${s//$'\t'/\\t}"
+    printf '%s' "$s"
+}
+
+# One MCP 2026-07-28 tool call: no handshake, the token, and _meta.
+call() {
+    local meta='{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"hird-quickstart","version":"0"},"io.modelcontextprotocol/clientCapabilities":{}}'
+    local answer
+    answer=$(curl -sS "$URL" \
+        -H "Authorization: Bearer $TOKEN" \
+        -H 'Content-Type: application/json' \
+        -H 'Accept: application/json, text/event-stream' \
+        -H 'MCP-Protocol-Version: 2026-07-28' \
+        -H 'Mcp-Method: tools/call' -H "Mcp-Name: $1" \
+        -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2,\"_meta\":$meta}}" |
+        sed -n 's/^data: //p' | grep -v '^$' | head -n1) || {
+        echo "the factory is not answering on $URL — is hird-server quickstart running?" >&2
+        exit 1
+    }
+    if ! command -v jq >/dev/null 2>&1; then
+        printf '%s\n' "$answer"
+        return
+    fi
+    if [ "$1" = factory_board ]; then
+        printf '%s\n' "$answer" | jq -r '.result.content[0].text | fromjson? // . |
+            if type == "object" then .tasks[] |
+              "#\(.seq)  \(.stage | . + " " * (10 - length))  \(.title)"
+              + (if .attempts > 0 then "  · attempts \(.attempts)" else "" end)
+              + (if (.waiting_on | length) > 0 then "  · waits on \(.waiting_on | map("#\(.)") | join(", "))" else "" end)
+            else . end'
+    else
+        printf '%s\n' "$answer" | jq -r '.result
+            | (if .isError then "refused: " else "" end) + .content[0].text'
+    fi
+}
+
+head_of_project() {
+    git -C "$PROJECT" rev-parse --short HEAD 2>/dev/null || {
+        echo "no evidence given, and $PROJECT has no git HEAD to use: pass a SHA or PR URL" >&2
+        exit 2
+    }
+}
+
+cmd="${1:-}"; [ $# -gt 0 ] && shift
+need() { [ "$ARGC" -ge "$1" ] || usage; }
+ARGC=$#
+case "$cmd" in
+@COMMANDS@
+  merge) need 1; call factory_merge "{\"seq\":$1,\"evidence\":\"$(esc "${2:-$(head_of_project)}")\"}" ;;
+  board) call factory_board '{}' ;;
+  *) usage ;;
+esac
+"##
+
+priv fn asking(dir: str, names: Vec<str>) -> central_options.Quickstart {
+    central_options.Quickstart { dir: dir.clone(), harnesses: names.clone(), project: .None, bind: "127.0.0.1", port: 7474, no_serve: true, tour: false }
+}
+
+test "quickstart writes a factory roster the server accepts" {
+    provide { db.Sq, std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("quick")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let ready = prepare(asking(tmp.path(), ["claude-code", "codex"]))?
+        let who = roster.load(ready.roster)?
+        assert who.factory is .Some(_)
+        assert who.workers.len() == 4
+        assert [harness.clone() for (harness, _) in crew_of(who)?.agents] == ["claude-code", "codex"]
+        assert ready.guide.contains("/watch#token=")
+        for name in ["roster.toml", "GUIDE.md", "connect/codex.md", "connect/claude-code.md", "ci", "human"] {
+            let found = std.sys.Fs.stat("${tmp.path()}/$name")?
+            assert (found.mode.to_u32() & 0o077) == 0
+        }
+    }
+}
+
+test "the sample release is filed once, and the tokens outlive a second run" {
+    provide { db.Sq, std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("quick")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let first = prepare(asking(tmp.path(), ["claude-code", "codex"]))?
+        let before = std.sys.Fs.read_text(first.roster)?
+        let again = prepare(asking(tmp.path(), ["gemini"]))?
+        assert std.sys.Fs.read_text(again.roster)? == before
+        assert again.guide.contains("already set up")
+        let c = db.connect(again.db)?
+        assert tasks.get(c, 1)?.title == "Write fizzbuzz"
+        assert tasks.get(c, 2)?.project == identity.canonical("${tmp.path()}/playground")
+        assert (try tasks.get(c, 4)) is .Err(_)
+    }
+}
+
+test "one harness is warned that reviews will wait for the human" {
+    provide { db.Sq, std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("quick")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        assert prepare(asking(tmp.path(), ["claude-code"]))?.guide.contains("reviews will wait for you")
+    }
+}
+
+test "the human and ci are not agent harnesses" {
+    for name in ["human", "ci"] { assert (try harnesses([name.clone()])) is .Err(_) }
+    assert harnesses(["codex", "codex", "gemini"])? == ["codex", "gemini"]
+}

@@ -1,0 +1,208 @@
+/// Text in boxes on a terminal grid: styled lines, wrapping and lists.
+namespace paint
+
+/// A place on the screen, in cells.
+@derive(Copy, Eq, Show) pub struct Rect { pub x: u64, pub y: u64, pub w: u64, pub h: u64 }
+
+/// A run of text in one style; a line is several of them.
+pub struct Span { pub text: str, pub style: terminal.Style }
+
+pub fn span(said: str, style: terminal.Style) -> Span { Span { text: said.clone(), style } }
+
+pub fn plain(said: str) -> Span { span(said, terminal.default_style()) }
+
+pub fn ink(color: u8) -> terminal.Style { terminal.style_fg(terminal.ansi(color)) }
+
+pub fn tint(r: u8, g: u8, b: u8) -> terminal.Style { terminal.style_fg(terminal.rgb(r, g, b)) }
+
+pub fn bold(style: terminal.Style) -> terminal.Style { with(style, terminal.ATTR_BOLD) }
+
+pub fn with(style: terminal.Style, attr: terminal.Attr) -> terminal.Style {
+    terminal.style_full(style.fg, style.bg, terminal.attr_with(style.attr, attr))
+}
+
+/// What the row under the cursor wears on top of its own style.
+priv fn picked(style: terminal.Style) -> terminal.Style {
+    terminal.style_full(style.fg, terminal.palette(238), terminal.attr_with(style.attr, terminal.ATTR_BOLD))
+}
+
+/// The `i`th cut of a length divided into `of` equal parts, to the nearest cell.
+pub fn share(length: u64, i: u64, of: u64) -> u64 { (length * i * 2 + of) / (of * 2) }
+
+/// The part of `r` between two cuts, side by side.
+pub fn slice_across(r: Rect, from: u64, to: u64) -> Rect { Rect { x: r.x + from, y: r.y, w: to - from, h: r.h } }
+
+/// Everything below the first `rows` rows.
+pub fn below(r: Rect, rows: u64) -> Rect {
+    let cut = std.num.min(rows, r.h)
+    Rect { x: r.x, y: r.y + cut, w: r.w, h: r.h - cut }
+}
+
+/// A box in the middle of `r`, as big as asked if there is room.
+pub fn centered(r: Rect, width: u64, height: u64) -> Rect {
+    let w = std.num.min(width, r.w)
+    let h = std.num.min(height, r.h)
+    Rect { x: r.x + (r.w - w) / 2, y: r.y + (r.h - h) / 2, w, h }
+}
+
+/// One cluster of a line that is being laid out.
+@derive(Copy) priv struct Bit { of: u64, from: u64, to: u64, width: u64, blank: bool }
+
+/// A line's clusters. Control characters are left out, so that nothing an
+/// agent wrote can reach the terminal as a command.
+priv fn bits(line: Vec<Span>) -> Vec<Bit> {
+    let out: Vec<Bit> = []
+    for of in 0..line.len() {
+        let s = line[of].text
+        let at: u64 = 0
+        while at < s.len() {
+            let end = std.text.cluster_at(s, at).end
+            if end <= at { break }
+            let blank = true
+            let control = false
+            for c in s[at..end].chars() {
+                let n = c.to_u64()
+                if n < 32 || (n >= 127 && n < 160) { control = true }
+                if n != 0x200b && (n == 0xa0 || !std.text.is_whitespace(c)) { blank = false }
+            }
+            if !control {
+                out.push(Bit { of, from: at, to: end, width: ui.tokens.str_width_range_with(s, at, end, .Unicode, 0), blank })
+            }
+            at = end
+        }
+    }
+    out
+}
+
+priv fn draw(mut g: terminal.Grid, r: Rect, row: u64, line: Vec<Span>, items: Vec<Bit>, chosen: bool) {
+    let x = r.x
+    let right = r.x + r.w
+    for b in items {
+        if x + b.width > right { break }
+        let part = line[b.of]
+        x = terminal.put_str_range(mut g, x, r.y + row, right - x, part.text, b.from, b.to, if chosen { picked(part.style) } else { part.style })
+    }
+}
+
+/// One line at the top of `r`, cut off at its right edge.
+pub fn line(mut g: terminal.Grid, r: Rect, said: Vec<Span>) {
+    if r.h > 0 { draw(mut g, r, 0, said, bits(said), false) }
+}
+
+/// Break a line into rows no wider than `width`, between words where there
+/// are any. A row's indentation is kept, and the blanks at a break are not.
+priv fn wrap(line: Vec<Span>, width: u64) -> Vec<Vec<Bit>> {
+    let rows: Vec<Vec<Bit>> = []
+    let row: Vec<Bit> = []
+    let word: Vec<Bit> = []
+    let blanks: Vec<Bit> = []
+    let row_width: u64 = 0
+    let word_width: u64 = 0
+    let blank_width: u64 = 0
+    let after_word = false
+    for b in bits(line) {
+        if b.width > width { continue }
+        if (after_word && b.blank) || (row.is_empty() && word_width + blank_width + b.width > width) {
+            for held in blanks { row.push(held) }
+            for held in word { row.push(held) }
+            row_width += blank_width + word_width
+            blanks = []
+            word = []
+            blank_width = 0
+            word_width = 0
+        }
+        if row_width >= width || (b.width > 0 && row_width + blank_width + word_width >= width) {
+            let left = if width > row_width { width - row_width } else { 0 }
+            rows.push(row)
+            row = []
+            row_width = 0
+            let dropped: u64 = 0
+            while dropped < blanks.len() && blanks[dropped].width <= left {
+                left -= blanks[dropped].width
+                blank_width -= blanks[dropped].width
+                dropped += 1
+            }
+            if dropped > 0 { blanks = blanks.slice(dropped, blanks.len()) }
+            if b.blank && blanks.is_empty() { continue }
+        }
+        if b.blank {
+            blank_width += b.width
+            blanks.push(b)
+        } else {
+            word_width += b.width
+            word.push(b)
+        }
+        after_word = !b.blank
+    }
+    for held in blanks { row.push(held) }
+    for held in word { row.push(held) }
+    if !row.is_empty() || rows.is_empty() { rows.push(row) }
+    rows
+}
+
+/// How many rows lines take up once they are wrapped.
+pub fn rows_of(lines: Vec<Vec<Span>>, width: u64) -> u64 {
+    let rows: u64 = 0
+    for said in lines { rows += wrap(said, width).len() }
+    rows
+}
+
+/// Lines from the top of `r`, wrapped to it; what does not fit is not drawn.
+pub fn text(mut g: terminal.Grid, r: Rect, lines: Vec<Vec<Span>>) {
+    if r.w == 0 { return }
+    let row: u64 = 0
+    for said in lines {
+        for items in wrap(said, r.w) {
+            if row >= r.h { return }
+            draw(mut g, r, row, said, items, false)
+            row += 1
+        }
+    }
+}
+
+/// A border with a title in its top edge; returns what is inside it.
+pub fn frame(mut g: terminal.Grid, r: Rect, title: Vec<Span>, style: terminal.Style) -> Rect {
+    terminal.draw_box(mut g, terminal.rect(r.x, r.y, r.w, r.h), .Single, style)
+    if r.w < 2 || r.h < 2 { return Rect { x: r.x, y: r.y, w: 0, h: 0 } }
+    // A title is as heavy as the border it interrupts.
+    let heavy: Vec<Span> = []
+    for part in title { heavy.push(Span { text: part.text.clone(), style: with(part.style, style.attr) }) }
+    line(mut g, Rect { x: r.x + 1, y: r.y, w: r.w - 2, h: 1 }, heavy)
+    Rect { x: r.x + 1, y: r.y + 1, w: r.w - 2, h: r.h - 2 }
+}
+
+/// Blank `r`, so that a box can lie over what was there.
+pub fn wipe(mut g: terminal.Grid, r: Rect) {
+    terminal.clear_rect(mut g, terminal.rect(r.x, r.y, r.w, r.h), terminal.default_style())
+}
+
+/// Items of a few lines each. Only whole items are drawn, starting far enough
+/// down the list for the chosen one to be among them.
+pub fn list(mut g: terminal.Grid, r: Rect, items: Vec<Vec<Vec<Span>>>, chosen: Option<u64>) {
+    if r.w == 0 || r.h == 0 || items.is_empty() { return }
+    let first: u64 = 0
+    let last: u64 = 0
+    let height: u64 = 0
+    while last < items.len() && height + items[last].len() <= r.h {
+        height += items[last].len()
+        last += 1
+    }
+    let show = std.num.min(chosen ?? 0, items.len() - 1)
+    while show >= last {
+        height += items[last].len()
+        last += 1
+        while height > r.h {
+            height -= items[first].len()
+            first += 1
+        }
+    }
+    let row: u64 = 0
+    for i in first..last {
+        let mine = chosen is .Some(at) && std.num.min(at, items.len() - 1) == i
+        for said in items[i] {
+            if mine { terminal.clear_rect(mut g, terminal.rect(r.x, r.y + row, r.w, 1), picked(terminal.default_style())) }
+            draw(mut g, r, row, said, bits(said), mine)
+            row += 1
+        }
+    }
+}

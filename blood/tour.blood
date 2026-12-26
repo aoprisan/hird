@@ -1,0 +1,346 @@
+/// `hird-server quickstart --tour`: the sample release, one gate at a time.
+/// It plays the two agent harnesses, CI and the human for task #1 — build, a
+/// failing CI run, a rebuild, a review by the other harness, the merge — and
+/// stops after each step to say what happened and why. Every move is a real
+/// tool call on the server being toured, made with that member's own token,
+/// so each refusal on the way is the server's own.
+namespace tour
+
+pub struct Tour {
+    /// The `Host` the server is reached as.
+    pub host: str
+    pub crew: quickstart.Crew
+    /// The quickstart directory as the person named it, for the commands
+    /// the steps show.
+    pub dir: str
+    pub playground: str
+}
+
+@derive(Copy) priv enum Expect { Done, Refused }
+
+/// What a tool said, and whether it was a refusal.
+priv struct Said { text: str, is_refusal: bool }
+
+const BUGGY: str = r#"def fizzbuzz(n: int) -> str:
+    if n % 3 == 0:
+        return "Fizz"
+    if n % 5 == 0:
+        return "Buzz"
+    if n % 15 == 0:
+        return "FizzBuzz"
+    return str(n)
+
+
+if __name__ == "__main__":
+    for i in range(1, 101):
+        print(fizzbuzz(i))
+"#
+
+const FIXED: str = r#"def fizzbuzz(n: int) -> str:
+    if n % 15 == 0:
+        return "FizzBuzz"
+    if n % 3 == 0:
+        return "Fizz"
+    if n % 5 == 0:
+        return "Buzz"
+    return str(n)
+
+
+if __name__ == "__main__":
+    for i in range(1, 101):
+        print(fizzbuzz(i))
+"#
+
+const CI_OUTPUT: str = "fizzbuzz(15) returned 'Fizz', expected 'FizzBuzz'"
+
+const TOTAL: u64 = 8
+
+/// Whether the board is where the tour starts: #1 untouched and ready.
+pub fn Tour.can_start(t: Tour, at: std.sync.Shared<std.sync.Mutex<fleet.Fleet>>) -> bool needs { session.Live } fails { db.Refused } {
+    let said = t.call(at, t.crew.human, "factory_board", "{}")?
+    if said.is_refusal { return false }
+    let is_first = false
+    for card in cards(said.text)? {
+        if card.seq == 1 { is_first = card.stage == "ready" && card.attempts == 0 }
+    }
+    is_first && !(std.sys.Fs.exists("${t.playground}/fizzbuzz.py") ?? false)
+}
+
+/// Play the tour, stopping between steps when there is someone to press Enter.
+pub fn Tour.play(t: Tour, at: std.sync.Shared<std.sync.Mutex<fleet.Fleet>>, is_paused: bool) needs { session.Live, std.sys.Stdio } fails { db.Refused } {
+    if t.crew.agents.len() < 2 { fail db.Refused { msg: "the tour plays two agent harnesses: set up with two --harness" } }
+    let (builder, building) = t.crew.agents[0].clone()
+    let (reviewer, reviewing) = t.crew.agents[1].clone()
+    let d = t.dir.clone()
+    let ci = t.crew.ci.clone()
+
+    step(1, "The board", "The playground has a sample release of three tasks. #2 and #3 wait on #1, and in a factory a dependency clears only when the work is merged, not merely done.\n\nThe crew: $builder and $reviewer are agent harnesses, each allowed to build and to review. ci reports test runs and records merges. You are the human. Here the tour plays all four, with each one's own token, so every answer below comes from the server.")
+    t.board(at)?
+    pause(is_paused)?
+
+    step(2, "A builder asks for work", "An agent told to \"work the hird queue\" calls task_next. It gets the first task it may build, and the claim is atomic: no other agent can take #1 now. $reviewer asks for #2 and is refused, because #1 is not merged yet.")
+    said(claim_of(t.act(at, builder, building, "task_next", "{}", .Done)?))
+    let _ = t.act(at, reviewer, reviewing, "task_claim", r#"{"seq":2}"#, .Refused)?
+    pause(is_paused)?
+
+    step(3, "It builds, and the factory files the review", "$builder writes fizzbuzz.py into the playground, commits it, and completes #1. Done is not approved: the factory files a review task, and $builder, which built the work, may not take it.")
+    let first = t.commit("fizzbuzz.py", BUGGY, builder, "Write fizzbuzz")
+    said("wrote $d/playground/fizzbuzz.py${as_commit(first)}")
+    let review = filed(t.act(at, builder, building, "task_complete", completing(1, "fizzbuzz.py committed${as_commit(first)}."), .Done)?)
+    said("#1 is built; review #$review is filed")
+    let _ = t.act(at, builder, building, "task_claim", "{\"seq\":$review}", .Refused)?
+    t.board(at)?
+    pause(is_paused)?
+
+    step(4, "CI fails it", "CI is a role with a token. Here it is you, with the ci script: run the tests, then report. Multiples of 15 print Fizz, so this run fails. A failure is an attempt: the work goes back to ready, the review is withdrawn, and the output is kept for the next builder. After three failed attempts the factory stops retrying and asks you.")
+    you("$d/ci fail 1 \"$CI_OUTPUT\"")
+    let _ = t.act(at, "ci", ci, "factory_gate", "{\"seq\":1,\"outcome\":\"fail\",\"output\":${reply.quote(CI_OUTPUT)}}", .Done)?
+    said("#1 is back at ready, attempt 1 recorded")
+    t.board(at)?
+    pause(is_paused)?
+
+    step(5, "Work that comes back carries its reason", "$builder claims #1 again and is handed every earlier attempt: who rejected it and what they said. It fixes the order of the checks, commits, and completes. The factory files a new review.")
+    for attempt in attempts_of(t.act(at, builder, building, "task_claim", r#"{"seq":1}"#, .Done)?)? { said(attempt) }
+    let sha = t.commit("fizzbuzz.py", FIXED, builder, "fizzbuzz: check 15 first")
+    let again = filed(t.act(at, builder, building, "task_complete", completing(1, "Multiples of 15 are checked first${as_commit(sha)}."), .Done)?)
+    said("#1 is built again; review #$again is filed")
+    pause(is_paused)?
+
+    step(6, "Another harness reviews it", "$reviewer held none of this work, so the review is its to take. Asking for work gets it the review; #2 and #3 are still waiting. It upholds the work, and #1 is approved. A reviewer that finds a problem rejects instead, and that counts as an attempt, like a failed CI run.")
+    said(claim_of(t.act(at, reviewer, reviewing, "task_next", "{}", .Done)?))
+    let _ = t.act(at, reviewer, reviewing, "task_complete", "{\"seq\":$again,\"verdict\":\"upheld\",\"result\":\"15 is checked before 3 and 5; the output is right.\"}", .Done)?
+    said("#1 is approved")
+    t.board(at)?
+    pause(is_paused)?
+
+    step(7, "Approved is not merged", "Only ci or the human merges, and only once CI's last word on the work is a pass. $builder may not merge. ci may not merge yet either, because its last run failed. So you run the tests, report the pass, and merge. The merge names its evidence: the commit.")
+    let merging = "{\"seq\":1,\"evidence\":${reply.quote(sha ?? "tour")}}"
+    let _ = t.act(at, builder, building, "factory_merge", merging, .Refused)?
+    let _ = t.act(at, "ci", ci, "factory_merge", merging, .Refused)?
+    you("$d/ci pass 1")
+    let _ = t.act(at, "ci", ci, "factory_gate", r#"{"seq":1,"outcome":"pass"}"#, .Done)?
+    said("CI's last word on #1 is now a pass")
+    you("$d/ci merge 1")
+    let _ = t.act(at, "ci", ci, "factory_merge", merging, .Done)?
+    said("#1 is merged, so #2 and #3 are free")
+    t.board(at)?
+    pause(is_paused)?
+
+    step(8, "Your turn", t.handover())
+    hird.say("\nWatch the floor in a browser: http://${t.host}/watch#token=${t.crew.human}\n\n")
+}
+
+/// What is left for the person and their own agents.
+priv fn Tour.handover(t: Tour) -> str {
+    let d = t.dir.clone()
+    let out = "#2 (Test fizzbuzz) and #3 (Document fizzbuzz) are ready, and they are for your own agents. Leave this running, and in another terminal:\n\n1. Connect each agent. Its snippet is in $d/connect/ (GUIDE.md has them all).\n"
+    for (harness, token) in t.crew.agents {
+        if harness != "claude-code" { continue }
+        out.push("   For claude-code:\n\n       cd $d/playground\n       claude mcp add --transport http hird http://${t.host}/mcp \\\n           --header \"Authorization: Bearer $token\"\n\n")
+        break
+    }
+    out.push("2. Start each agent in $d/playground and tell it: work the hird queue.\n\n")
+    out.push("3. Be CI as the work comes in:\n\n       $d/ci pass <seq>          # or: $d/ci fail <seq> \"why\"\n       $d/ci merge <seq>\n\n")
+    out.push("4. Decide what agents may not:\n\n       $d/human board\n       $d/human approve <seq>\n       $d/human answer <seq> \"...\"   # when work is escalated to you\n")
+    out
+}
+
+/// One tool call that belongs to no session, as a request to the server.
+priv fn Tour.call(t: Tour, at: std.sync.Shared<std.sync.Mutex<fleet.Fleet>>, token: str, tool: str, args: str) -> Said needs { session.Live } fails { db.Refused } {
+    let meta = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"hird-tour","version":"0.3.1"},"io.modelcontextprotocol/clientCapabilities":{}}"#
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args,$meta}}"
+    let ask = streamable.Ask {
+        method: "POST", path: "/mcp", body: std.bytes.of_str(body)
+        headers: [
+            ("host", t.host.clone()), ("authorization", "Bearer $token"), ("content-type", "application/json")
+            ("accept", "application/json, text/event-stream"), ("mcp-protocol-version", "2026-07-28")
+            ("mcp-method", "tools/call"), ("mcp-name", tool.clone())
+        ]
+    }
+    let answer = std.sync.Shared.with_mutex(at) { mut f => f.answer(ask) }
+    let message = answer.body.clone()
+    for line in answer.body.lines() {
+        if line.starts_with("data:") && !line[5..].trim().is_empty() {
+            message = line[5..].trim().clone()
+            break
+        }
+    }
+    try {
+        let result = std.json.Cursor.new(std.bytes.of_str(message)).field("result")?
+        Said { text: result.field("content")?.index(0)?.field("text")?.as_str()?, is_refusal: result.bool_or("isError", false)? }
+    } catch { std.json.Bad { .. } => { fail db.Refused { msg: "$tool: not a tool result: $message" } } }
+}
+
+/// Make a move as `who`, show it, and check it went as the tour expects.
+priv fn Tour.act(t: Tour, at: std.sync.Shared<std.sync.Mutex<fleet.Fleet>>, who: str, token: str, tool: str, args: str, expect: Expect) -> str needs { session.Live, std.sys.Stdio } fails { db.Refused } {
+    hird.say("\n  ${text.pad(who, 12)} $tool ${if args == "{}" { "" } else { args }}\n")
+    let got = t.call(at, token, tool, args)?
+    match expect {
+        .Done => { if got.is_refusal { fail db.Refused { msg: "the tour expected $who's $tool to go through, and it was refused: ${got.text}" } } }
+        .Refused => {
+            if !got.is_refusal { fail db.Refused { msg: "the tour expected $who's $tool to be refused, and it was not: ${got.text}" } }
+            hird.say(wrapped("refused: ", got.text))
+        }
+    }
+    got.text
+}
+
+priv fn Tour.board(t: Tour, at: std.sync.Shared<std.sync.Mutex<fleet.Fleet>>) needs { session.Live, std.sys.Stdio } fails { db.Refused } {
+    let board = t.call(at, t.crew.human, "factory_board", "{}")?
+    if board.is_refusal { fail db.Refused { msg: "factory_board: ${board.text}" } }
+    let out = "\n"
+    for card in cards(board.text)? {
+        out.push("  board  #${card.seq}  ${text.pad(card.stage, 10)}  ${card.title}")
+        if card.attempts > 0 { out.push("  · attempts ${card.attempts}") }
+        if !card.waits.is_empty() { out.push("  · waits on ${std.text.join(["#$seq" for seq in card.waits], ", ")}") }
+        out.push("\n")
+    }
+    hird.say(out)
+}
+
+/// A task as the board shows it.
+priv struct Card { seq: i64, stage: str, title: str, attempts: i64, waits: Vec<i64> = [] }
+
+priv fn cards(board: str) -> Vec<Card> fails { db.Refused } {
+    let out: Vec<Card> = []
+    try {
+        let rows = std.json.Cursor.new(std.bytes.of_str(board)).field("tasks")?
+        while rows.next_elem()? is .Some(row) {
+            let card = Card { seq: row.i64_or("seq", 0)?, stage: row.str_or("stage", "?")?, title: row.str_or("title", "")?, attempts: row.i64_or("attempts", 0)? }
+            if row.opt_field("waiting_on")? is .Some(found) {
+                let waits = found
+                while waits.next_elem()? is .Some(seq) { card.waits.push(seq.as_i64()?) }
+            }
+            out.push(card)
+        }
+    } catch { std.json.Bad { .. } => { fail db.Refused { msg: "factory_board: not a board: $board" } } }
+    out
+}
+
+/// "claimed #n: title", from a claim answered either way: `task_claim`'s
+/// flat answer, or `task_next`'s, which holds the task under `claimed`.
+priv fn claim_of(answer: str) -> str {
+    try {
+        let top = std.json.Cursor.new(std.bytes.of_str(answer))
+        let held = top.get_field("claimed")? ?? top
+        let task = if held.kind()? == .Object { held } else { top }
+        let seq = if task.opt_field("claimed")? is .Some(n) { n.as_i64()? } else { task.i64_or("seq", 0)? }
+        "claimed #$seq: ${task.str_or("title", "")?}"
+    } catch { std.json.Bad { .. } => "claimed #0: " }
+}
+
+priv fn filed(answer: str) -> i64 {
+    std.json.Cursor.new(std.bytes.of_str(answer)).i64_or("review_filed", 0) ?? 0
+}
+
+priv fn attempts_of(answer: str) -> Vec<str> fails { db.Refused } {
+    let out: Vec<str> = []
+    try {
+        if std.json.Cursor.new(std.bytes.of_str(answer)).opt_field("attempts")? is .Some(found) {
+            let rows = found
+            while rows.next_elem()? is .Some(row) {
+                out.push("handed attempt ${row.i64_or("n", 0)?} by ${row.str_or("source", "?")?}: ${row.str_or("output", "")?}")
+            }
+        }
+    } catch { std.json.Bad { .. } => { fail db.Refused { msg: "task_claim: not a claim: $answer" } } }
+    out
+}
+
+priv fn completing(seq: i64, result: str) -> str { "{\"seq\":$seq,\"result\":${reply.quote(result)}}" }
+
+/// " as <sha>", or nothing without one.
+priv fn as_commit(sha: Option<str>) -> str { if sha is .Some(s) { " as $s" } else { "" } }
+
+/// Write a file into the playground and commit it as `who`: the commit's
+/// short SHA, if git is there to make one.
+priv fn Tour.commit(t: Tour, name: str, words: str, who: str, message: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if (try quickstart.publish("${t.playground}/$name", words)) is .Err(_) { return .None }
+    if quickstart.git(t.playground, ["add", name.clone()]) is .None { return .None }
+    let made = quickstart.git(t.playground, ["-c", "user.name=$who (hird tour)", "-c", "user.email=$who@hird.invalid", "commit", "--quiet", "-m", message.clone()])
+    if made is .None { return .None }
+    quickstart.git(t.playground, ["rev-parse", "--short", "HEAD"])
+}
+
+priv fn step(n: u64, title: str, words: str) needs { std.sys.Stdio } {
+    let rule = std.text.repeat("─", 72)
+    let out = "\n$rule\n Step $n of $TOTAL · $title\n$rule\n\n"
+    let is_later = false
+    for paragraph in words.split("\n\n") {
+        if is_later { out.push("\n") }
+        is_later = true
+        let first = if paragraph.is_empty() { 0u8 } else { std.bytes.of_str(paragraph)[0] }
+        if first == ' ' || first >= '0' && first <= '9' {
+            // A list or a command: keep its lines as written, indented.
+            for line in paragraph.lines() { out.push("  $line\n") }
+        } else {
+            out.push(wrapped("", paragraph))
+        }
+    }
+    hird.say(out)
+}
+
+priv fn said(words: str) needs { std.sys.Stdio } { hird.say(wrapped("→ ", words)) }
+
+priv fn you(command: str) needs { std.sys.Stdio } { hird.say("\n  (by hand, this is: $command)\n") }
+
+priv fn pause(is_paused: bool) needs { std.sys.Stdio } fails { db.Refused } {
+    if !is_paused || !std.sys.Stdio.is_tty(0) { return }
+    hird.say("\n  Press Enter for the next step, or open the floor to watch the cards move… ")
+    let line = std.bytes.Bytes.new()
+    // A byte at a time, so an Enter typed early is kept for the next step.
+    loop {
+        let had = line.len()
+        let got = std.sys.Stdio.read_in_max(mut line, 1) catch {
+            std.sys.IoError { kind, .. } => { fail db.Refused { msg: roster.reason(kind) } }
+        }
+        if got == 0 || line.view_of()[had] == '\n' { return }
+    }
+}
+
+/// `words` wrapped at 76 columns, indented under `lead`.
+priv fn wrapped(lead: str, words: str) -> str {
+    let indent = std.text.repeat(" ", 2 + lead.char_count())
+    let out: str = ""
+    let line = "  $lead"
+    let is_empty = true
+    for word in std.text.split_whitespace(words) {
+        if !is_empty && line.char_count() + 1 + word.char_count() > 76 {
+            out.push("$line\n")
+            line = indent.clone()
+            is_empty = true
+        }
+        if !is_empty { line.push(" ") }
+        line.push(word)
+        is_empty = false
+    }
+    "$out$line\n"
+}
+
+test "wrapped text stays within the width" {
+    let lines = wrapped("→ ", std.text.repeat("word ", 60)).lines()
+    assert lines.len() > 1
+    for line in lines { assert line.char_count() <= 76 }
+}
+
+test "the tour takes the first task through every gate, once" {
+    provide { db.Sq, std.sys.Host } { provide { std.sys.Stdio.Capture } {
+        let tmp = std.test.TempDir.with_prefix("tour")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let ready = quickstart.prepare(central_options.Quickstart {
+            dir: tmp.path().clone(), harnesses: ["claude-code", "codex"], project: .None, bind: "127.0.0.1", port: 7474, no_serve: false, tour: true
+        })?
+        let settings = config.Config {}
+        settings.witness = false
+        let crew = std.sync.Shared.new_mutex(fleet.assemble(roster.load(ready.roster)?, db.connect(ready.db)?, ready.db, settings)?)
+        defer std.sync.Shared.release_mutex(move crew)
+        let t = Tour { host: "127.0.0.1:7474", crew: ready.crew, dir: tmp.path().clone(), playground: ready.playground ?? "" }
+        assert t.can_start(crew)?
+        t.play(crew, false)?
+        let shown = std.sys.Stdio.Capture.stdout_text()?
+        for n in 1..=8 { assert shown.contains("Step $n of 8") }
+        assert shown.contains("refused:") && shown.contains("handed attempt 1 by CI")
+        assert [card.stage.clone() for card in cards(t.call(crew, t.crew.human, "factory_board", "{}")?.text)?] == ["merged", "ready", "ready"]
+        assert std.sys.Fs.read_text("${t.playground}/fizzbuzz.py")? == FIXED
+        assert !t.can_start(crew)?
+    } }
+}

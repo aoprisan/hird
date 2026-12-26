@@ -83,6 +83,13 @@ pub fn list(c: db.Conn, project: Option<str>, status: Option<str>) -> Vec<model.
     out
 }
 
+/// Every task's number by its id.
+pub fn numbers_by_id(c: db.Conn) -> std.Map<str, i64> needs { db.Sq } fails { db.Refused } {
+    let out: std.Map<str, i64> = std.Map.new()
+    for row in db.rows(c, "SELECT id, seq FROM tasks", [])? { out.insert(row.text(0), row.int(1)) }
+    out
+}
+
 /// Insert a task. The caller holds the transaction.
 pub fn create(c: db.Conn, project: str, title: str, body: str, priority: i64, actor: str) -> model.Task needs { db.Store } fails { db.Refused } {
     let name = title.trim()
@@ -203,6 +210,7 @@ pub struct Terms {
     pub holds: bool
     pub refuse: bool
     pub avoid_conflicts: bool
+    pub gate: Option<factory_gate.Gate>
 }
 
 pub struct Claim {
@@ -245,6 +253,9 @@ priv fn take(c: db.Conn, seq: i64, by: Terms, paths: Vec<str>, refuse: bool) -> 
         let has = if by.capabilities.is_empty() { "none" } else { std.text.join(by.capabilities, ", ") }
         fail db.Refused { msg: "task $seq requires ${std.text.join(missing, ", ")}, but this session advertises $has; start a capable harness or update HIRD_CAPABILITIES" }
     }
+    if by.gate is .Some(gate) && gate.bars_claim(c, get(c, seq)?, by.actor)? is .Some(why) {
+        fail db.Refused { msg: "task $seq: $why" }
+    }
     let now = text.now()
     let expires = text.minutes_from_now(by.lease_minutes)
     let changed = db.exec(c, r#"UPDATE tasks
@@ -285,6 +296,8 @@ pub struct Deferred { pub seq: i64, pub conflicts: Vec<model.Conflict> }
 pub struct Recused { pub seq: i64, pub recusal: model.Recusal }
 pub struct Incompatible { pub seq: i64, pub missing: Vec<str> }
 @derive(Copy) pub struct Held { pub seq: i64, pub review: i64 }
+/// A task the factory keeps this connection off, and why.
+pub struct Gated { pub seq: i64, pub why: str }
 pub struct Awaiting { pub seq: i64, pub question: model.Question }
 
 /// The best task to work, and why each better one was passed over.
@@ -293,6 +306,7 @@ pub struct Dispatch {
     pub deferred: Vec<Deferred>
     pub blocked: Vec<i64>
     pub recused: Vec<Recused>
+    pub gated: Vec<Gated>
     pub incompatible: Vec<Incompatible>
     pub held: Vec<Held>
     pub recess: Option<model.Recess>
@@ -306,7 +320,7 @@ pub fn claim_next(c: db.Conn, by: Terms, project: Option<str>) -> Dispatch needs
 }
 
 priv fn pick(c: db.Conn, by: Terms, project: Option<str>) -> Dispatch needs { db.Store } fails { db.Refused } {
-    let out = Dispatch { claim: .None, deferred: [], blocked: [], recused: [], incompatible: [], held: [], recess: .None, in_recess: [], awaiting: [] }
+    let out = Dispatch { claim: .None, deferred: [], blocked: [], recused: [], gated: [], incompatible: [], held: [], recess: .None, in_recess: [], awaiting: [] }
     if project is .Some(only) {
         out.recess = recess.current(c, only)?
         if out.recess is .Some(_) { return out }
@@ -342,6 +356,10 @@ priv fn pick(c: db.Conn, by: Terms, project: Option<str>) -> Dispatch needs { db
         let missing = tokens.missing(labels.requirements(c, id)?, by.capabilities)
         if !missing.is_empty() {
             out.incompatible.push(Incompatible { seq, missing })
+            continue
+        }
+        if by.gate is .Some(gate) && gate.bars_claim(c, get(c, seq)?, by.actor)? is .Some(why) {
+            out.gated.push(Gated { seq, why: why.clone() })
             continue
         }
         if by.avoid_conflicts {
@@ -404,35 +422,39 @@ pub struct Finished {
     pub verdicts: Vec<verdicts.Delivered>
 }
 
-/// Finish a held task with what was done.
-pub fn complete(c: db.Conn, seq: i64, actor: str, result: str, verdict: Option<str>, exhibit: str, escalate_after: i64) -> Finished needs { db.Store } fails { db.Refused } {
+/// Finish a held task with what was done. A gate decides who may, has every
+/// finish reviewed, and says how many rejections it takes to ask a human.
+pub fn complete(c: db.Conn, seq: i64, actor: str, result: str, verdict: Option<str>, exhibit: str, escalate_after: i64, gate: Option<factory_gate.Gate>) -> Finished needs { db.Store } fails { db.Refused } {
     let said = result.trim()
     if said.is_empty() { fail db.Refused { msg: "result must not be empty; summarise what you did" } }
     let _ = sweep_leases(c)?
     db.tx(c) {
-        let held = close(c, seq, actor, "done", "completed", said)?
-        let delivered = verdicts.deliver(c, held, verdict, actor, said, escalate_after)?
-        let review = recusals.file_review(c, held, actor, said, exhibit)?
+        let held = close(c, seq, actor, "done", "completed", said, gate)?
+        let limit = if gate is .Some(g) { g.policy.max_attempts } else { escalate_after }
+        let delivered = verdicts.deliver(c, held, verdict, actor, said, limit, "sent_back")?
+        let review = recusals.file_review(c, held, actor, said, exhibit, gate is .Some(_))?
         Finished { task: get(c, seq)?, review, verdicts: delivered }
     }?
 }
 
 /// Finish a held task by saying why it could not be done.
-pub fn give_up(c: db.Conn, seq: i64, actor: str, reason: str) -> Finished needs { db.Store } fails { db.Refused } {
+pub fn give_up(c: db.Conn, seq: i64, actor: str, reason: str, gate: Option<factory_gate.Gate>) -> Finished needs { db.Store } fails { db.Refused } {
     let said = reason.trim()
     if said.is_empty() { fail db.Refused { msg: "reason must not be empty; say why the task failed" } }
     let _ = sweep_leases(c)?
     db.tx(c) {
-        let held = close(c, seq, actor, "failed", "failed", said)?
+        let held = close(c, seq, actor, "failed", "failed", said, gate)?
         attempts.record(c, held.id, actor, "failed", "holder", actor, said, 0)?
         Finished { task: get(c, seq)?, review: .None, verdicts: [] }
     }?
 }
 
 /// Move a held task to its end, answering with the task as it was.
-priv fn close(c: db.Conn, seq: i64, actor: str, status: str, kind: str, said: str) -> model.Task needs { db.Store } fails { db.Refused } {
+priv fn close(c: db.Conn, seq: i64, actor: str, status: str, kind: str, said: str, gate: Option<factory_gate.Gate>) -> model.Task needs { db.Store } fails { db.Refused } {
     let now = text.now()
     let held = require_holder(c, seq, actor)?
+    let doing = if status == "done" { "completing" } else { "failing" }
+    if gate is .Some(g) && g.bars_finish(c, held, doing)? is .Some(why) { fail db.Refused { msg: "task $seq: $why" } }
     let _ = db.exec(c, r#"UPDATE tasks
              SET status = ?1, claimed_by = NULL, lease_expires_at = NULL,
                  result = ?2, updated_at = ?3
@@ -442,4 +464,57 @@ priv fn close(c: db.Conn, seq: i64, actor: str, status: str, kind: str, said: st
         detail: said.clone(), from: held.status.clone(), to: status.clone()
     })?
     held
+}
+
+/// What stands between an open task and an agent: unfinished dependencies,
+/// then overlaps with live work.
+pub struct Readiness {
+    pub blockers: Vec<model.Blocker>
+    pub conflicts: Vec<model.Conflict>
+}
+
+pub fn readiness(c: db.Conn, seq: i64, holds: bool) -> Readiness needs { db.Store } fails { db.Refused } {
+    let _ = sweep_leases(c)?
+    let id = get(c, seq)?.id.clone()
+    Readiness { blockers: deps.unmet(c, id, holds)?, conflicts: scopes.conflicts(c, id, scopes.patterns(c, id)?)? }
+}
+
+/// Mark a task for review by another harness when it is finished.
+pub fn mark_for_review(c: db.Conn, seq: i64, actor: str) needs { db.Store } fails { db.Refused } {
+    let id = get(c, seq)?.id.clone()
+    if db.exec(c, "UPDATE tasks SET review = 1 WHERE id = ?1 AND review <> 1", [db.t(id)])? > 0 {
+        audit.event(c, id, text.now(), actor, "reviewed", "marked for review by another harness")?
+    }
+}
+
+/// Abandon a task that is not finished yet.
+pub fn cancel(c: db.Conn, seq: i64, actor: str, reason: str) -> model.Task needs { db.Store } fails { db.Refused } {
+    by_hand(c, seq, actor, reason, true)?
+}
+
+/// Put a finished task back in the pool, without its result.
+pub fn reopen(c: db.Conn, seq: i64, actor: str, reason: str) -> model.Task needs { db.Store } fails { db.Refused } {
+    by_hand(c, seq, actor, reason, false)?
+}
+
+priv fn by_hand(c: db.Conn, seq: i64, actor: str, reason: str, cancelling: bool) -> model.Task needs { db.Store } fails { db.Refused } {
+    let _ = sweep_leases(c)?
+    let now = text.now()
+    db.tx(c) {
+        let was = get(c, seq)?
+        if model.is_terminal(was.status) == cancelling {
+            fail db.Refused { msg: "cannot ${if cancelling { "cancel" } else { "reopen" }} task $seq: it is ${was.status}" }
+        }
+        let next = if cancelling { "cancelled" } else { "open" }
+        let result = if cancelling { "result" } else { "NULL" }
+        let _ = db.exec(c, "UPDATE tasks SET status = ?1, claimed_by = NULL, lease_expires_at = NULL, result = $result, updated_at = ?2 WHERE id = ?3",
+            [db.t(next), db.t(now), db.t(was.id)])?
+        let said = reason.trim()
+        audit.append(c, audit.Entry {
+            task_id: was.id.clone(), at: now.clone(), actor: actor.clone(), kind: if cancelling { "cancelled" } else { "reopened" }
+            detail: if said.is_empty() { "${was.status} -> $next by $actor" } else { said }
+            from: was.status.clone(), to: next.clone()
+        })?
+        get(c, seq)?
+    }?
 }

@@ -1,0 +1,81 @@
+/// The four tools a factory adds to the core ones, on the server that has a
+/// roster to say who may call them.
+namespace factory_tools
+
+pub fn owns(name: str) -> bool {
+    name == "factory_board" || name == "factory_decide" || name == "factory_gate" || name == "factory_merge"
+}
+
+/// What a connection in the factory is told on top of the core instructions.
+pub fn about(gate: factory_gate.Gate) -> str {
+    "This queue runs a factory. You hold ${gate.roles.describe()}. Work moves ready → claimed → built → in_review → approved → merged; nobody reviews work they or their harness ever held. factory_board shows every task's stage."
+}
+
+pub fn answer(mut s: session.Session, gate: factory_gate.Gate, call: mcp.Tool.Call) -> mcp.Tool.Result needs { session.Live } fails { db.Refused, std.json.Bad } {
+    let by = factory.Hand { actor: s.agent.actor(), gate }
+    let said = match call.name {
+        "factory_gate" => report(mut s, by, call.decode<GateArgs>()?)?
+        "factory_merge" => merge(mut s, by, call.decode<MergeArgs>()?)?
+        "factory_decide" => decide(mut s, by, call.decode<DecideArgs>()?)?
+        _ => board(mut s, by, call.decode<BoardArgs>()?)?
+    }
+    mcp.Tool.Result.text(move said)
+}
+
+@derive(std.Json) priv struct GateArgs {
+    seq: i64
+    outcome: str
+    output: Option<str> = .None
+    evidence: Option<str> = .None
+}
+
+priv fn report(mut s: session.Session, by: factory.Hand, a: GateArgs) -> str needs { session.Live } fails { db.Refused } {
+    let outcome = a.outcome.trim()
+    if outcome != "pass" && outcome != "fail" { fail db.Refused { msg: "outcome must be pass or fail, not ${text.quoted(outcome)}" } }
+    s.declare()
+    factory.report(s.c, a.seq, by, outcome == "pass", a.output ?? "", a.evidence ?? "")?.json()
+}
+
+@derive(std.Json) priv struct MergeArgs { seq: i64, evidence: str }
+
+priv fn merge(mut s: session.Session, by: factory.Hand, a: MergeArgs) -> str needs { session.Live } fails { db.Refused } {
+    s.declare()
+    let moved = factory.merge(s.c, a.seq, by, a.evidence)?
+    // Committed: what waited on this work and on nothing else can go now.
+    s.announce_unblocked_by(a.seq)
+    moved.json()
+}
+
+@derive(std.Json) priv struct DecideArgs { seq: i64, action: str, text: str }
+
+priv fn decide(mut s: session.Session, by: factory.Hand, a: DecideArgs) -> str needs { session.Live } fails { db.Refused } {
+    let what = factory.decision(a.action)?
+    s.declare()
+    factory.decide(s.c, a.seq, by, what, a.text)?.json()
+}
+
+@derive(std.Json) priv struct BoardArgs { stage: Option<str> = .None }
+
+priv fn board(mut s: session.Session, by: factory.Hand, a: BoardArgs) -> str needs { session.Live } fails { db.Refused } {
+    let want: Option<factory_stages.Stage> = match a.stage {
+        .Some(name) => .Some(factory_stages.parse(name)?)
+        .None => .None
+    }
+    s.declare()
+    let rows: Vec<str> = []
+    for row in factory.board(s.c, .Some(s.project.clone()))? {
+        if want is .Some(stage) && row.stage != stage { continue }
+        rows.push(row.json())
+    }
+    let o = reply.new()
+    o.put("roles", by.gate.roles.describe())
+    o.array("tasks", rows)
+    o.done()
+}
+
+test "the server adds exactly four tools and none collide with core" {
+    let names = [t.name.clone() for t in factory_catalog.tools()?]
+    assert names == ["factory_board", "factory_decide", "factory_gate", "factory_merge"]
+    for name in names { assert owns(name) }
+    for core in catalog.tools()? { assert !owns(core.name) }
+}

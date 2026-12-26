@@ -12,10 +12,45 @@ enum Side {
 /// The diff a review's brief carries, or nothing when there is none to show.
 pub fn brief(c: db.Conn, w: eyes.Witness, task: model.Task) -> str needs { eyes.Look, std.sys.Env, db.Store } fails { db.Refused } {
     let .Some(baseline) = sightings.baseline_of(c, task.id)? else { return "" }
+    let out = render(c, w, baseline, sightings.touched(c, task.id)?, model.is_active(task.status))
+    if out.trim().is_empty() { "" } else { clipped(out, BRIEF_MAX_BYTES, task.seq) }
+}
+
+/// One holding of a task: where it started and what moved. `round` picks an
+/// earlier one.
+pub struct Holding {
+    pub baseline: sightings.Baseline
+    pub changes: Vec<model.Observed>
+}
+
+pub fn holding(c: db.Conn, task: model.Task, round: Option<i64>) -> Holding needs { db.Sq } fails { db.Refused } {
+    let seq = task.seq
+    let .Some(n) = round else {
+        let .Some(baseline) = sightings.baseline_of(c, task.id)? else {
+            fail db.Refused { msg: "hird was not watching task $seq — no baseline was taken, so nothing was kept" }
+        }
+        return Holding { baseline: baseline.clone(), changes: sightings.touched(c, task.id)? }
+    }
+    let held = sightings.tenures(c, task.id)?
+    let .Some(baseline) = sightings.tenure_baseline(c, task.id, n)? else {
+        fail db.Refused { msg: if held.is_empty() {
+            "task $seq has no archived holdings — it has never changed hands under the witness"
+        } else {
+            "task $seq has no archived holding $n; it has ${held.len()} — `hird show $seq` lists them"
+        } }
+    }
+    let changes: Vec<model.Observed> = []
+    for tenure in held { if tenure.n == n { changes = tenure.changes.clone() } }
+    Holding { baseline: baseline.clone(), changes }
+}
+
+/// The changes as git would print them. A side that was not kept gets a line
+/// saying so, since leaving the file out would read as unchanged.
+pub fn render(c: db.Conn, w: eyes.Witness, baseline: sightings.Baseline, changes: Vec<model.Observed>, live: bool) -> str needs { eyes.Look, std.sys.Env, db.Store } {
     let out: str = ""
-    for seen in sightings.touched(c, task.id)? {
+    for seen in changes {
         let before = before_side(c, w, baseline, seen)
-        let after = after_side(c, w, seen, model.is_active(task.status))
+        let after = after_side(c, w, seen, live)
         let name = seen.describe()
         match (before, after) {
             (.Unkept(why), _) => out.push("$name — before-version $why; no diff to show\n")
@@ -26,7 +61,43 @@ pub fn brief(c: db.Conn, w: eyes.Witness, task: model.Task) -> str needs { eyes.
             }
         }
     }
-    if out.trim().is_empty() { "" } else { clipped(out, BRIEF_MAX_BYTES, task.seq) }
+    out
+}
+
+/// One file as a holding began, or as the witness last saw it there.
+pub fn salvage(c: db.Conn, w: eyes.Witness, seq: i64, path: str, from: Holding, at_claim: bool) -> Vec<u8> needs { std.sys.Process, db.Sq } fails { db.Refused } {
+    if at_claim {
+        let head = from.baseline.tree.head
+        let .Some(hash) = from.baseline.tree.entries.lookup(path) else {
+            let .Some(content) = w.content_at(head, path) else {
+                fail db.Refused { msg: "$path was clean when task $seq was claimed, and commit ${text.first_chars(head, 7)} does not have it either" }
+            }
+            return content.clone()
+        }
+        if hash.is_empty() { fail db.Refused { msg: "$path did not exist when task $seq was claimed" } }
+        if hash.starts_with("size:") { fail db.Refused { msg: "$path was too large for the witness to keep" } }
+        let .Some(content) = sightings.blob(c, hash)? else {
+            fail db.Refused { msg: "the version of $path at task $seq's claim is no longer kept" }
+        }
+        return content.clone()
+    }
+    let saw: Vec<str> = []
+    for seen in from.changes {
+        if seen.path != path { saw.push(seen.path.clone()); continue }
+        if seen.hash.is_empty() {
+            fail db.Refused { msg: "the witness last saw $path deleted under task $seq; --baseline has the version from before the claim" }
+        }
+        if seen.hash.starts_with("size:") { fail db.Refused { msg: "$path was too large for the witness to keep" } }
+        let .Some(content) = sightings.blob(c, seen.hash)? else {
+            fail db.Refused { msg: "the last version the witness saw of $path under task $seq is no longer kept" }
+        }
+        return content.clone()
+    }
+    fail db.Refused { msg: if saw.is_empty() {
+        "the witness saw nothing move under task $seq"
+    } else {
+        "the witness never saw $path move under task $seq; it saw: ${std.text.join(saw, ", ")}"
+    } }
 }
 
 priv fn before_side(c: db.Conn, w: eyes.Witness, baseline: sightings.Baseline, seen: model.Observed) -> Side needs { std.sys.Process, db.Sq } {

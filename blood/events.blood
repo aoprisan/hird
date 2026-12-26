@@ -1,0 +1,347 @@
+/// The project-wide feed: the append-only trail read across tasks, as a log,
+/// as news since somebody last looked, and folded back into the board as it
+/// stood at an earlier moment.
+namespace events
+
+/// One entry of the trail, joined to the task it happened on. The cursor is
+/// its insertion order, which never ties the way two timestamps can.
+pub struct Event {
+    pub cursor: i64
+    pub at: str
+    pub actor: str
+    pub kind: str
+    pub detail: str
+    pub seq: i64
+    pub title: str
+    pub project: str
+}
+
+/// What a reader wants to see. Empty means everything.
+pub struct Filter {
+    pub kinds: Vec<str> = []
+    pub task: Option<i64> = .None
+    pub actor: Option<str> = .None
+}
+
+/// How often a reader that stays looks at the trail, and at the tree.
+pub const POLL_MS: i64 = 500
+pub const LOOK_NS: u64 = 2_000_000_000
+
+priv const COLUMNS: str = "SELECT e.rowid, e.at, e.actor, e.kind, e.detail, t.seq, t.title, t.project FROM task_events e JOIN tasks t ON t.id = e.task_id"
+priv const KINDS: str = "created claimed status note lease_renewed lease_expired released asked answered completed failed cancelled reopened dep_added dep_removed scoped required recused reviewed witnessed ground_shifted reported merged linked grouped tagged"
+
+pub fn is_kind(word: str) -> bool { KINDS.split(" ").contains(word) }
+
+/// A kind named on the command line, checked as it is read.
+pub struct Kind { pub name: str }
+
+impl cli.Value for Kind {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        let name = if texts.is_empty() { "" } else { texts[texts.len() - 1].clone() }
+        if !is_kind(name) { fail cli.ValueError { text: name.clone(), detail: "unknown event kind ${text.quoted(name)}" } }
+        Kind { name }
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+priv struct Where { sql: str, binds: Vec<db.Val> }
+
+/// The conditions a scope and a filter come to. Kinds are checked words and
+/// numbers are numbers, so only the project and the actor are bound.
+priv fn matching(project: Option<str>, want: Filter) -> Where {
+    let clauses: Vec<str> = ["(?1 IS NULL OR t.project = ?1)", "(?2 IS NULL OR e.actor = ?2)"]
+    if !want.kinds.is_empty() {
+        let named: Vec<str> = []
+        for kind in want.kinds { named.push("'$kind'") }
+        clauses.push("e.kind IN (${std.text.join(named, ", ")})")
+    }
+    if want.task is .Some(seq) { clauses.push("t.seq = $seq") }
+    Where { sql: std.text.join(clauses, " AND "), binds: [db.opt(project), db.opt(want.actor)] }
+}
+
+priv fn read(c: db.Conn, sql: str, binds: [db.Val]) -> Vec<Event> needs { db.Sq } fails { db.Refused } {
+    let out: Vec<Event> = []
+    for row in db.rows(c, sql, binds)? {
+        let kind = row.text(3)
+        out.push(Event {
+            cursor: row.int(0), at: row.text(1), actor: row.text(2), kind: if is_kind(kind) { kind } else { "note" }
+            detail: row.text(4), seq: row.int(5), title: row.text(6), project: row.text(7)
+        })
+    }
+    out
+}
+
+/// The most recent `limit` matching events, oldest first.
+pub fn tail(c: db.Conn, project: Option<str>, want: Filter, limit: u64) -> Vec<Event> needs { db.Sq } fails { db.Refused } {
+    let w = matching(project, want)
+    read(c, "SELECT * FROM ($COLUMNS WHERE ${w.sql} ORDER BY e.rowid DESC LIMIT ${limit.to_i64()}) ORDER BY 1 ASC", w.binds)?
+}
+
+/// Every matching event after `cursor`, oldest first.
+pub fn since(c: db.Conn, project: Option<str>, want: Filter, cursor: i64) -> Vec<Event> needs { db.Sq } fails { db.Refused } {
+    let w = matching(project, want)
+    read(c, "$COLUMNS WHERE ${w.sql} AND e.rowid > $cursor ORDER BY e.rowid ASC", w.binds)?
+}
+
+/// Every event at or after an instant, oldest first. Stored instants are
+/// fixed-width, so comparing text is exact and a prefix reads as its start.
+pub fn after(c: db.Conn, project: Option<str>, cutoff: str) -> Vec<Event> needs { db.Sq } fails { db.Refused } {
+    let w = matching(project, Filter {})
+    w.binds.push(db.t(cutoff))
+    read(c, "$COLUMNS WHERE ${w.sql} AND e.at >= ?3 ORDER BY e.rowid ASC", w.binds)?
+}
+
+/// Where the trail begins and how far it has got.
+pub struct Bounds { pub first: Option<str>, pub cursor: i64 }
+
+pub fn bounds(c: db.Conn, project: Option<str>) -> Bounds needs { db.Sq } fails { db.Refused } {
+    let found = db.one(c, r#"SELECT MIN(e.at), MAX(e.rowid)
+             FROM task_events e JOIN tasks t ON t.id = e.task_id
+             WHERE (?1 IS NULL OR t.project = ?1)"#, [db.opt(project)])?
+    match found {
+        .Some(row) => Bounds { first: row.maybe(0), cursor: row.int(1) }
+        .None => Bounds { first: .None, cursor: 0 }
+    }
+}
+
+/// One task's standing at a past moment: only what events can testify to. Its
+/// title and project are today's.
+pub struct Replayed {
+    pub seq: i64
+    pub title: str
+    pub project: str
+    pub status: str
+    pub holder: Option<str>
+    pub awaiting: bool
+}
+
+/// The board as it stood at `cutoff`, folded from the trail, in task order.
+pub fn board_at(c: db.Conn, project: Option<str>, cutoff: str) -> Vec<Replayed> needs { db.Sq } fails { db.Refused } {
+    let found = db.rows(c, r#"SELECT e.kind, e.actor, t.seq, t.title, t.project
+             FROM task_events e JOIN tasks t ON t.id = e.task_id
+             WHERE (?1 IS NULL OR t.project = ?1) AND e.at <= ?2
+             ORDER BY e.rowid ASC"#, [db.opt(project), db.t(cutoff)])?
+    let board: Vec<Replayed> = []
+    let place: std.Map<i64, u64> = std.Map.new()
+    for row in found {
+        let kind = row.text(0)
+        if !is_kind(kind) { continue }
+        let seq = row.int(2)
+        if !place.contains(seq) {
+            place.insert(seq, board.len())
+            board.push(Replayed { seq, title: row.text(3), project: row.text(4), status: "open", holder: .None, awaiting: false })
+        }
+        board[place.lookup(seq) ?? 0].happened(kind, row.text(1))
+    }
+    board.sort_by_key { task => task.seq }
+    board
+}
+
+priv fn Replayed.happened(mut t: Replayed, kind: str, actor: str) {
+    if kind == "claimed" {
+        t.status = "claimed"
+        t.holder = .Some(actor.clone())
+    }
+    else if kind == "status" { if t.status == "claimed" { t.status = "in_progress" } }
+    else if kind == "completed" { t.finish("done") }
+    else if kind == "failed" || kind == "cancelled" { t.finish(kind) }
+    else if kind == "reopened" || kind == "released" || kind == "lease_expired" { t.finish("open") }
+    else if kind == "asked" { t.awaiting = true }
+    else if kind == "answered" { t.awaiting = false }
+}
+
+/// Every way a holding ends clears the holder, whatever the status.
+priv fn Replayed.finish(mut t: Replayed, status: str) {
+    t.status = status.clone()
+    t.holder = .None
+}
+
+priv fn bookmark_key(name: str, project: str) -> str { "bookmark:$name:$project" }
+
+/// The cursor a reader last got to; nothing if they have never looked.
+pub fn bookmark(c: db.Conn, name: str, project: str) -> Option<i64> needs { db.Sq } fails { db.Refused } {
+    let found = db.texts(c, "SELECT value FROM meta WHERE key = ?1", [db.t(bookmark_key(name, project))])?
+    if found.is_empty() { .None } else { (try std.num.parse_i64(found[0])).ok() }
+}
+
+pub fn set_bookmark(c: db.Conn, name: str, project: str, cursor: i64) needs { db.Sq } fails { db.Refused } {
+    let _ = db.exec(c, r#"INSERT INTO meta(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value"#, [db.t(bookmark_key(name, project)), db.t("$cursor")])?
+}
+
+/// One event as `hird events --json` and the page's feed both send it.
+pub fn Event.json(e: Event) -> str {
+    let o = reply.new()
+    o.int("cursor", e.cursor)
+    o.put("at", e.at)
+    o.put("project", e.project)
+    o.int("task", e.seq)
+    o.put("title", e.title)
+    o.put("actor", e.actor)
+    o.put("kind", e.kind)
+    o.put("detail", e.detail)
+    o.done()
+}
+
+/// One event as a row of columns.
+priv fn Event.row(e: Event, all_projects: bool) -> str {
+    let clock = match (try std.time.parse_rfc3339(e.at)).ok() {
+        .Some(at) => text.stamp(at)[11..19].clone()
+        .None => "??:??:??"
+    }
+    let what = text.truncate(if e.detail.is_empty() { e.title } else { e.detail }, 76)
+    let task = "#${e.seq}"
+    let gap = " ".repeat(4 - std.num.min(task.len(), 4))
+    let where_ = if all_projects { "  [${e.project}]" } else { "" }
+    "$clock  $gap$task  ${text.pad(e.kind, 14)} ${text.pad(e.actor, 18)} $what$where_"
+}
+
+/// A moment from the command line: an age like `2h`, or an instant, which may
+/// be only the start of one.
+pub fn parse_when(raw: str, now: std.time.Timestamp) -> str fails { db.Refused } {
+    let said = raw.trim()
+    if said.len() > 1 && std.text.is_ascii(said) {
+        let digits = said[0..said.len() - 1].clone()
+        let unit: i64 = match said.byte(said.len() - 1) {
+            's' => 1
+            'm' => 60
+            'h' => 3600
+            'd' => 86_400
+            _ => 0
+        }
+        if unit > 0 && digits.trim_bytes({ b => std.text.is_ascii_digit(b) }).is_empty() {
+            let n = std.num.parse_i64(digits) ?? { fail db.Refused { msg: "number too large to fit in target type" } }
+            if n > now.ns / 1_000_000_000 / unit { return "0000-01-01T00:00:00.000Z" }
+            return text.stamp(std.time.Timestamp { ns: now.ns - n * unit * 1_000_000_000 })
+        }
+    }
+    let absolute = said.len() >= 4 && std.text.is_ascii_digit(said.byte(0))
+    for b in std.bytes.of_str(said) {
+        if !std.text.is_ascii_digit(b) && b != '-' && b != ':' && b != 'T' && b != '.' && b != 'Z' && b != '+' { absolute = false }
+    }
+    if absolute { return said }
+    fail db.Refused { msg: "replay wants a moment: an RFC3339 UTC instant (\"2026-08-14T10:00\", prefixes welcome) or how long ago (\"90m\", \"2h\", \"3d\"), not ${text.quoted(said)}" }
+}
+
+/// `hird events`: the trail as a log, a live one with `--follow`, or folded
+/// into news with `--digest`.
+pub fn command(s: session.Session, args: options.EventsArgs) needs { hird.World } fails { db.Refused } {
+    let project = s.scope(args.all_projects)
+    let kinds: Vec<str> = []
+    for kind in args.kinds { kinds.push(kind.name.clone()) }
+    s.look()
+    if args.digest { return digest_since(s, project, args.since, args.peek)? }
+    let want = Filter { kinds, task: args.task, actor: args.actor.clone() }
+    let backlog = tail(s.c, project, want, args.limit)?
+    if backlog.is_empty() && !args.follow && !args.json { hird.say("nothing on the record yet\n") }
+    let going = print(backlog, args.json, project is .None)
+    let cursor = if backlog.is_empty() { 0 } else { backlog[backlog.len() - 1].cursor }
+    let looked = std.sys.Clock.now()
+    // Nobody else may be reading the board, so a tail does what a reader
+    // does: it returns lapsed leases and notes what moved in the tree.
+    while args.follow && going {
+        std.sys.Clock.sleep(std.time.millis(POLL_MS))
+        s.announce_expired(tasks.sweep_leases(s.c) ?? [])
+        if std.sys.Clock.now() - looked >= LOOK_NS {
+            looked = std.sys.Clock.now()
+            s.look()
+        }
+        let fresh = since(s.c, project, want, cursor)?
+        if !fresh.is_empty() { cursor = fresh[fresh.len() - 1].cursor }
+        going = print(fresh, args.json, project is .None)
+    }
+}
+
+/// Print a line for each event; false once nobody is reading.
+priv fn print(list: Vec<Event>, json: bool, all_projects: bool) -> bool needs { std.sys.Stdio } {
+    let out: str = ""
+    for event in list {
+        out.push(if json { event.json() } else { event.row(all_projects) })
+        out.push("\n")
+    }
+    out.is_empty() || (std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(out)) ?? false)
+}
+
+priv const DIGEST: str = "digest"
+
+/// The trail since the bookmark, as news. Reading moves the bookmark; a
+/// window or a peek leaves it where it is.
+priv fn digest_since(s: session.Session, project: Option<str>, since_when: Option<str>, peek: bool) needs { hird.World } fails { db.Refused } {
+    let now = std.sys.Clock.wall()
+    let window: str = ""
+    let list: Vec<Event> = []
+    if since_when is .Some(raw) {
+        let cutoff = parse_when(raw, now)?
+        list = after(s.c, project, cutoff)?
+        window = "since ${text.age_phrase(cutoff, now)}"
+    } else {
+        // A bookmark is per project; the view of all of them has none.
+        let mark: Option<i64> = if project is .Some(p) { bookmark(s.c, DIGEST, p)? } else { .None }
+        list = since(s.c, project, Filter {}, mark ?? 0)?
+        window = if mark is .None { "since the board began" }
+            else if list.is_empty() { "since you last looked" }
+            else { "since you last looked, ${text.age_phrase(list[0].at, now)}" }
+    }
+    if list.is_empty() {
+        hird.say("nothing has happened $window\n")
+        return
+    }
+    let news = digest.fold(list)
+    hird.say("${text.count(list.len(), "event")} on ${text.count(news.len(), "task")} $window\n")
+    for section in digest.render(news, project is .None) { hird.say("\n$section\n") }
+    if project is .Some(p) && since_when is .None && !peek { set_bookmark(s.c, DIGEST, p, list[list.len() - 1].cursor)? }
+}
+
+/// `hird ls --at WHEN`: the board as it stood.
+pub fn replay(s: session.Session, when: str, all_projects: bool) needs { hird.World } fails { db.Refused } {
+    let now = std.sys.Clock.wall()
+    let project = s.scope(all_projects)
+    let cutoff = parse_when(when, now)?
+    let board = board_at(s.c, project, cutoff)?
+    // Only a full instant has an age; "2026-08-14" already reads as itself.
+    let age = if (try std.time.parse_rfc3339(cutoff)).is_ok() { " — ${text.age_phrase(cutoff, now)}" } else { "" }
+    let out: str = "the board as of $cutoff$age\n"
+    if board.is_empty() { out.push("nothing had been filed yet\n") }
+    for task in board {
+        let line = "${text.pad("#${task.seq}", 5)} ${text.pad(task.status, 11)}  ${text.truncate(task.title, 48)}"
+        if task.holder is .Some(holder) { line.push("  [$holder]") }
+        if task.awaiting { line.push("  awaits answer") }
+        if project is .None { line.push("  (${task.project})") }
+        out.push(line.trim_end())
+        out.push("\n")
+    }
+    hird.say(out)
+}
+
+test "a moment is an age or the start of an instant" {
+    let now = std.time.Timestamp { ns: 1_700_000_000_000_000_000 }
+    assert parse_when("0s", now)? == "2023-11-14T22:13:20.000Z"
+    assert parse_when(" 2h ", now)? == "2023-11-14T20:13:20.000Z"
+    assert parse_when("3d", now)? == "2023-11-11T22:13:20.000Z"
+    assert parse_when("2026-08-14T10:00", now)? == "2026-08-14T10:00"
+    assert parse_when("9999999d", now)? < "1970"
+    for bad in ["yesterday", "", "h", "12", "2 h", "é"] { assert (try parse_when(bad, now)).is_err() }
+}
+
+test "a replayed task follows its events" {
+    let t = Replayed { seq: 1, title: "", project: "", status: "open", holder: .None, awaiting: false }
+    t.happened("status", "x")
+    assert t.status == "open"
+    t.happened("claimed", "codex:1")
+    t.happened("status", "codex:1")
+    assert t.status == "in_progress" && t.holder == .Some("codex:1")
+    t.happened("released", "codex:1")
+    t.happened("asked", "codex:1")
+    assert t.status == "open" && t.holder is .None && t.awaiting
+    t.happened("answered", "cli")
+    t.happened("completed", "codex:1")
+    assert t.status == "done" && !t.awaiting
+}
+
+test "an event is one line" {
+    let e = Event { cursor: 7, at: "2026-08-14T10:00:07.000Z", actor: "cli", kind: "created", detail: "", seq: 3, title: "a\"b", project: "/p" }
+    assert e.row(false) == "10:00:07    #3  created        cli                a\"b"
+    assert e.row(true).ends_with("a\"b  [/p]")
+    assert e.json() == r#"{"cursor":7,"at":"2026-08-14T10:00:07.000Z","project":"/p","task":3,"title":"a\"b","actor":"cli","kind":"created","detail":""}"#
+}

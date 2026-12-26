@@ -112,6 +112,65 @@ pub fn before(s: str, sep: str) -> str {
     s[0..at]
 }
 
+/// `1 task`, `3 tasks`, `2 dependencies`.
+pub fn count(n: u64, noun: str) -> str {
+    if n == 1 { return "$n $noun" }
+    if noun.ends_with("y") { "$n ${noun[0..noun.len() - 1]}ies" } else { "$n ${noun}s" }
+}
+
+/// `s` with spaces after it, up to `width` characters.
+pub fn pad(s: str, width: u64) -> str {
+    let have = s.char_count()
+    if have >= width { s.clone() } else { "$s${std.text.repeat(" ", width - have)}" }
+}
+
+/// `s` with spaces before it, up to `width` characters.
+pub fn pad_left(s: str, width: u64) -> str {
+    let have = s.char_count()
+    if have >= width { s.clone() } else { "${std.text.repeat(" ", width - have)}$s" }
+}
+
+priv fn seconds_since(stamp: str, now: std.time.Timestamp) -> Option<i64> {
+    match (try std.time.parse_rfc3339(stamp)) {
+        .Ok(at) => .Some((now.ns - at.ns) / 1_000_000_000)
+        .Err(_) => .None
+    }
+}
+
+/// `45s`, `12m`, `3h`, `2d`, for a whole second or more.
+priv fn compact(secs: i64) -> str {
+    if secs < 60 { "${secs}s" } else if secs < 3600 { "${secs / 60}m" } else if secs < 86_400 { "${secs / 3600}h" } else { "${secs / 86_400}d" }
+}
+
+/// How long ago a stored time was: `2h`, `just now`, or `?`.
+pub fn age(stamp: str, now: std.time.Timestamp) -> str {
+    let .Some(secs) = seconds_since(stamp, now) else { return "?" }
+    if secs < 1 { "just now" } else { compact(secs) }
+}
+
+/// `2h ago`, `just now`.
+pub fn age_phrase(stamp: str, now: std.time.Timestamp) -> str {
+    let elapsed = age(stamp, now)
+    if elapsed == "just now" { elapsed } else if elapsed == "?" { "at an unknown time" } else { "$elapsed ago" }
+}
+
+/// How long a lease has left: `12m left`, or `overdue`.
+pub fn lease_remaining(expires: str, now: std.time.Timestamp) -> str {
+    let .Some(past) = seconds_since(expires, now) else { return "?" }
+    if past >= 0 { "overdue" } else { "${compact(0 - past)} left" }
+}
+
+priv fn ago(now: std.time.Timestamp, secs: i64) -> str { stamp(std.time.Timestamp { ns: now.ns - secs * 1_000_000_000 }) }
+
+test "ages use the largest sensible unit" {
+    let now = std.time.Timestamp { ns: 1_800_000_000_000_000_000 }
+    assert age(ago(now, 0), now) == "just now" && age(ago(now, 59), now) == "59s" && age(ago(now, 7200), now) == "2h"
+    assert age_phrase(ago(now, 200_000), now) == "2d ago" && age_phrase("junk", now) == "at an unknown time"
+    assert lease_remaining(ago(now, -720), now) == "12m left" && lease_remaining(ago(now, 1), now) == "overdue"
+    assert count(1, "advisory") == "1 advisory" && count(2, "advisory") == "2 advisories" && count(0, "task") == "0 tasks"
+    assert pad("é", 3) == "é  " && pad_left("ab", 1) == "ab"
+}
+
 test "stamps always carry milliseconds" {
     assert stamp(std.time.Timestamp { ns: 0 }) == "1970-01-01T00:00:00.000Z"
     assert stamp(std.time.Timestamp { ns: 1_700_000_000_045_999_999 }) == "2023-11-14T22:13:20.045Z"

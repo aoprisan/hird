@@ -1,0 +1,856 @@
+/// Every allowed and forbidden move, against the table that says which is
+/// which; then attempts, dependencies, leases, and connections racing.
+namespace factory
+
+const PROJECT: str = "/factory"
+
+/// Something a connection can attempt on a piece of work.
+@derive(Copy, Eq, Show) enum Action {
+    Claim
+    Complete
+    Fail
+    ClaimReview
+    Uphold
+    SendBack
+    ReportPass
+    ReportFail
+    Merge
+    Approve
+    Reject
+    Reopen
+    Cancel
+}
+
+struct Rule {
+    from: factory_stages.Stage
+    action: Action
+    roles: Vec<factory_roles.Role>
+    to: factory_stages.Stage
+}
+
+priv fn rule_of(from: factory_stages.Stage, action: Action, roles: Vec<factory_roles.Role>, to: factory_stages.Stage) -> Rule {
+    Rule { from, action, roles: roles.clone(), to }
+}
+
+/// Every allowed move. Escalated here is work that failed; work escalated by
+/// a question leaves when it is answered. A send-back or a failing report is
+/// the rejection, and the work lands back in ready.
+priv fn rules() -> Vec<Rule> {
+    [
+        rule_of(.Ready, .Claim, [.Builder], .Claimed)
+        rule_of(.Ready, .Cancel, [.Human], .Cancelled)
+        rule_of(.Claimed, .Complete, [.Builder], .Built)
+        rule_of(.Claimed, .Fail, [.Builder], .Escalated)
+        rule_of(.Claimed, .Cancel, [.Human], .Cancelled)
+        rule_of(.Built, .ClaimReview, [.Reviewer], .InReview)
+        rule_of(.Built, .ReportPass, [.Ci], .Built)
+        rule_of(.Built, .ReportFail, [.Ci], .Ready)
+        rule_of(.Built, .Approve, [.Human], .Approved)
+        rule_of(.Built, .Reject, [.Human], .Ready)
+        rule_of(.InReview, .Uphold, [.Reviewer], .Approved)
+        rule_of(.InReview, .SendBack, [.Reviewer], .Ready)
+        rule_of(.InReview, .ReportPass, [.Ci], .InReview)
+        rule_of(.InReview, .ReportFail, [.Ci], .Ready)
+        rule_of(.InReview, .Approve, [.Human], .Approved)
+        rule_of(.InReview, .Reject, [.Human], .Ready)
+        rule_of(.Approved, .Merge, [.Ci, .Human], .Merged)
+        rule_of(.Approved, .ReportPass, [.Ci], .Approved)
+        rule_of(.Approved, .ReportFail, [.Ci], .Ready)
+        rule_of(.Approved, .Reopen, [.Human], .Ready)
+        rule_of(.Merged, .Reopen, [.Human], .Ready)
+        rule_of(.Escalated, .Reopen, [.Human], .Ready)
+        rule_of(.Cancelled, .Reopen, [.Human], .Ready)
+    ]
+}
+
+/// Where this role attempting this lands, or nowhere if it is refused.
+priv fn lands(from: factory_stages.Stage, action: Action, role: factory_roles.Role) -> Option<factory_stages.Stage> {
+    for rule in rules() {
+        if rule.from == from && rule.action == action && rule.roles.contains(role) { return .Some(rule.to) }
+    }
+    .None
+}
+
+/// A queue to drive, and the policy it runs under.
+@derive(Copy) struct World {
+    c: db.Conn
+    policy: factory_policy.Policy
+}
+
+/// What the tests reach the queue through.
+bundle Bench = { db.Sq, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemProcess }
+
+/// The work's review still waiting to be finished, if there is one.
+priv fn review_of(c: db.Conn, seq: i64) -> Option<i64> needs { db.Sq } fails { db.Refused } {
+    factory_stages.unfinished_review(c, tasks.get(c, seq)?.id)?
+}
+
+priv fn world(policy: factory_policy.Policy) -> World needs { Bench } fails { db.Refused } { World { c: db.connect(":memory:")?, policy } }
+
+priv fn on(path: str) -> World needs { Bench } fails { db.Refused } { World { c: db.connect(path)?, policy: factory_policy.Policy {} } }
+
+/// The actor each role acts as, each in its own harness.
+priv fn actor(role: factory_roles.Role) -> str {
+    match role {
+        .Builder => "claude-code:b1"
+        .Reviewer => "codex:r1"
+        .Ci => "ci:c1"
+        .Human => "ana/human:h1"
+    }
+}
+
+priv fn World.gate(w: World, roles: Vec<factory_roles.Role>) -> factory_gate.Gate {
+    factory_gate.Gate { roles: factory_roles.of(roles), policy: w.policy }
+}
+
+priv fn World.terms(w: World, roles: Vec<factory_roles.Role>, who: str) -> tasks.Terms {
+    tasks.Terms {
+        actor: who.clone(), lease_minutes: 15, capabilities: [], holds: false, refuse: false, avoid_conflicts: false
+        gate: .Some(w.gate(roles))
+    }
+}
+
+priv fn World.file(w: World, title: str) -> i64 needs { db.Store } fails { db.Refused } {
+    tasks.create(w.c, PROJECT, title, "the brief", 0, "cli")?.seq
+}
+
+priv fn World.trail(w: World, seq: i64) -> Vec<audit.Line> needs { db.Sq } fails { db.Refused } {
+    audit.of_task(w.c, tasks.get(w.c, seq)?.id)?
+}
+
+priv fn World.kinds(w: World, seq: i64, kind: str) -> u64 needs { db.Sq } fails { db.Refused } {
+    let n: u64 = 0
+    for line in w.trail(seq)? { if line.kind == kind { n += 1 } }
+    n
+}
+
+priv fn World.attempts(w: World, seq: i64) -> Vec<model.Attempt> needs { db.Sq } fails { db.Refused } {
+    attempts.of_task(w.c, tasks.get(w.c, seq)?.id)?
+}
+
+priv fn World.review(w: World, seq: i64) -> i64 needs { db.Sq } fails { db.Refused } {
+    match review_of(w.c, seq)? {
+        .Some(review) => review
+        .None => { fail db.Refused { msg: "no review to act on" } }
+    }
+}
+
+priv fn attempt(w: World, seq: i64, action: Action, role: factory_roles.Role) needs { db.Store } fails { db.Refused } {
+    attempt_as(w, seq, action, [role], actor(role))?
+}
+
+priv fn attempt_as(w: World, seq: i64, action: Action, roles: Vec<factory_roles.Role>, who: str) needs { db.Store } fails { db.Refused } {
+    let by = Hand { actor: who.clone(), gate: w.gate(roles) }
+    let gate: Option<factory_gate.Gate> = .Some(by.gate)
+    match action {
+        .Claim => { let _ = tasks.claim(w.c, seq, w.terms(roles, who), [])? }
+        .Complete => { let _ = tasks.complete(w.c, seq, who, "built it", .None, "", 0, gate)? }
+        .Fail => { let _ = tasks.give_up(w.c, seq, who, "stuck", gate)? }
+        .ClaimReview => { let _ = tasks.claim(w.c, w.review(seq)?, w.terms(roles, who), [])? }
+        .Uphold => { let _ = tasks.complete(w.c, w.review(seq)?, who, "the error path drops the lock", .Some("upheld"), "", 0, gate)? }
+        .SendBack => { let _ = tasks.complete(w.c, w.review(seq)?, who, "the error path drops the lock", .Some("sent_back"), "", 0, gate)? }
+        .ReportPass => { let _ = report(w.c, seq, by, true, "", "run 1")? }
+        .ReportFail => { let _ = report(w.c, seq, by, false, "test_parser failed", "run 2")? }
+        .Merge => { let _ = merge(w.c, seq, by, "abc1234")? }
+        .Approve => { let _ = decide(w.c, seq, by, .Approve, "fine by me")? }
+        .Reject => { let _ = decide(w.c, seq, by, .Reject, "not like this")? }
+        .Reopen => { let _ = decide(w.c, seq, by, .Reopen, "again")? }
+        .Cancel => { let _ = decide(w.c, seq, by, .Cancel, "not needed")? }
+    }
+}
+
+/// Why an attempt was refused, or nothing if it went through.
+priv fn refusal(w: World, seq: i64, action: Action, roles: Vec<factory_roles.Role>, who: str) -> str needs { db.Store } {
+    match (try attempt_as(w, seq, action, roles, who)) {
+        .Ok(_) => ""
+        .Err(why) => why.msg.clone()
+    }
+}
+
+/// File a task and drive it to a stage by the rules.
+priv fn work_at(w: World, at: factory_stages.Stage) -> i64 needs { db.Store } fails { db.Refused } {
+    let seq = w.file("build the thing")?
+    let steps: Vec<(Action, factory_roles.Role)> = match at {
+        .Ready => []
+        .Claimed => [(.Claim, .Builder)]
+        .Built => [(.Claim, .Builder), (.Complete, .Builder)]
+        .InReview => [(.Claim, .Builder), (.Complete, .Builder), (.ClaimReview, .Reviewer)]
+        .Approved => [(.Claim, .Builder), (.Complete, .Builder), (.ReportPass, .Ci), (.ClaimReview, .Reviewer), (.Uphold, .Reviewer)]
+        .Merged => [(.Claim, .Builder), (.Complete, .Builder), (.ReportPass, .Ci), (.ClaimReview, .Reviewer), (.Uphold, .Reviewer), (.Merge, .Ci)]
+        .Escalated => [(.Claim, .Builder), (.Fail, .Builder)]
+        .Cancelled => [(.Cancel, .Human)]
+    }
+    for step in steps { attempt(w, seq, step.0, step.1)? }
+    assert stage(w.c, seq)? == at
+    seq
+}
+
+/// Hold every action and role at one stage to the table.
+priv fn check_stage(from: factory_stages.Stage) -> u64 needs { Bench } fails { db.Refused } {
+    let actions: Vec<Action> = [
+        .Claim, .Complete, .Fail, .ClaimReview, .Uphold, .SendBack, .ReportPass
+        .ReportFail, .Merge, .Approve, .Reject, .Reopen, .Cancel
+    ]
+    let checked: u64 = 0
+    for action in actions {
+        for role in factory_roles.all() {
+            let w = world(factory_policy.Policy {})?
+            let seq = work_at(w, from)?
+            let before = w.trail(seq)?.len()
+            let why = refusal(w, seq, action, [role], actor(role))
+            match lands(from, action, role) {
+                .Some(to) => {
+                    assert why == ""
+                    assert stage(w.c, seq)? == to
+                }
+                .None => {
+                    assert why != ""
+                    assert stage(w.c, seq)? == from
+                    assert w.trail(seq)?.len() == before
+                }
+            }
+            checked += 1
+        }
+    }
+    checked
+}
+
+test "every stage, action and role does exactly what the table says" {
+    provide { Bench } {
+        let checked: u64 = 0
+        for from in factory_stages.all() { checked += check_stage(from)? }
+        assert checked == 8 * 13 * 4
+    }
+}
+
+test "every rule in the table is reachable from a real stage" {
+    for rule in rules() {
+        assert factory_stages.all().contains(rule.from)
+        assert !rule.roles.is_empty()
+    }
+}
+
+test "a builder cannot approve its own task" {
+    provide { Bench } {
+        let w = world(factory_policy.Policy {})?
+        let seq = work_at(w, .Built)?
+        let why = refusal(w, seq, .ClaimReview, [.Builder, .Reviewer], actor(.Builder))
+        assert why.contains("claude-code:b1") && why.contains("worked")
+        assert refusal(w, seq, .Approve, [.Builder, .Reviewer], actor(.Builder)) == "task $seq: deciding needs the human role, and this connection is builder+reviewer"
+        assert stage(w.c, seq)? == .Built
+    }
+}
+
+test "a builder in another session of the same harness cannot review" {
+    provide { Bench } {
+        let w = world(factory_policy.Policy {})?
+        let seq = work_at(w, .Built)?
+        assert refusal(w, seq, .ClaimReview, [.Reviewer], "claude-code:b2").contains("claude-code")
+        assert refusal(w, seq, .ClaimReview, [.Reviewer], "claude-code:r9") != ""
+        attempt_as(w, seq, .ClaimReview, [.Reviewer], "copilot:x")?
+        assert stage(w.c, seq)? == .InReview
+    }
+}
+
+test "an earlier holder cannot review" {
+    provide { Bench } {
+        let w = world(factory_policy.Policy {})?
+        let seq = work_at(w, .Ready)?
+        attempt_as(w, seq, .Claim, [.Builder], "copilot:early")?
+        let _ = tasks.release(w.c, seq, "copilot:early", "handing over", .None)?
+        attempt(w, seq, .Claim, .Builder)?
+        attempt(w, seq, .Complete, .Builder)?
+        assert refusal(w, seq, .ClaimReview, [.Reviewer], "copilot:late").contains("copilot")
+    }
+}
+
+test "the gate refuses a reviewer who held the work on its own" {
+    provide { Bench } {
+        let w = world(factory_policy.Policy {})?
+        let work = work_at(w, .Built)?
+        let review = tasks.get(w.c, w.file("r")?)?
+        recusals.add(w.c, review.seq, work, "", "cli")?
+        let gate = w.gate([.Builder, .Reviewer])
+        assert (gate.bars_claim(w.c, review, "claude-code:b1")? ?? "").contains("nobody reviews their own work")
+        assert (gate.bars_claim(w.c, review, "claude-code:2")? ?? "").contains("different harness")
+        assert gate.bars_claim(w.c, review, "copilot:1")? is .None
+    }
+}
+
+test "merging before approval is refused" {
+    provide { Bench } {
+        let early: Vec<factory_stages.Stage> = [.Ready, .Claimed, .Built, .InReview, .Escalated]
+        for at in early {
+            let w = world(factory_policy.Policy {})?
+            let seq = work_at(w, at)?
+            assert refusal(w, seq, .Merge, [.Human], actor(.Human)).contains("only work that is approved")
+        }
+    }
+}
+
+test "merging needs a passing report unless the policy waives it" {
+    provide { Bench } {
+        for strict in [true, false] {
+            let w = world(factory_policy.Policy { require_ci_to_merge: strict })?
+            let seq = work_at(w, .Built)?
+            attempt(w, seq, .ClaimReview, .Reviewer)?
+            attempt(w, seq, .Uphold, .Reviewer)?
+            assert refusal(w, seq, .Merge, [.Ci], actor(.Ci)).is_empty() == !strict
+        }
+    }
+}
+
+test "a review waits for CI when the policy says so" {
+    provide { Bench } {
+        let w = world(factory_policy.Policy { require_ci_before_review: true })?
+        let seq = work_at(w, .Built)?
+        assert refusal(w, seq, .ClaimReview, [.Reviewer], actor(.Reviewer)).contains("no passing CI report")
+        attempt(w, seq, .ReportPass, .Ci)?
+        attempt(w, seq, .ClaimReview, .Reviewer)?
+    }
+}
+
+test "a failing report hands its output on and cancels the review" {
+    provide { Bench } {
+        let w = world(factory_policy.Policy {})?
+        let seq = work_at(w, .InReview)?
+        let review = w.review(seq)?
+        attempt(w, seq, .ReportFail, .Ci)?
+        let body = tasks.get(w.c, seq)?.body.clone()
+        assert body.contains("Sent back by CI") && body.contains("test_parser failed")
+        assert tasks.get(w.c, review)?.status == "cancelled"
+        let reopened = false
+        for line in w.trail(seq)? {
+            if line.kind != "reopened" { continue }
+            reopened = true
+            assert line.evidence == "run 2" && line.from_state == "done" && line.to_state == "open"
+        }
+        assert reopened
+    }
+}
+
+/// A decision made as one role.
+priv fn answered(w: World, seq: i64, role: factory_roles.Role, said: str) -> Moved needs { db.Store } fails { db.Refused } {
+    decide(w.c, seq, Hand { actor: actor(role), gate: w.gate([role]) }, .Answer, said)?
+}
+
+test "a question escalates and only a human answers it" {
+    provide { Bench } {
+        let w = world(factory_policy.Policy {})?
+        let seq = work_at(w, .Claimed)?
+        let _ = tasks.release(w.c, seq, actor(.Builder), "blocked", .Some("which API?"))?
+        assert stage(w.c, seq)? == .Escalated
+        let others: Vec<factory_roles.Role> = [.Builder, .Reviewer, .Ci]
+        for role in others { assert (try answered(w, seq, role, "v2")).is_err() }
+        let done = answered(w, seq, .Human, "v2")?
+        assert done.from == .Escalated && done.to == .Ready
+    }
+}
+
+test "a merge is recorded with its evidence and role" {
+    provide { Bench } {
+        let w = world(factory_policy.Policy {})?
+        let seq = work_at(w, .Approved)?
+        audit.declare(w.c, "ci:late", "", "ci")?
+        attempt_as(w, seq, .Merge, [.Ci], "ci:late")?
+        let merged = false
+        for line in w.trail(seq)? {
+            if line.kind != "merged" { continue }
+            merged = true
+            assert line.evidence == "abc1234" && line.role == "ci"
+        }
+        assert merged
+    }
+}
+
+test "a verdict files no review of the review" {
+    provide { Bench } {
+        let w = world(factory_policy.Policy {})?
+        let seq = work_at(w, .Approved)?
+        assert tasks.list(w.c, .None, .None)?.len() == 2
+        attempt(w, seq, .Reopen, .Human)?
+        attempt(w, seq, .Claim, .Builder)?
+        attempt(w, seq, .Complete, .Builder)?
+        attempt_as(w, seq, .ClaimReview, [.Reviewer], "copilot:r2")?
+        attempt_as(w, seq, .SendBack, [.Reviewer], "copilot:r2")?
+        assert tasks.list(w.c, .None, .None)?.len() == 3
+        assert review_of(w.c, seq)? is .None
+    }
+}
+
+// Attempts.
+
+/// One round of building that ends in a rejection.
+priv fn rejected_round(w: World, seq: i64, rejection: Action) needs { db.Store } fails { db.Refused } {
+    attempt(w, seq, .Claim, .Builder)?
+    attempt(w, seq, .Complete, .Builder)?
+    match rejection {
+        .ReportFail => attempt(w, seq, .ReportFail, .Ci)?
+        .Reject => attempt(w, seq, .Reject, .Human)?
+        _ => {
+            attempt(w, seq, .ClaimReview, .Reviewer)?
+            attempt(w, seq, .SendBack, .Reviewer)?
+        }
+    }
+}
+
+test "each kind of rejection is recorded with its judge and its words" {
+    provide { Bench } {
+        let w = world(factory_policy.Policy {})?
+        let seq = work_at(w, .Ready)?
+        rejected_round(w, seq, .ReportFail)?
+        rejected_round(w, seq, .SendBack)?
+        rejected_round(w, seq, .Reject)?
+        let said: Vec<str> = []
+        for a in w.attempts(seq)? {
+            assert a.holder == actor(.Builder)
+            said.push("${a.n} ${a.outcome} ${a.actor} ${a.output}")
+        }
+        assert said == [
+            "1 ci_failed ci:c1 test_parser failed"
+            "2 sent_back codex:r1 the error path drops the lock"
+            "3 human_rejected ana/human:h1 not like this"
+        ]
+        assert w.attempts(seq)?[0].source == "CI"
+        assert w.attempts(seq)?[1].source.starts_with("review ")
+    }
+}
+
+test "the next builder is handed every rejection when it claims" {
+    provide { Bench } {
+        let w = world(factory_policy.Policy {})?
+        let seq = work_at(w, .Ready)?
+        rejected_round(w, seq, .ReportFail)?
+        rejected_round(w, seq, .SendBack)?
+        let got = tasks.claim(w.c, seq, w.terms([.Builder], "copilot:next"), [])?
+        assert [a.output.clone() for a in got.attempts] == ["test_parser failed", "the error path drops the lock"]
+    }
+}
+
+test "the third rejection escalates to a human and nobody else can move it" {
+    provide { Bench } {
+        let w = world(factory_policy.Policy {})?
+        let seq = work_at(w, .Ready)?
+        rejected_round(w, seq, .ReportFail)?
+        rejected_round(w, seq, .SendBack)?
+        assert stage(w.c, seq)? == .Ready
+        rejected_round(w, seq, .SendBack)?
+        assert stage(w.c, seq)? == .Escalated
+        let .Some(asked) = questions.unanswered(w.c, tasks.get(w.c, seq)?.id)? else { fail db.Refused { msg: "nothing was asked" } }
+        assert asked.question.contains("rejected 3 times")
+        assert refusal(w, seq, .Claim, [.Builder], actor(.Builder)) != ""
+        let others: Vec<factory_roles.Role> = [.Builder, .Reviewer, .Ci]
+        for role in others { assert (try answered(w, seq, role, "go on")).is_err() }
+        let done = answered(w, seq, .Human, "one more try, smaller scope")?
+        assert done.from == .Escalated && done.to == .Ready && done.attempts == 3
+        // The count goes on: the next escalation is three rejections away.
+        rejected_round(w, seq, .ReportFail)?
+        assert stage(w.c, seq)? == .Ready
+    }
+}
+
+test "the policy sets the limit and zero turns it off" {
+    provide { Bench } {
+        for limit in [2i64, 0i64] {
+            let w = world(factory_policy.Policy { max_attempts: limit })?
+            let seq = work_at(w, .Ready)?
+            rejected_round(w, seq, .SendBack)?
+            rejected_round(w, seq, .ReportFail)?
+            assert (stage(w.c, seq)? == .Escalated) == (limit == 2)
+        }
+    }
+}
+
+test "a builder giving up is an attempt and already the human's to reopen" {
+    provide { Bench } {
+        let w = world(factory_policy.Policy {})?
+        let seq = work_at(w, .Escalated)?
+        assert w.attempts(seq)?[0].outcome == "failed"
+        assert questions.unanswered(w.c, tasks.get(w.c, seq)?.id)? is .None
+    }
+}
+
+test "a view of rejected work carries its reviews, attempts and CI" {
+    provide { Bench } {
+        let w = world(factory_policy.Policy {})?
+        let seq = work_at(w, .InReview)?
+        let before = board(w.c, .Some(PROJECT))?
+        assert before.len() == 1 && before[0].ci is .None && before[0].attempts == 0
+        let .Some(review) = before[0].review else { fail db.Refused { msg: "no review in flight" } }
+        assert review.claimed_by == .Some(actor(.Reviewer)) && review.lease_expires_at is .Some(_)
+        attempt(w, seq, .ReportFail, .Ci)?
+        let seen = view(w.c, seq)?
+        assert seen.row.stage == .Ready && seen.row.ci == .Some(false) && seen.row.attempts == 1
+        assert seen.attempts.len() == 1 && seen.attempts[0].outcome == "ci_failed"
+        assert seen.reviews.len() == 1 && seen.reviews[0].status == "cancelled"
+        assert seen.row.review is .None
+        assert w.kinds(seq, "reported")? == 1
+        assert seen.json().starts_with("{\"seq\":$seq,\"title\":\"build the thing\",\"stage\":\"ready\",\"builders\":[\"claude-code:b1\"],\"attempts\":1,\"waiting_on\":[],\"priority\":0,\"ci\":false,")
+        let .Err(why) = try view(w.c, review.seq) else { fail db.Refused { msg: "a review was shown as work" } }
+        assert why.msg.contains("review of task")
+    }
+}
+
+// Dependencies: one clears only once it is merged.
+
+priv fn dependent(w: World, on: Vec<i64>) -> i64 needs { db.Store } fails { db.Refused } {
+    let seq = w.file("build on it")?
+    for dep in on { deps.add(w.c, seq, dep, "cli")? }
+    seq
+}
+
+priv fn claim_refusal(w: World, seq: i64) -> str needs { db.Store } { refusal(w, seq, .Claim, [.Builder], actor(.Builder)) }
+
+test "a dependent waits through built and approved and clears once merged" {
+    provide { Bench } {
+        let w = world(factory_policy.Policy {})?
+        let dep = work_at(w, .Ready)?
+        let next = dependent(w, [dep])?
+        attempt(w, dep, .Claim, .Builder)?
+        attempt(w, dep, .Complete, .Builder)?
+        assert claim_refusal(w, next).contains("not merged")
+        attempt(w, dep, .ReportPass, .Ci)?
+        attempt(w, dep, .ClaimReview, .Reviewer)?
+        attempt(w, dep, .Uphold, .Reviewer)?
+        assert stage(w.c, dep)? == .Approved
+        assert claim_refusal(w, next).contains("not merged")
+        attempt(w, dep, .Merge, .Ci)?
+        assert claim_refusal(w, next) == ""
+        assert stage(w.c, next)? == .Claimed
+    }
+}
+
+test "the refusal names every unmerged dependency and only those" {
+    provide { Bench } {
+        let w = world(factory_policy.Policy {})?
+        let merged = work_at(w, .Merged)?
+        let built = work_at(w, .Built)?
+        let approved = work_at(w, .Approved)?
+        let next = dependent(w, [merged, built, approved])?
+        assert claim_refusal(w, next) == "task $next: task $next depends on work that is not merged yet: $built (build the thing), $approved (build the thing); in this factory a dependency clears only once it is merged"
+        for row in board(w.c, .Some(PROJECT))? {
+            if row.task.seq == next { assert row.waiting_on == [built, approved] }
+            if row.task.seq == merged { assert row.waiting_on.is_empty() }
+        }
+    }
+}
+
+test "an unfinished dependency is still the queue's own blocker" {
+    provide { Bench } {
+        let w = world(factory_policy.Policy {})?
+        let dep = work_at(w, .Claimed)?
+        let next = dependent(w, [dep])?
+        assert claim_refusal(w, next).contains("blocked")
+    }
+}
+
+test "task_next routes around work waiting on an unmerged dependency" {
+    provide { Bench } {
+        let w = world(factory_policy.Policy {})?
+        let dep = work_at(w, .Approved)?
+        let held = dependent(w, [dep])?
+        let free = work_at(w, .Ready)?
+        let d = tasks.claim_next(w.c, w.terms([.Builder], actor(.Builder)), .Some(PROJECT))?
+        let .Some(got) = d.claim else { fail db.Refused { msg: "nothing was handed out" } }
+        assert got.task.seq == free
+        assert d.gated.len() == 1 && d.gated[0].seq == held && d.gated[0].why.contains("not merged")
+    }
+}
+
+test "merged work reopened and rebuilt is not merged until merged again" {
+    provide { Bench } {
+        let w = world(factory_policy.Policy {})?
+        let dep = work_at(w, .Merged)?
+        let next = dependent(w, [dep])?
+        attempt(w, dep, .Reopen, .Human)?
+        attempt(w, dep, .Claim, .Builder)?
+        attempt(w, dep, .Complete, .Builder)?
+        assert stage(w.c, dep)? == .Built
+        assert claim_refusal(w, next).contains("not merged")
+        attempt(w, dep, .ReportPass, .Ci)?
+        attempt_as(w, dep, .ClaimReview, [.Reviewer], "copilot:r2")?
+        attempt_as(w, dep, .Uphold, [.Reviewer], "copilot:r2")?
+        attempt(w, dep, .Merge, .Ci)?
+        assert stage(w.c, dep)? == .Merged
+        assert claim_refusal(w, next) == ""
+    }
+}
+
+test "a dependency cycle is still refused" {
+    provide { Bench } {
+        let w = world(factory_policy.Policy {})?
+        let a = work_at(w, .Ready)?
+        let b = dependent(w, [a])?
+        let last = dependent(w, [b])?
+        let .Err(why) = try deps.add(w.c, a, last, "cli") else { fail db.Refused { msg: "a cycle was allowed" } }
+        assert why.msg.contains("cycle")
+    }
+}
+
+// Leases. Nothing sleeps: a lease is aged by moving its end into the past.
+
+priv fn lapse(w: World, seq: i64) needs { db.Sq } fails { db.Refused } {
+    let aged = db.exec(w.c, "UPDATE tasks SET lease_expires_at = '2000-01-01T00:00:00Z' WHERE seq = ?1 AND lease_expires_at IS NOT NULL", [db.n(seq)])?
+    assert aged == 1
+}
+
+test "a lapsed build lease returns the work to ready and is no rejection" {
+    provide { Bench } {
+        let w = world(factory_policy.Policy {})?
+        let seq = work_at(w, .Claimed)?
+        let body = tasks.get(w.c, seq)?.body.clone()
+        lapse(w, seq)?
+        assert tasks.sweep_leases(w.c)? == [seq]
+        assert stage(w.c, seq)? == .Ready
+        let trail = w.trail(seq)?
+        let last = trail[trail.len() - 1].clone()
+        assert last.kind == "lease_expired" && last.from_state == "claimed" && last.to_state == "open"
+        assert tasks.get(w.c, seq)?.body == body
+        assert verdicts.on_task(w.c, seq)?.is_empty() && w.attempts(seq)?.is_empty()
+        assert w.kinds(seq, "reported")? == 0 && w.kinds(seq, "reopened")? == 0
+        attempt(w, seq, .Claim, .Builder)?
+    }
+}
+
+test "a lapsed review lease returns the work to built" {
+    provide { Bench } {
+        let w = world(factory_policy.Policy {})?
+        let seq = work_at(w, .InReview)?
+        let review = w.review(seq)?
+        lapse(w, review)?
+        assert tasks.sweep_leases(w.c)? == [review]
+        assert stage(w.c, seq)? == .Built && w.review(seq)? == review
+        assert refusal(w, seq, .ClaimReview, [.Builder], actor(.Builder)) != ""
+        attempt(w, seq, .ClaimReview, .Reviewer)?
+        assert stage(w.c, seq)? == .InReview
+    }
+}
+
+test "the holder whose lease lapsed cannot finish the work" {
+    provide { Bench } {
+        let w = world(factory_policy.Policy {})?
+        let seq = work_at(w, .Claimed)?
+        lapse(w, seq)?
+        assert refusal(w, seq, .Complete, [.Builder], actor(.Builder)).contains("claim")
+        assert stage(w.c, seq)? == .Ready
+    }
+}
+
+test "a heartbeat keeps the claim, on work and on its review" {
+    provide { Bench } {
+        let w = world(factory_policy.Policy {})?
+        let still = links.Change { branch: .None, worktree: .None, pr_url: .None }
+        let seq = work_at(w, .Claimed)?
+        let before = tasks.get(w.c, seq)?.lease_expires_at.clone() ?? ""
+        let _ = tasks.update(w.c, seq, actor(.Builder), true, "still going", 15, still)?
+        assert !((tasks.get(w.c, seq)?.lease_expires_at.clone() ?? "") < before)
+        assert stage(w.c, seq)? == .Claimed && w.kinds(seq, "lease_renewed")? == 1
+        let other = work_at(w, .InReview)?
+        let _ = tasks.update(w.c, w.review(other)?, actor(.Reviewer), true, "reading", 15, still)?
+        assert tasks.sweep_leases(w.c)?.is_empty()
+        assert stage(w.c, other)? == .InReview
+    }
+}
+
+// Races: every racer has its own connection to one file.
+
+/// Which of these attempts at the same moment went through.
+priv fn race(path: str, seq: i64, racers: Vec<(Action, factory_roles.Role, str)>) -> Vec<bool> needs { Bench, std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(racers, 1) { racer =>
+        match (try on(path)) {
+            .Ok(w) => (try attempt_as(w, seq, racer.0, [racer.1], racer.2)).is_ok()
+            .Err(_) => false
+        }
+    }
+}
+
+priv fn wins(landed: Vec<bool>) -> u64 {
+    let n: u64 = 0
+    for won in landed { if won { n += 1 } }
+    n
+}
+
+test "exactly one of many racing reviewers, merges and builders wins" {
+    provide { std.sys.Host, db.Sq, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("factory")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/factory.db"
+        let w = on(path)?
+        let built = work_at(w, .Built)?
+        assert wins(race(path, built, [(.ClaimReview, .Reviewer, "h$i:r") for i in 0u64..8])) == 1
+        assert stage(w.c, built)? == .InReview
+
+        let approved = work_at(w, .Approved)?
+        assert wins(race(path, approved, [(.Merge, if i % 2 == 0 { .Ci } else { .Human }, "m$i:x") for i in 0u64..8])) == 1
+        assert w.kinds(approved, "merged")? == 1
+
+        let lapsed = work_at(w, .Claimed)?
+        lapse(w, lapsed)?
+        assert wins(race(path, lapsed, [(.Claim, .Builder, "h$i:b") for i in 0u64..8])) == 1
+        assert stage(w.c, lapsed)? == .Claimed && w.kinds(lapsed, "lease_expired")? == 1
+
+        let reading = work_at(w, .InReview)?
+        lapse(w, w.review(reading)?)?
+        assert wins(race(path, reading, [(.ClaimReview, .Reviewer, "h$i:r") for i in 0u64..8])) == 1
+        assert stage(w.c, reading)? == .InReview
+    }
+}
+
+test "a failing report racing a verdict lands in an order that makes sense" {
+    provide { std.sys.Host, db.Sq, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("factory")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/factory.db"
+        let w = on(path)?
+        for _ in 0u64..5 {
+            let seq = work_at(w, .InReview)?
+            let landed = race(path, seq, [(.ReportFail, .Ci, "ci:c1"), (.Uphold, .Reviewer, "codex:r1")])
+            // CI may still fail approved work; a cancelled review's verdict
+            // is refused.
+            assert wins(landed) > 0
+            assert stage(w.c, seq)? == (if landed[0] { .Ready } else { .Approved })
+
+            let other = work_at(w, .InReview)?
+            assert wins(race(path, other, [(.ReportFail, .Ci, "ci:c1"), (.SendBack, .Reviewer, "codex:r1")])) == 1
+            assert w.attempts(other)?.len() == 1 && stage(w.c, other)? == .Ready
+        }
+    }
+}
+
+/// Merge one task while others claim what waits on it: whether the merge
+/// landed, and which claims did.
+priv fn merge_race(path: str, dep: i64, next: i64) -> Vec<bool> needs { Bench, std.tasks.Tasks } {
+    std.tasks.par_map_dynamic([0u64, 1u64, 2u64, 3u64, 4u64], 1) { i =>
+        match (try on(path)) {
+            .Ok(w) => if i == 0 { (try attempt(w, dep, .Merge, .Ci)).is_ok() }
+                else { (try attempt_as(w, next, .Claim, [.Builder], "claude-code:b$i")).is_ok() }
+            .Err(_) => false
+        }
+    }
+}
+
+test "claims racing a merge win only after it and only once" {
+    provide { std.sys.Host, db.Sq, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("factory")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/factory.db"
+        let w = on(path)?
+        for _ in 0u64..8 {
+            let dep = work_at(w, .Approved)?
+            let next = dependent(w, [dep])?
+            let landed = merge_race(path, dep, next)
+            assert landed[0] && wins(landed) <= 2
+            if wins(landed) == 1 {
+                attempt(w, next, .Claim, .Builder)?
+                continue
+            }
+            let order = "SELECT e.rowid FROM task_events e JOIN tasks t ON t.id = e.task_id WHERE t.seq = ?1 AND e.kind = ?2"
+            assert db.number(w.c, order, [db.n(next), db.t("claimed")])? > db.number(w.c, order, [db.n(dep), db.t("merged")])?
+        }
+    }
+}
+
+/// Renew a lapsed lease while others sweep it: whether the renewal landed.
+priv fn heartbeat_race(path: str, seq: i64) -> bool needs { Bench, std.tasks.Tasks } {
+    let landed = std.tasks.par_map_dynamic([0u64, 1u64, 2u64, 3u64], 1) { i =>
+        match (try on(path)) {
+            .Ok(w) => {
+                let still = links.Change { branch: .None, worktree: .None, pr_url: .None }
+                if i == 0 { (try tasks.update(w.c, seq, actor(.Builder), true, "still here", 15, still)).is_ok() }
+                else { (try tasks.sweep_leases(w.c)).is_ok() }
+            }
+            .Err(_) => false
+        }
+    }
+    landed[0]
+}
+
+test "a heartbeat racing the sweep never renews a lapsed lease" {
+    provide { std.sys.Host, db.Sq, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("factory")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/factory.db"
+        let w = on(path)?
+        for _ in 0u64..10 {
+            let seq = work_at(w, .Claimed)?
+            lapse(w, seq)?
+            assert !heartbeat_race(path, seq)
+            assert w.kinds(seq, "lease_expired")? == 1 && stage(w.c, seq)? == .Ready
+        }
+    }
+}
+
+// The trail, as a watcher reads it.
+
+test "the trail records every change of state, stamped with who made it" {
+    provide { Bench } {
+        let w = world(factory_policy.Policy {})?
+        audit.declare(w.c, "codex:aa", "gpt-6", "builder")?
+        audit.declare(w.c, "codex:aa", "other", "reviewer")?
+        let seq = w.file("t")?
+        let _ = tasks.claim(w.c, seq, w.terms([.Builder], "codex:aa"), [])?
+        let _ = tasks.update(w.c, seq, "codex:aa", true, "going", 15, links.Change { branch: .None, worktree: .None, pr_url: .None })?
+        let _ = tasks.complete(w.c, seq, "codex:aa", "done it", .None, "", 0, .None)?
+        let _ = tasks.reopen(w.c, seq, "cli", "again")?
+        let _ = tasks.cancel(w.c, seq, "cli", "never mind")?
+        let moves: Vec<str> = []
+        for line in w.trail(seq)? {
+            if !line.to_state.is_empty() { moves.push("${line.from_state}>${line.to_state} by ${line.model}/${line.role}") }
+        }
+        assert moves == [
+            ">open by /", "open>claimed by gpt-6/builder", "claimed>in_progress by gpt-6/builder"
+            "in_progress>done by gpt-6/builder", "done>open by /", "open>cancelled by /"
+        ]
+        for sql in ["UPDATE task_events SET actor = 'someone-else'", "DELETE FROM task_events"] {
+            let .Err(why) = try db.exec(w.c, sql, []) else { fail db.Refused { msg: "the trail was rewritten" } }
+            assert why.msg.contains("append-only")
+        }
+        let .Err(why) = try db.exec(w.c, "UPDATE agent_sessions SET role = 'human'", []) else { fail db.Refused { msg: "a role was rewritten" } }
+        assert why.msg.contains("written once")
+    }
+}
+
+test "the trail starts at its tail and then follows from a cursor" {
+    provide { Bench } {
+        let w = world(factory_policy.Policy {})?
+        let a = w.file("a")?
+        let _ = tasks.create(w.c, "/elsewhere", "x", "", 0, "cli")?
+        let b = w.file("b")?
+        let tail = audit.trail(w.c, .Some(PROJECT), .None, 1)?
+        assert tail.len() == 1 && tail[0].seq == b && tail[0].line.kind == "created"
+        let all = audit.trail(w.c, .Some(PROJECT), .None, 50)?
+        assert [m.seq for m in all] == [a, b]
+        assert all[0].cursor < all[1].cursor
+        attempt_as(w, a, .Claim, [.Builder], "ana/codex:1")?
+        let since = audit.trail(w.c, .Some(PROJECT), .Some(all[1].cursor), 50)?
+        assert since.len() == 1 && since[0].line.kind == "claimed" && since[0].line.to_state == "claimed"
+        assert audit.trail(w.c, .Some(PROJECT), .Some(since[0].cursor), 50)?.is_empty()
+        assert audit.last_seen(w.c, "ana/codex:")? is .Some(_)
+        assert audit.last_seen(w.c, "ben/")? is .None
+    }
+}
+
+// The gate, as the queue sees it.
+
+test "a refused claim or finish names the reason and leaves no trace" {
+    provide { Bench } {
+        let w = world(factory_policy.Policy {})?
+        let seq = w.file("w")?
+        assert refusal(w, seq, .Claim, [], "codex:1") == "task $seq: building needs the builder role, and this connection is no role"
+        assert tasks.get(w.c, seq)?.status == "open" && w.trail(seq)?.len() == 1
+        attempt(w, seq, .Claim, .Builder)?
+        assert refusal(w, seq, .Fail, [.Reviewer], actor(.Builder)) == "task $seq: failing work needs the builder role, and this connection is reviewer"
+        assert tasks.get(w.c, seq)?.status == "claimed"
+    }
+}
+
+test "a factory files a review with nothing to point at, and a plain queue does not" {
+    provide { Bench } {
+        let w = world(factory_policy.Policy {})?
+        let review = w.review(work_at(w, .Built)?)?
+        assert recusals.bars(w.c, tasks.get(w.c, review)?.id, "claude-code:2")? is .Some(_)
+        let plain = w.file("plain")?
+        attempt(w, plain, .Claim, .Builder)?
+        assert tasks.complete(w.c, plain, actor(.Builder), "done", .None, "", 0, .None)?.review is .None
+    }
+}
