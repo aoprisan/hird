@@ -1,0 +1,89 @@
+/// Who is calling: `[person/]harness:session`.
+namespace identity
+
+pub struct Agent {
+    pub harness: Option<str>
+    pub person: Option<str>
+    pub model: Option<str>
+    pub session: str
+}
+
+pub fn Agent.actor(a: Agent) -> str {
+    let what = "${a.harness ?? "unknown"}:${a.session}"
+    match a.person {
+        .Some(who) => "$who/$what"
+        .None => what
+    }
+}
+
+/// The harness names itself once: the environment first, then the client.
+pub fn Agent.name_from_client(mut a: Agent, client: str) {
+    if a.harness is .None { a.harness = clamp(client, 32) }
+}
+
+pub fn session_id() -> str needs { std.sys.Clock, std.sys.Random } {
+    let id = std.text.ascii_lower_str(text.new_id())
+    id[id.len() - 4..].clone()
+}
+
+pub fn harness_of(actor: str) -> str {
+    let what = text.before(actor, ":")
+    match (try what.rfind("/")).ok() {
+        .Some(at) => what[at + 1..].clone()
+        .None => what
+    }
+}
+
+/// A name with no separators in it, cut to `max` characters.
+pub fn clamp(raw: str, max: u64) -> Option<str> {
+    let out: str = ""
+    for c in raw.chars() {
+        if c == ':' || c == ',' || c == '/' || is_space(c) { continue }
+        out.push_scalar(c)
+    }
+    if out.is_empty() { .None } else { .Some(text.first_chars(out, max)) }
+}
+
+priv fn is_space(c: u32) -> bool {
+    c == 32 || (c >= 9 && c <= 13) || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a)
+        || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+pub fn model_name(raw: str) -> Option<str> {
+    let name = raw.trim()
+    if name.is_empty() { .None } else { .Some(text.first_chars(name, 96)) }
+}
+
+/// The project a directory belongs to: its git toplevel, or itself.
+pub fn project_of(dir: str) -> str needs { std.sys.Fs } {
+    let at = dir.clone()
+    loop {
+        if (std.sys.Fs.exists(std.path.join(at, ".git")) ?? false) { return canonical(at) }
+        let up = std.path.parent(at) ?? ""
+        if up.is_empty() || up == at { return canonical(dir) }
+        at = up
+    }
+}
+
+pub fn canonical(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) ?? path.clone() }
+
+pub fn env(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(name) else { return .None }
+    let value = raw.trim()
+    if value.is_empty() { .None } else { .Some(value) }
+}
+
+/// `$XDG_…` when it is set, else the usual place under the home directory.
+pub fn base_dir(xdg: str, under_home: str) -> str needs { std.sys.Env } {
+    env(xdg) ?? std.path.join(env("HOME") ?? ".", under_home)
+}
+
+test "actors carry their harness and person" {
+    let a = Agent { harness: .None, person: .None, model: .None, session: "ab12" }
+    assert a.actor() == "unknown:ab12"
+    a.name_from_client("Claude Code: x")
+    a.name_from_client("other")
+    assert a.actor() == "ClaudeCodex:ab12"
+    assert harness_of("ana/codex:9") == "codex" && harness_of("cli") == "cli"
+    assert clamp(" , ", 32) == .None
+}

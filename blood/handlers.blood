@@ -1,0 +1,841 @@
+/// The eighteen tools: read the arguments, do the work, say what happened.
+namespace handlers
+
+const EVENT_WINDOW: i64 = 20
+
+/// Run one tool call. A refusal is a plain sentence for the model to relay;
+/// `std.json.Bad` means the arguments themselves could not be read.
+pub fn answer(mut s: session.Session, call: mcp.Tool.Call) -> mcp.Tool.Result needs { session.Live } fails { db.Refused, std.json.Bad } {
+    s.declare()
+    let said = match call.name {
+        "task_list" => list(s, call.decode<ListArgs>()?)?
+        "task_get" => get(s, call.decode<SeqArgs>()?)?
+        "task_claim" => claim(s, call.decode<ClaimArgs>()?)?
+        "task_next" => next(s, call.decode<NextArgs>()?)?
+        "task_scope" => declare(s, call.decode<ScopeArgs>()?)?
+        "task_split" => split(s, call.decode<SplitArgs>()?)?
+        "task_release" => release(s, call.decode<ReleaseArgs>()?)?
+        "task_update" => update(s, call.decode<UpdateArgs>()?)?
+        "task_complete" => complete(s, call.decode<CompleteArgs>()?)?
+        "task_fail" => give_up(s, call.decode<FailArgs>()?)?
+        "group_list" => group_list(s, call.decode<GroupListArgs>()?)?
+        "group_add" => group_add(s, call.decode<GroupAddArgs>()?)?
+        "group_put" => group_put(s, call.decode<GroupPutArgs>()?)?
+        "group_take" => group_take(s, call.decode<GroupTakeArgs>()?)?
+        "group_move" => group_move(s, call.decode<GroupMoveArgs>()?)?
+        "group_remove" => group_remove(s, call.decode<GroupPathArgs>()?)?
+        "mem_store" => mem_store(s, call.decode<MemStoreArgs>()?)?
+        "mem_search" => mem_search(s, call.decode<MemSearchArgs>()?)?
+        _ => { fail db.Refused { msg: "there is no tool called ${call.name}" } }
+    }
+    mcp.Tool.Result.text(move said)
+}
+
+/// An optional argument, with blank meaning it was left out.
+priv fn given(raw: Option<str>) -> Option<str> {
+    let .Some(value) = raw else { return .None }
+    let said = value.trim()
+    if said.is_empty() { .None } else { .Some(said) }
+}
+
+// Looking.
+
+@derive(std.Json) priv struct ListArgs {
+    status: Option<str> = .None
+    all_projects: Option<bool> = .None
+    group: Option<str> = .None
+    tags: Option<Vec<str>> = .None
+}
+
+priv fn list(s: session.Session, a: ListArgs) -> str needs { session.Live } fails { db.Refused } {
+    let status: Option<str> = match given(a.status) {
+        .Some(raw) => .Some(model.parse_status(raw)?)
+        .None => .None
+    }
+    let project = s.within(a.all_projects)
+    let group = given(a.group)
+    if group is .Some(_) && project is .None {
+        fail db.Refused { msg: "`group` and `all_projects` do not combine: groups belong to one project" }
+    }
+    let wanted: Vec<str> = []
+    for raw in (a.tags ?? []) { wanted.push(labels.tag_pattern(raw)?) }
+    let inside: Option<Vec<i64>> = match group {
+        .Some(path) => .Some(groups.tasks_under(s.c, s.project, path)?)
+        .None => .None
+    }
+    let membership = groups.membership(s.c, project)?
+    let released = tasks.sweep_leases(s.c) ?? []
+    s.announce_expired(released)
+    let unmet = deps.unmet_map(s.c, project, s.config.holds_for_review) ?? std.Map.new()
+    let asked = questions.unanswered_map(s.c, project) ?? std.Map.new()
+    let standing = verdicts.standing(s.c, project) ?? std.Map.new()
+    let actor = s.agent.actor()
+    let rows: Vec<str> = []
+    for t in tasks.list(s.c, project, status)? {
+        if inside is .Some(seqs) && !seqs.contains(t.seq) { continue }
+        if !has_all(t.tags, wanted) { continue }
+        let o = reply.new()
+        o.int("seq", t.seq)
+        o.put("title", t.title)
+        o.put("status", t.status)
+        o.maybe("holder", t.claimed_by)
+        o.int("priority", t.priority)
+        o.strings("requires", t.requirements)
+        o.strings("missing_capabilities", tokens.missing(t.requirements, s.capabilities))
+        o.put("updated_at", t.updated_at)
+        if project is .None { o.put("project", t.project) }
+        o.ints("blocked_by", unmet.lookup(t.seq) ?? [])
+        if asked.lookup(t.seq) is .Some(q) { o.put("awaiting_answer", q.question) }
+        if t.status == "open" { o.maybe("recused_from_you", barred(s.c, t.seq, actor) ?? .None) }
+        o.flag("upheld", t.status == "done" && (standing.lookup(t.seq) ?? "") == "upheld")
+        o.maybe("group", membership.lookup(t.seq))
+        o.strings("tags", t.tags)
+        rows.push(o.done())
+    }
+    let o = reply.new()
+    o.put("project", s.project)
+    o.bool("all_projects", project is .None)
+    o.count("count", rows.len())
+    o.array("tasks", rows)
+    o.ints("released", released)
+    o.done()
+}
+
+priv fn has_all(tags: Vec<str>, wanted: Vec<str>) -> bool {
+    for pattern in wanted {
+        let found = false
+        for tag in tags { if labels.tag_matches(pattern, tag) { found = true } }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn barred(c: db.Conn, seq: i64, actor: str) -> Option<str> needs { db.Sq } fails { db.Refused } {
+    match recusals.bars(c, tasks.get(c, seq)?.id, actor)? {
+        .Some(why) => .Some(why.describe())
+        .None => .None
+    }
+}
+
+@derive(std.Json) priv struct SeqArgs { seq: i64 }
+
+priv fn get(s: session.Session, a: SeqArgs) -> str needs { session.Live } fails { db.Refused } {
+    s.sweep_announcing()
+    let task = tasks.get(s.c, a.seq)?
+    let id = task.id.clone()
+    let o = reply.new()
+    o.int("seq", task.seq)
+    o.put("project", task.project)
+    o.put("title", task.title)
+    o.put("body", task.body)
+    o.put("status", task.status)
+    o.int("priority", task.priority)
+    o.strings("requires", labels.requirements(s.c, id)?)
+    o.maybe("holder", task.claimed_by)
+    o.maybe("lease_expires_at", task.lease_expires_at)
+    o.maybe("result", task.result)
+    if links.of_task(s.c, id)? is .Some(found) { o.raw("links", links_json(found)) }
+    o.maybe("group", groups.of_task(s.c, id)?)
+    o.strings("tags", labels.tags(s.c, id)?)
+    let spent = usage.of_task(s.c, id)?
+    if spent.reports > 0 { o.raw("usage", usage_json(spent)) }
+    o.list("questions", question_rows(questions.history(s.c, id)?))
+    o.put("created_at", task.created_at)
+    o.put("updated_at", task.updated_at)
+    let waiting: Vec<str> = []
+    let _ = tasks.sweep_leases(s.c)?
+    for b in deps.unmet(s.c, id, s.config.holds_for_review)? {
+        let r = reply.new()
+        r.int("seq", b.seq)
+        r.put("title", b.title)
+        r.put("status", b.status)
+        r.maybe_int("pending_review", b.pending_review)
+        waiting.push(r.done())
+    }
+    let paths = scopes.patterns(s.c, id)?
+    o.list("waiting_for", waiting)
+    o.list("built_on", ground_rows(deps.ground(s.c, id)?))
+    let blocks: Vec<i64> = []
+    for b in deps.dependents(s.c, id)? { blocks.push(b.seq) }
+    o.ints("blocks", blocks)
+    o.strings("paths", paths)
+    o.strings("overlaps", conflict_lines(scopes.conflicts(s.c, id, paths)?))
+    let recused: Vec<str> = []
+    for r in recusals.of_task(s.c, id)? { recused.push(r.describe()) }
+    o.strings("recused_from", recused)
+    o.flag("review_on_finish", task.review)
+    let judged = verdicts.on_task(s.c, task.seq)?
+    if !judged.is_empty() {
+        let latest = judged[judged.len() - 1].describe()
+        o.put("verdict", if judged.len() > 1 { "$latest, verdict ${judged.len()} on this work" } else { latest })
+    }
+    let delivered: Vec<str> = []
+    for v in verdicts.of_review(s.c, task.seq)? { delivered.push("task ${v.task_seq}: ${v.verdict}") }
+    o.strings("verdicts_delivered", delivered)
+    o.list("recalled", recall_rows(s.recall(task.seq)))
+    let evidence = s.evidence(task.seq)
+    evidence.write(mut o, evidence.live)
+    let events: Vec<str> = []
+    for e in audit.recent(s.c, id, EVENT_WINDOW)? {
+        let r = reply.new()
+        r.put("at", e.at)
+        r.put("actor", e.actor)
+        r.put("kind", e.kind)
+        r.filled("detail", e.detail)
+        events.push(r.done())
+    }
+    o.list("events", events)
+    o.done()
+}
+
+priv fn links_json(l: model.Links) -> str {
+    let o = reply.new()
+    o.maybe("branch", l.branch)
+    o.maybe("worktree", l.worktree)
+    o.maybe("pr_url", l.pr_url)
+    o.put("updated_by", l.updated_by)
+    o.put("at", l.at)
+    o.done()
+}
+
+priv fn usage_json(u: usage.Totals) -> str {
+    let shares: Vec<str> = []
+    for h in u.by_holder {
+        let r = reply.new()
+        r.put("holder", h.holder)
+        r.filled("model", h.model)
+        r.int("input_tokens", h.input_tokens)
+        r.int("output_tokens", h.output_tokens)
+        shares.push(r.done())
+    }
+    let o = reply.new()
+    o.int("input_tokens", u.input_tokens)
+    o.int("output_tokens", u.output_tokens)
+    o.int("reports", u.reports)
+    o.list("by_holder", shares)
+    o.done()
+}
+
+priv fn question_rows(asked: Vec<model.Question>) -> Vec<str> {
+    let out: Vec<str> = []
+    for q in asked {
+        let r = reply.new()
+        r.int("n", q.n)
+        r.put("question", q.question)
+        r.put("asked_by", q.asked_by)
+        r.put("asked_at", q.asked_at)
+        r.maybe("answer", q.answer)
+        r.maybe("answered_by", q.answered_by)
+        r.maybe("answered_at", q.answered_at)
+        out.push(r.done())
+    }
+    out
+}
+
+priv fn ground_rows(ground: Vec<model.Ground>) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in ground {
+        let r = reply.new()
+        r.int("seq", g.seq)
+        r.put("title", g.title)
+        r.maybe("result", g.result)
+        r.put("standing", g.standing.describe())
+        out.push(r.done())
+    }
+    out
+}
+
+priv fn conflict_lines(conflicts: Vec<model.Conflict>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in conflicts { out.push(c.describe()) }
+    out
+}
+
+priv fn recall_rows(recalled: Vec<recall.Recalled>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in recalled {
+        let o = reply.new()
+        o.put("content", r.assertion.content)
+        o.put("why", r.why)
+        o.put("actor", r.assertion.actor)
+        o.maybe_int("task_seq", r.task_seq)
+        o.put("created_at", r.assertion.created_at)
+        o.put("id", r.assertion.id)
+        if r.standing is .Some(standing) {
+            o.put("standing", standing.name())
+            if standing.needs_checking() { o.maybe("caution", standing.describe()) }
+        }
+        o.maybe("corroboration", r.corroboration)
+        out.push(o.done())
+    }
+    out
+}
+
+// Taking work.
+
+@derive(std.Json) priv struct ClaimArgs { seq: i64, paths: Option<Vec<str>> = .None }
+
+priv fn claim(s: session.Session, a: ClaimArgs) -> str needs { session.Live } fails { db.Refused } {
+    s.sweep_announcing()
+    let got = tasks.claim(s.c, a.seq, s.terms(.None), a.paths ?? [])?
+    claimed(s, got)
+}
+
+/// A claim's answer: the task, everything already known about it, and what
+/// to do first.
+priv fn claimed(s: session.Session, got: tasks.Claim) -> str needs { session.Live } {
+    let seq = got.task.seq
+    s.begin_witnessing(seq)
+    let recalled = s.recall(seq)
+    let previously = s.inheritance(got.task.id, seq)
+    let o = reply.new()
+    o.int("claimed", seq)
+    o.put("holder", s.agent.actor())
+    o.put("lease_expires_at", got.task.lease_expires_at ?? "")
+    o.put("title", got.task.title)
+    o.put("body", got.task.body)
+    o.int("priority", got.task.priority)
+    o.put("project", got.task.project)
+    o.maybe("group", got.group)
+    o.strings("tags", got.tags)
+    o.strings("requires", got.requirements)
+    o.strings("paths", got.paths)
+    o.strings("overlaps", conflict_lines(got.conflicts))
+    o.list("recalled", recall_rows(recalled))
+    o.list("built_on", ground_rows(got.ground))
+    o.list("questions", question_rows(got.questions))
+    let attempts: Vec<str> = []
+    for t in got.attempts {
+        let r = reply.new()
+        r.int("n", t.n)
+        r.put("holder", t.holder)
+        r.filled("model", t.model)
+        r.put("outcome", t.outcome)
+        r.put("source", t.source)
+        r.put("actor", t.actor)
+        r.put("output", t.output)
+        r.put("at", t.at)
+        attempts.push(r.done())
+    }
+    o.list("attempts", attempts)
+    o.maybe("previously", previously)
+    o.put("reminder", reminder(got, s.heartbeat(), !recalled.is_empty(), previously is .Some(_)))
+    o.done()
+}
+
+/// What to do first, most pressing at the front.
+priv fn reminder(got: tasks.Claim, heartbeat: i64, recalled: bool, held_before: bool) -> str {
+    let said = "call task_update at least every $heartbeat minutes to keep this lease, then task_complete or task_fail when you are done"
+    if !got.conflicts.is_empty() {
+        said = "another agent is already in some of these files — say so before you edit them. Otherwise: $said"
+    }
+    let provisional: Vec<str> = []
+    for g in got.ground { if g.is_provisional() { provisional.push("task ${g.seq}") } }
+    if !provisional.is_empty() {
+        let one = provisional.len() == 1
+        said = "${std.text.join(provisional, ", ")} in `built_on` ${if one { "is" } else { "are" }} finished but still under review — a sent-back verdict would reopen ${if one { "it" } else { "them" }}, and your next check-in will say so if it happens. $said"
+    }
+    if recalled {
+        said = "read `recalled` first — earlier agents left those notes about this work, and each says where it came from. Then: $said"
+    }
+    if held_before {
+        said = "this task has been held before — `previously` says by whom and what moved under them; re-read those files rather than assuming the tree is untouched. $said"
+    }
+    if !got.attempts.is_empty() {
+        let last = got.attempts[got.attempts.len() - 1]
+        said = "this work has been rejected ${got.attempts.len()} time${text.plural(got.attempts.len())} — read `attempts`, newest last, and fix what the latest one (${last.outcome} by ${last.source}) says before anything else. $said"
+    }
+    if !got.questions.is_empty() {
+        said = "read `questions` before continuing — an earlier holder stopped for those decisions, and the answers are part of this task's brief. Then: $said"
+    }
+    said
+}
+
+@derive(std.Json) priv struct NextArgs { all_projects: Option<bool> = .None, avoid_conflicts: Option<bool> = .None }
+
+priv fn next(s: session.Session, a: NextArgs) -> str needs { session.Live } fails { db.Refused } {
+    s.sweep_announcing()
+    let d = tasks.claim_next(s.c, s.terms(a.avoid_conflicts), s.within(a.all_projects))?
+    let o = reply.new()
+    match d.claim {
+        .Some(got) => o.raw("claimed", claimed(s, got))
+        .None => o.put("idle", idle_reason(d))
+    }
+    if d.recess is .Some(recess) { o.put("recess", recess.describe()) }
+    o.ints("blocked", d.blocked)
+    let held: Vec<str> = []
+    for h in d.held {
+        let r = reply.new()
+        r.int("seq", h.seq)
+        r.int("review", h.review)
+        held.push(r.done())
+    }
+    o.list("held", held)
+    let awaiting: Vec<str> = []
+    for w in d.awaiting {
+        let r = reply.new()
+        r.int("seq", w.seq)
+        r.put("question", w.question.question)
+        awaiting.push(r.done())
+    }
+    o.list("awaiting_answer", awaiting)
+    let deferred: Vec<str> = []
+    for w in d.deferred {
+        let r = reply.new()
+        r.int("seq", w.seq)
+        r.strings("overlaps", conflict_lines(w.conflicts))
+        deferred.push(r.done())
+    }
+    o.list("deferred", deferred)
+    let recused: Vec<str> = []
+    for w in d.recused {
+        let r = reply.new()
+        r.int("seq", w.seq)
+        r.put("why", w.recusal.describe())
+        recused.push(r.done())
+    }
+    o.list("recused", recused)
+    let incompatible: Vec<str> = []
+    for w in d.incompatible {
+        let r = reply.new()
+        r.int("seq", w.seq)
+        r.strings("missing", w.missing)
+        incompatible.push(r.done())
+    }
+    o.list("incompatible", incompatible)
+    o.done()
+}
+
+priv fn are(n: u64) -> str { if n == 1 { " is" } else { "s are" } }
+
+/// Why there was nothing to hand out, and what would change that.
+priv fn idle_reason(d: tasks.Dispatch) -> str {
+    if d.recess is .Some(recess) {
+        return "in recess, not idle: ${recess.describe()}. Stand by rather than retrying; the human decides when claims resume"
+    }
+    let recused = d.recused.len()
+    let held = d.held.len()
+    let awaiting = d.awaiting.len()
+    let blocked = d.blocked.len()
+    let deferred = d.deferred.len()
+    let incompatible = d.incompatible.len()
+    let every = recused + held + awaiting + blocked + deferred + incompatible
+    if recused > 0 && recused == every {
+        return "$recused task${are(recused)} ready, but every one of them is a review of work this harness did — they need an agent in another harness. Tell the human; waiting will not change it"
+    }
+    if held > 0 && held == every {
+        let reviews: Vec<i64> = []
+        for h in d.held { if !reviews.contains(h.review) { reviews.push(h.review) } }
+        reviews.sort()
+        return "$held task${are(held)} finished but for a verdict: this queue holds dependents until review ${text.numbers(reviews)} concludes. The way forward is that review, not waiting"
+    }
+    if awaiting > 0 && awaiting == every {
+        return "$awaiting open task${are(awaiting)} awaiting a human answer; `awaiting_answer` names the question${text.plural(awaiting)}. No agent can make progress on ${if awaiting == 1 { "it" } else { "them" }} until the answer is recorded"
+    }
+    let also: Vec<str> = []
+    if held > 0 { also.push("$held held until a review delivers its verdict") }
+    if recused > 0 { also.push("$recused that this harness is recused from (they need another harness)") }
+    if awaiting > 0 { also.push("$awaiting awaiting a human answer before any agent can continue") }
+    if incompatible > 0 { also.push("$incompatible requiring capabilities this session does not advertise") }
+    if !d.in_recess.is_empty() { also.push("${d.in_recess.len()} in a project whose queue the human stood down") }
+    let rest = std.text.join(also, ", and ")
+    let tail = if rest.is_empty() { "" } else { ", and $rest" }
+    if blocked == 0 && deferred == 0 {
+        return if rest.is_empty() { "nothing is open in this project; the queue is empty" } else { "nothing is workable: $rest" }
+    }
+    if blocked == 0 {
+        return "$deferred task${are(deferred)} ready, but every one of them touches files another agent is working right now; try again once they finish$tail"
+    }
+    if deferred == 0 {
+        return "$blocked task${are(blocked)} open, but all of them are waiting on unfinished dependencies$tail"
+    }
+    "nothing is workable: $blocked task${are(blocked)} waiting on dependencies and $deferred overlapping files another agent is in$tail"
+}
+
+// Working it.
+
+@derive(std.Json) priv struct ScopeArgs { seq: i64, paths: Vec<str> }
+
+priv fn declare(s: session.Session, a: ScopeArgs) -> str needs { session.Live } fails { db.Refused } {
+    s.sweep_announcing()
+    let actor = s.agent.actor()
+    let task = tasks.require_holder(s.c, a.seq, actor)?
+    let overlaps = conflict_lines(scopes.declare(s.c, task.id, a.seq, a.paths, actor, s.config.refuse_conflicts)?)
+    let paths = scopes.patterns(s.c, task.id)?
+    let evidence = s.witnessed(a.seq)
+    let o = reply.new()
+    o.int("seq", a.seq)
+    o.array("paths", quoted(paths))
+    o.strings("overlaps", overlaps)
+    evidence.write(mut o, evidence.live)
+    let calm = if overlaps.is_empty() { "no other agent is in these files; go ahead" }
+        else { "tell the human about the overlap before editing those files, and prefer to work elsewhere until it clears" }
+    o.put("advice", evidence.advice() ?? calm)
+    o.done()
+}
+
+priv fn quoted(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items { out.push(reply.quote(item)) }
+    out
+}
+
+@derive(std.Json) priv struct PieceArgs {
+    title: str
+    body: Option<str> = .None
+    priority: Option<i64> = .None
+    paths: Option<Vec<str>> = .None
+    r#requires: Option<Vec<str>> = .None
+}
+
+@derive(std.Json) priv struct SplitArgs { seq: i64, subtasks: Vec<PieceArgs>, sequential: Option<bool> = .None }
+
+priv fn split(s: session.Session, a: SplitArgs) -> str needs { session.Live } fails { db.Refused } {
+    s.sweep_announcing()
+    let pieces: Vec<tasks.Subtask> = []
+    for p in a.subtasks {
+        pieces.push(tasks.Subtask {
+            title: p.title.clone(), body: p.body.clone() ?? "", priority: p.priority
+            paths: p.paths.clone() ?? [], requirements: p.r#requires.clone() ?? []
+        })
+    }
+    let sequential = a.sequential ?? false
+    let done = tasks.split(s.c, a.seq, s.agent.actor(), pieces, sequential)?
+    for child in done.children { s.announce(s.dispatchable("filed", child.seq)) }
+    let rows: Vec<str> = []
+    for i in 0..done.children.len() {
+        let r = reply.new()
+        r.int("seq", done.children[i].seq)
+        r.put("title", done.children[i].title)
+        if sequential && i > 0 { r.ints("waiting_for", [done.children[i - 1].seq]) }
+        r.strings("requires", tokens.normalize_all(pieces[i].requirements, "capability")?)
+        rows.push(r.done())
+    }
+    let o = reply.new()
+    o.int("seq", done.parent.seq)
+    o.put("status", done.parent.status)
+    o.array("subtasks", rows)
+    o.put("note", "task ${done.parent.seq} is back in the pool and now waits for ${rows.len()} piece${text.plural(rows.len())}; you no longer hold it. Call task_next for your own next piece of work")
+    o.done()
+}
+
+@derive(std.Json) priv struct ReleaseArgs { seq: i64, reason: str, question: Option<str> = .None }
+
+priv fn release(s: session.Session, a: ReleaseArgs) -> str needs { session.Live } fails { db.Refused } {
+    s.sweep_announcing()
+    let evidence = s.witnessed(a.seq)
+    let question: Option<str> = match a.question {
+        .Some(q) => .Some(q.trim())
+        .None => .None
+    }
+    let back = tasks.release(s.c, a.seq, s.agent.actor(), a.reason, question)?
+    let o = finished(back.task, a.reason.trim(), evidence, .None, [])
+    match back.asked {
+        .Some(asked) => {
+            herald.ask(s.config.question_hook, s.db_path, back.task, asked)
+            o.put("awaiting_answer", asked.question)
+        }
+        .None => s.announce(s.dispatchable("released", back.task.seq))
+    }
+    o.done()
+}
+
+@derive(std.Json) priv struct UpdateArgs {
+    seq: i64
+    note: str
+    status: Option<str> = .None
+    branch: Option<str> = .None
+    worktree: Option<str> = .None
+    pr_url: Option<str> = .None
+    input_tokens: Option<u64> = .None
+    output_tokens: Option<u64> = .None
+}
+
+/// Token figures to put on record, checked before anything is written.
+priv struct Spent { input: i64, output: i64 }
+
+priv fn spent(input: Option<u64>, output: Option<u64>) -> Option<Spent> fails { db.Refused } {
+    if input is .None && output is .None { return .None }
+    .Some(Spent { input: figure("input_tokens", input ?? 0)?, output: figure("output_tokens", output ?? 0)? })
+}
+
+priv fn figure(name: str, value: u64) -> i64 fails { db.Refused } {
+    let n = if value > std.i64.MAX.to_u64() { std.i64.MAX } else { value.to_i64() }
+    usage.check(name, n)?
+    n
+}
+
+priv fn put_on_record(s: session.Session, seq: i64, what: Option<Spent>) needs { session.Live } fails { db.Refused } {
+    if what is .Some(u) { usage.report(s.c, seq, s.agent.actor(), s.agent.model.clone() ?? "", u.input, u.output)? }
+}
+
+priv fn update(s: session.Session, a: UpdateArgs) -> str needs { session.Live } fails { db.Refused } {
+    s.sweep_announcing()
+    let start = false
+    if given(a.status) is .Some(raw) {
+        if (model.parse_status(raw) ?? "") != "in_progress" {
+            fail db.Refused { msg: "task_update can only set status to \"in_progress\" (got ${text.quoted(raw)}); use task_complete or task_fail to finish a task" }
+        }
+        start = true
+    }
+    let change = links.Change { branch: a.branch.clone(), worktree: a.worktree.clone(), pr_url: a.pr_url.clone() }
+    let report = spent(a.input_tokens, a.output_tokens)?
+    let done = tasks.update(s.c, a.seq, s.agent.actor(), start, a.note, s.config.lease_minutes(), change)?
+    put_on_record(s, a.seq, report)?
+    let shifted: Vec<str> = []
+    for moved in (deps.shifted(s.c, done.task.id) ?? []) { shifted.push(moved.describe()) }
+    let evidence = s.witnessed(a.seq)
+    let o = reply.new()
+    o.int("seq", done.task.seq)
+    o.put("status", done.task.status)
+    o.put("lease_expires_at", done.task.lease_expires_at ?? "")
+    o.put("note_recorded", a.note.trim())
+    if !change.is_empty() && done.links is .Some(found) { o.raw("links", links_json(found)) }
+    if report is .Some(_) { o.raw("usage", usage_json(usage.of_task(s.c, done.task.id)?)) }
+    o.strings("ground_shifted", shifted)
+    evidence.write(mut o, evidence.live)
+    o.maybe("advice", if shifted.is_empty() { evidence.advice() } else { .Some(shifted[0].clone()) })
+    o.done()
+}
+
+// Finishing it.
+
+/// The start of every finishing call's answer.
+priv fn finished(task: model.Task, result: str, evidence: session.Evidence, review: Option<i64>, delivered: Vec<verdicts.Delivered>) -> reply.Obj {
+    let o = reply.new()
+    o.int("seq", task.seq)
+    o.put("status", task.status)
+    o.put("result", result)
+    evidence.write(mut o, false)
+    o.maybe_int("review_filed", review)
+    let said: Vec<str> = []
+    let reopened = false
+    for v in delivered {
+        said.push(v.describe())
+        if v.reopened { reopened = true }
+    }
+    o.strings("verdicts", said)
+    if review is .Some(seq) {
+        o.put("advice", "this work was marked for review, so task $seq is now open for an agent in another harness — you cannot take it yourself. Tell the human.")
+    } else if reopened {
+        o.put("advice", "the work you sent back is open again carrying your findings; any agent — its author included — may pick it up, and completing it will file a fresh review. Tell the human the verdict.")
+    } else if !delivered.is_empty() {
+        o.put("advice", "your verdict is on the record. Tell the human what you concluded.")
+    } else {
+        o.maybe("advice", evidence.advice())
+    }
+    o
+}
+
+@derive(std.Json) priv struct CompleteArgs {
+    seq: i64
+    result: str
+    verdict: Option<str> = .None
+    input_tokens: Option<u64> = .None
+    output_tokens: Option<u64> = .None
+}
+
+priv fn complete(s: session.Session, a: CompleteArgs) -> str needs { session.Live } fails { db.Refused } {
+    s.sweep_announcing()
+    let verdict: Option<str> = match given(a.verdict) {
+        .Some(raw) => .Some(verdicts.parse(raw)?)
+        .None => .None
+    }
+    let report = spent(a.input_tokens, a.output_tokens)?
+    put_on_record(s, a.seq, report)?
+    let evidence = s.witnessed(a.seq)
+    let shown: str = ""
+    if (try tasks.get(s.c, a.seq)) is .Ok(task) {
+        if task.review && s.witness is .Some(w) { shown = exhibit.brief(s.c, w, task) ?? "" }
+        let _ = try footing.settle(s.c, s.footing(), task.id)
+    }
+    let done = tasks.complete(s.c, a.seq, s.agent.actor(), a.result, verdict, shown, s.config.max_attempts)?
+    s.announce(s.dispatched(done))
+    finished(done.task, done.task.result ?? "", evidence, done.review, done.verdicts).done()
+}
+
+@derive(std.Json) priv struct FailArgs {
+    seq: i64
+    reason: str
+    input_tokens: Option<u64> = .None
+    output_tokens: Option<u64> = .None
+}
+
+priv fn give_up(s: session.Session, a: FailArgs) -> str needs { session.Live } fails { db.Refused } {
+    s.sweep_announcing()
+    let report = spent(a.input_tokens, a.output_tokens)?
+    put_on_record(s, a.seq, report)?
+    let evidence = s.witnessed(a.seq)
+    if (try tasks.get(s.c, a.seq)) is .Ok(task) { let _ = try footing.settle(s.c, s.footing(), task.id) }
+    let done = tasks.give_up(s.c, a.seq, s.agent.actor(), a.reason)?
+    finished(done.task, done.task.result ?? "", evidence, done.review, done.verdicts).done()
+}
+
+// Groups.
+
+@derive(std.Json) priv struct GroupListArgs { path: Option<str> = .None, depth: Option<u64> = .None }
+
+priv fn group_list(s: session.Session, a: GroupListArgs) -> str needs { session.Live } fails { db.Refused } {
+    s.sweep_announcing()
+    let base: str = ""
+    if a.path is .Some(raw) {
+        base = groups.normalize_path(raw)?
+        groups.require(s.c, s.project, base)?
+    }
+    let top = if base.is_empty() { 0 } else { rollup.depth(base) }
+    let rows: Vec<str> = []
+    for r in rollup.of_project(s.c, s.project, s.config.holds_for_review)? {
+        if !base.is_empty() && !rollup.under(r.path, base) { continue }
+        if a.depth is .Some(levels) && r.depth >= top + levels { continue }
+        rows.push(r.json.clone())
+    }
+    let o = reply.new()
+    o.put("project", s.project)
+    o.count("count", rows.len())
+    o.array("groups", rows)
+    o.done()
+}
+
+priv fn group_json(project: str, g: groups.Group) -> str {
+    let o = reply.new()
+    o.put("project", project)
+    o.put("path", g.path)
+    let slug: str = ""
+    for level in g.path.split("/") { slug = level.clone() }
+    o.put("slug", slug)
+    o.filled("title", g.title)
+    o.filled("body", g.body)
+    o.put("created_by", g.created_by)
+    o.put("created_at", g.created_at)
+    o.done()
+}
+
+@derive(std.Json) priv struct GroupAddArgs {
+    path: str
+    title: Option<str> = .None
+    body: Option<str> = .None
+    parents: Option<bool> = .None
+}
+
+priv fn group_add(s: session.Session, a: GroupAddArgs) -> str needs { session.Live } fails { db.Refused } {
+    group_json(s.project, groups.add(s.c, s.project, a.path, a.title ?? "", a.body ?? "", s.agent.actor(), a.parents ?? false)?)
+}
+
+priv fn placed_row(seq: i64, placement: str, from: Option<str>) -> str {
+    let r = reply.new()
+    r.int("seq", seq)
+    r.put("placement", placement)
+    r.maybe("from", from)
+    r.done()
+}
+
+@derive(std.Json) priv struct GroupPutArgs { path: str, seqs: Vec<i64> }
+
+priv fn group_put(s: session.Session, a: GroupPutArgs) -> str needs { session.Live } fails { db.Refused } {
+    if a.seqs.is_empty() { fail db.Refused { msg: "name at least one task in `seqs`" } }
+    let rows: Vec<str> = []
+    for p in groups.put(s.c, s.project, a.path, a.seqs, s.agent.actor())? {
+        let how = if p.joined { "joined" } else if p.from is .Some(_) { "moved" } else { "already" }
+        rows.push(placed_row(p.seq, how, p.from))
+    }
+    let o = reply.new()
+    o.put("group", groups.normalize_path(a.path)?)
+    o.array("placed", rows)
+    o.done()
+}
+
+@derive(std.Json) priv struct GroupTakeArgs { seqs: Vec<i64> }
+
+priv fn group_take(s: session.Session, a: GroupTakeArgs) -> str needs { session.Live } fails { db.Refused } {
+    if a.seqs.is_empty() { fail db.Refused { msg: "name at least one task in `seqs`" } }
+    let rows: Vec<str> = []
+    let loose = a.seqs.clone()
+    for t in groups.take(s.c, a.seqs, s.agent.actor())? {
+        rows.push(placed_row(t.seq, "left", .Some(t.from.clone())))
+        loose.retain { seq => seq != t.seq }
+    }
+    let o = reply.new()
+    o.array("left", rows)
+    o.ints("not_grouped", loose)
+    o.done()
+}
+
+@derive(std.Json) priv struct GroupMoveArgs { from: str, to: str, parents: Option<bool> = .None }
+
+priv fn group_move(s: session.Session, a: GroupMoveArgs) -> str needs { session.Live } fails { db.Refused } {
+    group_json(s.project, groups.move_to(s.c, s.project, a.from, a.to, s.agent.actor(), a.parents ?? false)?)
+}
+
+@derive(std.Json) priv struct GroupPathArgs { path: str }
+
+priv fn group_remove(s: session.Session, a: GroupPathArgs) -> str needs { session.Live } fails { db.Refused } {
+    groups.remove(s.c, s.project, a.path)?
+    let o = reply.new()
+    o.put("removed", groups.normalize_path(a.path)?)
+    o.done()
+}
+
+// Memory.
+
+@derive(std.Json) priv struct MemStoreArgs {
+    content: str
+    tags: Option<str> = .None
+    task_seq: Option<i64> = .None
+    paths: Option<Vec<str>> = .None
+}
+
+priv fn mem_store(s: session.Session, a: MemStoreArgs) -> str needs { session.Live } fails { db.Refused } {
+    let kept = memory.record(s.c, s.project, a.content, a.tags ?? "", s.agent.actor(), a.task_seq)?
+    let fact = kept.assertion
+    let task_id: Option<str> = .None
+    if a.task_seq is .Some(seq) && (try tasks.get(s.c, seq)) is .Ok(task) { task_id = .Some(task.id.clone()) }
+    let anchored = footing.anchor(s.c, s.footing(), fact.id, footing.ground(s.c, task_id, a.paths ?? [])) ?? []
+    let o = reply.new()
+    o.put("id", fact.id)
+    o.put("project", fact.project)
+    o.put("content", fact.content)
+    o.strings("tags", text.pieces(fact.tags))
+    o.put("actor", fact.actor)
+    o.maybe_int("task_seq", a.task_seq)
+    o.put("created_at", fact.created_at)
+    o.flag("affirmed", kept.affirmed)
+    o.strings("anchored_to", anchored)
+    o.maybe("corroboration", footing.corroboration(s.c, fact))
+    o.done()
+}
+
+@derive(std.Json) priv struct MemSearchArgs {
+    query: str
+    limit: Option<u64> = .None
+    all_projects: Option<bool> = .None
+    include_superseded: Option<bool> = .None
+}
+
+priv fn mem_search(s: session.Session, a: MemSearchArgs) -> str needs { session.Live } fails { db.Refused } {
+    let project = s.within(a.all_projects)
+    let limit = std.num.max(std.num.min(a.limit ?? 20, 200), 1).to_i64()
+    let found = memory.search(s.c, memory.Query { words: a.query.clone(), project: project.clone(), limit, superseded: a.include_superseded ?? false })?
+    let rows: Vec<str> = []
+    for fact in found {
+        let r = reply.new()
+        r.put("id", fact.id)
+        r.put("content", fact.content)
+        r.strings("tags", text.pieces(fact.tags))
+        r.put("actor", fact.actor)
+        r.put("created_at", fact.created_at)
+        if project is .None { r.put("project", fact.project) }
+        r.flag("superseded", fact.superseded_by is .Some(_))
+        if footing.standing(s.c, s.footing(), s.project, fact.id) is .Some(standing) {
+            r.put("standing", standing.name())
+            r.maybe("footing", standing.describe())
+        }
+        rows.push(r.done())
+    }
+    let o = reply.new()
+    o.put("query", a.query)
+    o.put("project", s.project)
+    o.bool("all_projects", project is .None)
+    o.count("count", rows.len())
+    o.array("assertions", rows)
+    o.done()
+}

@@ -1,0 +1,233 @@
+/// What the witness has seen each task do to the working tree, as stored.
+namespace sightings
+
+/// The tree a holding started from.
+pub struct Baseline {
+    pub seq: i64
+    pub task_id: str
+    pub tree: eyes.Tree
+}
+
+priv fn baseline(row: db.Row) -> Baseline {
+    let entries: std.Map<str, str> = std.json.decode<std.Map<str, str>>(row.text(3)) ?? std.Map.new()
+    Baseline { seq: row.int(0), task_id: row.text(1), tree: eyes.Tree { head: row.text(2), entries, truncated: false } }
+}
+
+/// Start watching a claim: put away what the last holding did, then record
+/// the tree as it stands.
+pub fn begin(c: db.Conn, seq: i64, tree: eyes.Tree, holder: str) needs { db.Store } fails { db.Refused } {
+    db.tx(c) {
+        let task_id = tasks.get(c, seq)?.id.clone()
+        let now = text.now()
+        archive(c, task_id, now)?
+        let _ = db.exec(c, "DELETE FROM task_changes WHERE task_id = ?1", [db.t(task_id)])?
+        let _ = db.exec(c, r#"INSERT INTO task_witness (task_id, head, tree, at, holder)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(task_id) DO UPDATE SET
+               head = excluded.head, tree = excluded.tree, at = excluded.at,
+               holder = excluded.holder"#,
+            [db.t(task_id), db.t(tree.head), db.t(std.json.encode(tree.entries)), db.t(now), db.t(holder)])?
+    }?
+}
+
+priv fn archive(c: db.Conn, task_id: str, now: str) needs { db.Store } fails { db.Refused } {
+    let .Some(was) = db.one(c, "SELECT head, tree, at, holder FROM task_witness WHERE task_id = ?1", [db.t(task_id)])? else { return }
+    let ended: str = ""
+    let ended_at: str = ""
+    let closing = db.one(c, r#"SELECT kind, at FROM task_events
+             WHERE task_id = ?1
+               AND kind IN ('completed','failed','released','lease_expired','cancelled')
+               AND at >= ?2
+             ORDER BY at DESC, id DESC LIMIT 1"#, [db.t(task_id), db.t(was.text(2))])?
+    if closing is .Some(row) {
+        ended = row.text(0)
+        ended_at = row.text(1)
+    }
+    let n = db.number(c, "SELECT COALESCE(MAX(n), 0) + 1 FROM task_tenures WHERE task_id = ?1", [db.t(task_id)])?
+    let id = text.new_id()
+    let _ = db.exec(c, r#"INSERT INTO task_tenures
+           (id, task_id, n, holder, began_at, ended, ended_at, head, tree, archived_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"#,
+        [db.t(id), db.t(task_id), db.n(n), db.t(was.text(3)), db.t(was.text(2)), db.t(ended), db.t(ended_at),
+         db.t(was.text(0)), db.t(was.text(1)), db.t(now)])?
+    let _ = db.exec(c, r#"INSERT INTO tenure_changes (tenure_id, path, kind, hash, first_seen, last_seen)
+         SELECT ?1, path, kind, hash, first_seen, last_seen
+         FROM task_changes WHERE task_id = ?2"#, [db.t(id), db.t(task_id)])?
+}
+
+priv fn observed(row: db.Row) -> model.Observed {
+    model.Observed { path: row.text(0), kind: row.text(1), hash: row.text(2), first_seen: row.text(3), last_seen: row.text(4) }
+}
+
+/// Every earlier holding of a task, oldest first.
+pub fn tenures(c: db.Conn, task_id: str) -> Vec<model.Tenure> needs { db.Sq } fails { db.Refused } {
+    let out: Vec<model.Tenure> = []
+    let found = db.rows(c, "SELECT id, n, holder, began_at, ended, ended_at FROM task_tenures WHERE task_id = ?1 ORDER BY n", [db.t(task_id)])?
+    for row in found {
+        let changes: Vec<model.Observed> = []
+        for moved in db.rows(c, "SELECT path, kind, hash, first_seen, last_seen FROM tenure_changes WHERE tenure_id = ?1 ORDER BY path", [db.t(row.text(0))])? {
+            changes.push(observed(moved))
+        }
+        out.push(model.Tenure { n: row.int(1), holder: row.text(2), began_at: row.text(3), ended: row.text(4), ended_at: row.text(5), changes })
+    }
+    out
+}
+
+/// The baselines of every live task in a project.
+pub fn baselines(c: db.Conn, project: str) -> Vec<Baseline> needs { db.Sq } fails { db.Refused } {
+    let out: Vec<Baseline> = []
+    let found = db.rows(c, r#"SELECT t.seq, w.task_id, w.head, w.tree
+             FROM task_witness w JOIN tasks t ON t.id = w.task_id
+             WHERE t.project = ?1 AND t.status IN ('claimed','in_progress')
+             ORDER BY t.seq"#, [db.t(project)])?
+    for row in found { out.push(baseline(row)) }
+    out
+}
+
+pub fn baseline_of(c: db.Conn, task_id: str) -> Option<Baseline> needs { db.Sq } fails { db.Refused } {
+    let found = db.one(c, r#"SELECT t.seq, w.task_id, w.head, w.tree
+                 FROM task_witness w JOIN tasks t ON t.id = w.task_id WHERE t.id = ?1"#, [db.t(task_id)])?
+    match found {
+        .Some(row) => .Some(baseline(row))
+        .None => .None
+    }
+}
+
+/// Bring a task's list of changed files up to date with what was just seen.
+/// The hash stays as last confirmed, so another agent's edit shows as stale.
+pub fn record(c: db.Conn, task_id: str, changes: Vec<eyes.Change>, actor: str) needs { db.Store } fails { db.Refused } {
+    db.tx(c) {
+        let now = text.now()
+        let known = db.texts(c, "SELECT path FROM task_changes WHERE task_id = ?1", [db.t(task_id)])?
+        let fresh: Vec<str> = []
+        let seen: Vec<str> = []
+        for change in changes {
+            seen.push(change.path.clone())
+            if known.contains(change.path) {
+                let _ = db.exec(c, "UPDATE task_changes SET kind = ?3 WHERE task_id = ?1 AND path = ?2",
+                    [db.t(task_id), db.t(change.path), db.t(change.kind)])?
+            } else {
+                let _ = db.exec(c, r#"INSERT INTO task_changes (id, task_id, path, kind, hash, first_seen, last_seen)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)"#,
+                    [db.t(text.new_id()), db.t(task_id), db.t(change.path), db.t(change.kind), db.t(change.hash), db.t(now)])?
+                fresh.push(change.path.clone())
+            }
+        }
+        for path in known {
+            if !seen.contains(path) {
+                let _ = db.exec(c, "DELETE FROM task_changes WHERE task_id = ?1 AND path = ?2", [db.t(task_id), db.t(path)])?
+            }
+        }
+        if !fresh.is_empty() {
+            audit.event(c, task_id, now, actor, "witnessed", "saw ${std.text.join(fresh, ", ")} change")?
+        }
+    }?
+}
+
+/// The holder has just looked: these versions are the ones it knows.
+pub fn confirm(c: db.Conn, task_id: str, changes: Vec<eyes.Change>) needs { db.Store } fails { db.Refused } {
+    db.tx(c) {
+        let now = text.now()
+        for change in changes {
+            let _ = db.exec(c, "UPDATE task_changes SET hash = ?3, last_seen = ?4 WHERE task_id = ?1 AND path = ?2",
+                [db.t(task_id), db.t(change.path), db.t(change.hash), db.t(now)])?
+        }
+    }?
+}
+
+pub fn touched(c: db.Conn, task_id: str) -> Vec<model.Observed> needs { db.Sq } fails { db.Refused } {
+    let out: Vec<model.Observed> = []
+    let found = db.rows(c, "SELECT path, kind, hash, first_seen, last_seen FROM task_changes WHERE task_id = ?1 ORDER BY path", [db.t(task_id)])?
+    for row in found { out.push(observed(row)) }
+    out
+}
+
+pub fn footprint(c: db.Conn, task_id: str) -> model.Footprint needs { db.Sq } fails { db.Refused } {
+    if db.number(c, "SELECT COUNT(*) FROM task_witness WHERE task_id = ?1", [db.t(task_id)])? == 0 { return .Unwatched }
+    let paths = db.number(c, "SELECT COUNT(*) FROM task_changes WHERE task_id = ?1", [db.t(task_id)])?
+    if paths == 0 { return .ReadOnly }
+    let alongside = db.number(c, r#"SELECT COUNT(*) FROM task_changes mine
+             JOIN task_changes theirs ON theirs.path = mine.path
+                                     AND theirs.task_id <> mine.task_id
+             JOIN tasks t ON t.id = theirs.task_id
+             WHERE mine.task_id = ?1
+               AND t.project = (SELECT project FROM tasks WHERE id = ?1)"#, [db.t(task_id)])?
+    .Modified { paths, shared: alongside > 0 }
+}
+
+priv fn covers(patterns: Vec<str>, path: str) -> bool {
+    for pattern in patterns { if glob.matches(pattern, path) { return true } }
+    false
+}
+
+/// Files this task and another live one both declared and both changed,
+/// where they last knew different versions.
+pub fn contention(c: db.Conn, task_id: str) -> Vec<model.Contention> needs { db.Sq } fails { db.Refused } {
+    let mine = scopes.patterns(c, task_id)?
+    if mine.is_empty() { return [] }
+    let out: Vec<model.Contention> = []
+    let found = db.rows(c, r#"SELECT mine.path, mine.hash, mine.last_seen,
+                    t.seq, t.title, t.status, t.claimed_by,
+                    theirs.hash, theirs.last_seen, t.id
+             FROM task_changes mine
+             JOIN task_changes theirs ON theirs.path = mine.path
+                                     AND theirs.task_id <> mine.task_id
+             JOIN tasks t ON t.id = theirs.task_id
+             WHERE mine.task_id = ?1
+               AND t.status IN ('claimed','in_progress')
+               AND t.project = (SELECT project FROM tasks WHERE id = ?1)
+             ORDER BY mine.path, t.seq"#, [db.t(task_id)])?
+    for row in found {
+        if row.text(1) == row.text(7) || !covers(mine, row.text(0)) { continue }
+        if !covers(scopes.patterns(c, row.text(9))?, row.text(0)) { continue }
+        out.push(model.Contention {
+            path: row.text(0), hash: row.text(1), last_seen: row.text(2)
+            other_seq: row.int(3), other_title: row.text(4), other_status: row.text(5), other_holder: row.maybe(6)
+            other_hash: row.text(7), other_last_seen: row.text(8)
+        })
+    }
+    out
+}
+
+/// Changed files a task with a declared scope never mentioned.
+pub fn undeclared(c: db.Conn, task_id: str) -> Vec<str> needs { db.Sq } fails { db.Refused } {
+    let patterns = scopes.patterns(c, task_id)?
+    let out: Vec<str> = []
+    if patterns.is_empty() { return out }
+    for seen in touched(c, task_id)? {
+        if !covers(patterns, seen.path) { out.push(seen.path.clone()) }
+    }
+    out
+}
+
+pub struct Kept { pub hash: str, pub content: Vec<u8> }
+
+pub fn keep(c: db.Conn, blobs: Vec<Kept>) needs { db.Store } fails { db.Refused } {
+    if blobs.is_empty() { return }
+    db.tx(c) {
+        let now = text.now()
+        for blob in blobs {
+            let _ = db.exec(c, r#"INSERT INTO witness_blobs (hash, content, size, at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(hash) DO UPDATE SET at = excluded.at"#,
+                [db.t(blob.hash), .Blob(blob.content.clone()), db.n(blob.content.len().to_i64()), db.t(now)])?
+        }
+    }?
+}
+
+pub fn blob(c: db.Conn, hash: str) -> Option<Vec<u8>> needs { db.Sq } fails { db.Refused } {
+    match db.one(c, "SELECT content FROM witness_blobs WHERE hash = ?1", [db.t(hash)])? {
+        .Some(row) => .Some(row.bytes(0))
+        .None => .None
+    }
+}
+
+pub fn has_blob(c: db.Conn, hash: str) -> bool needs { db.Sq } fails { db.Refused } {
+    db.number(c, "SELECT EXISTS(SELECT 1 FROM witness_blobs WHERE hash = ?1)", [db.t(hash)])? == 1
+}
+
+pub fn prune_blobs(c: db.Conn, before: str) needs { db.Sq } fails { db.Refused } {
+    let _ = db.exec(c, r#"DELETE FROM witness_blobs
+             WHERE at < ?1
+               AND hash NOT IN (SELECT hash FROM task_changes)
+               AND hash NOT IN (SELECT hash FROM tenure_changes)"#, [db.t(before)])?
+}

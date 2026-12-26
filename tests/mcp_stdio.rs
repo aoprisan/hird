@@ -1447,8 +1447,7 @@ fn a_client_that_only_discovers_leaves_a_clean_exit() {
 
     let sandbox = Sandbox::new();
     let mut child = sandbox
-        .command()
-        .arg("mcp")
+        .mcp_command()
         .env("HIRD_HARNESS", "claude-code")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2026,4 +2025,27 @@ fn codex_and_gemini_hooks_report_through_the_holders_call_too() {
         (Some(300), Some(25))
     );
     session.shutdown();
+}
+
+/// Another implementation offers the same tools and tells agents the same
+/// rules. Without `HIRD_MCP_BIN` this compares the Rust server with itself.
+#[test]
+fn every_implementation_describes_itself_alike() {
+    let sandbox = Sandbox::new();
+    sandbox.git_init();
+    let open = |command| {
+        let mut session = McpSession::from_command(command, support::Lifecycle::Raw);
+        let hello = session.initialize();
+        let tools = session.request("tools/list", json!({}));
+        session.shutdown();
+        (hello["result"].clone(), tools["result"]["tools"].clone())
+    };
+    let mut native = sandbox.command();
+    native.arg("mcp");
+    let (rust_hello, rust_tools) = open(native);
+    let (hello, tools) = open(sandbox.mcp_command());
+
+    assert_eq!(hello["instructions"], rust_hello["instructions"]);
+    assert_eq!(hello["serverInfo"], rust_hello["serverInfo"]);
+    assert_eq!(tools, rust_tools);
 }

@@ -1,0 +1,331 @@
+/// Named groups of tasks, nested like directories, one tree per project.
+namespace groups
+
+const DEPTH_MAX: u64 = 8
+
+pub struct Group {
+    pub id: str
+    pub path: str
+    pub title: str
+    pub body: str
+    pub created_by: str
+    pub created_at: str
+}
+
+pub struct Listed {
+    pub group: Group
+    pub direct: i64
+    pub total: i64
+}
+
+pub fn normalize_path(raw: str) -> str fails { db.Refused } {
+    let path = raw.trim()
+    while path.starts_with("/") { path = path[1..].clone() }
+    while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    if path.is_empty() {
+        fail db.Refused { msg: "a group path is not empty: name the group, e.g. `v1.2` or `v1.2/serde-migration`" }
+    }
+    let levels = path.split("/")
+    if levels.len() > DEPTH_MAX {
+        fail db.Refused { msg: "group path ${text.quoted(path)} is ${levels.len()} levels deep; the limit is $DEPTH_MAX" }
+    }
+    for level in levels {
+        if level.is_empty() {
+            fail db.Refused { msg: "group path ${text.quoted(path)} has an empty level (two slashes in a row)" }
+        }
+        if level.len() > 64 { fail db.Refused { msg: "group name ${text.quoted(level)} is longer than 64 characters" } }
+        let good = std.text.is_ascii_alnum(level.byte(0))
+        for b in std.bytes.of_str(level) {
+            if !std.text.is_ascii_alnum(b) && b != '.' && b != '-' && b != '_' { good = false }
+        }
+        if !good {
+            fail db.Refused { msg: "group name ${text.quoted(level)} in ${text.quoted(path)} is refused: a level starts with a letter or digit and uses only letters, digits, '.', '-' and '_'" }
+        }
+    }
+    path
+}
+
+priv fn resolve(c: db.Conn, project: str, path: str) -> Option<str> needs { db.Sq } fails { db.Refused } {
+    let parent: str = ""
+    for slug in path.split("/") {
+        let found = db.texts(c, r#"SELECT id FROM task_groups
+                 WHERE project = ?1 AND COALESCE(parent_id, '') = ?2 AND slug = ?3"#, [db.t(project), db.t(parent), db.t(slug)])?
+        if found.is_empty() { return .None }
+        parent = found[0].clone()
+    }
+    .Some(parent)
+}
+
+priv fn need(c: db.Conn, project: str, path: str) -> str needs { db.Sq } fails { db.Refused } {
+    if resolve(c, project, path)? is .Some(id) { return id.clone() }
+    let known: Vec<str> = []
+    for group in all(c, .Some(project.clone()))? { known.push(group.path.clone()) }
+    let listed = if known.is_empty() { "there are no groups in this project yet" }
+        else if known.len() <= 12 { "groups here: ${std.text.join(known, ", ")}" }
+        else { "${known.len()} groups here; `hird group ls` lists them" }
+    fail db.Refused { msg: "no group $path in this project ($listed). `hird group add $path` creates it" }
+}
+
+/// Refuse a path no group has.
+pub fn require(c: db.Conn, project: str, path: str) needs { db.Sq } fails { db.Refused } { let _ = need(c, project, path)? }
+
+priv fn insert(c: db.Conn, project: str, parent: Option<str>, slug: str, title: str, body: str, actor: str) -> str needs { db.Store } fails { db.Refused } {
+    let id = text.new_id()
+    let _ = db.exec(c, "INSERT INTO task_groups (id, project, parent_id, slug, title, body, created_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        [db.t(id), db.t(project), db.opt(parent), db.t(slug), db.t(title), db.t(body), db.t(actor), db.t(text.now())])?
+    id
+}
+
+/// Every level of `path`, created where it is missing.
+priv fn ensure(c: db.Conn, project: str, path: str, actor: str) -> str needs { db.Store } fails { db.Refused } {
+    let parent: Option<str> = .None
+    let so_far: Vec<str> = []
+    for slug in path.split("/") {
+        so_far.push(slug.clone())
+        let id = match resolve(c, project, std.text.join(so_far, "/"))? {
+            .Some(found) => found.clone()
+            .None => insert(c, project, parent, slug, "", "", actor)?
+        }
+        parent = .Some(id)
+    }
+    parent ?? ""
+}
+
+priv struct Place { parent: Option<str>, missing: str, slug: str }
+
+/// Where a path's last level goes; `missing` names a parent that is not there.
+priv fn place(c: db.Conn, project: str, path: str, actor: str, parents: bool) -> Place needs { db.Store } fails { db.Refused } {
+    let cut = path.rsplit_once("/") catch {
+        std.NotFound { .. } => { return Place { parent: .None, missing: "", slug: path.clone() } }
+    }
+    let slug = cut.after.clone()
+    let above = cut.before.clone()
+    if resolve(c, project, above)? is .Some(id) { return Place { parent: .Some(id.clone()), missing: "", slug } }
+    if parents { return Place { parent: .Some(ensure(c, project, above, actor)?), missing: "", slug } }
+    Place { parent: .None, missing: above, slug }
+}
+
+pub fn add(c: db.Conn, project: str, raw: str, title: str, body: str, actor: str, parents: bool) -> Group needs { db.Store } fails { db.Refused } {
+    let path = normalize_path(raw)?
+    let name = title.trim()
+    if name.char_count() > 200 { fail db.Refused { msg: "a group title is at most 200 characters" } }
+    db.tx(c) {
+        if resolve(c, project, path)? is .Some(_) {
+            fail db.Refused { msg: "group $path already exists in this project" }
+        }
+        let at = place(c, project, path, actor, parents)?
+        if !at.missing.is_empty() {
+            fail db.Refused { msg: "group ${at.missing} does not exist, so $path has nowhere to go; add ${at.missing} first, or pass --parents to create every missing level" }
+        }
+        let id = insert(c, project, at.parent, at.slug, name, body, actor)?
+        fetch(c, id)?
+    }?
+}
+
+priv fn fetch(c: db.Conn, id: str) -> Group needs { db.Sq } fails { db.Refused } {
+    let path = path_of(c, id)?
+    match db.one(c, "SELECT id, title, body, created_by, created_at FROM task_groups WHERE id = ?1", [db.t(id)])? {
+        .Some(row) => Group { id: row.text(0), path, title: row.text(1), body: row.text(2), created_by: row.text(3), created_at: row.text(4) }
+        .None => { fail db.Refused { msg: "group $path is gone" } }
+    }
+}
+
+priv fn path_of(c: db.Conn, id: str) -> str needs { db.Sq } fails { db.Refused } {
+    let levels: Vec<str> = []
+    let cursor: Option<str> = .Some(id.clone())
+    while cursor is .Some(at) {
+        let .Some(row) = db.one(c, "SELECT slug, parent_id FROM task_groups WHERE id = ?1", [db.t(at)])? else { break }
+        levels.push(row.text(0))
+        cursor = row.maybe(1)
+        if levels.len() > DEPTH_MAX {
+            fail db.Refused { msg: "group $id is nested more than $DEPTH_MAX deep, or its parents form a ring" }
+        }
+    }
+    levels.reverse()
+    std.text.join(levels, "/")
+}
+
+pub fn of_task(c: db.Conn, task_id: str) -> Option<str> needs { db.Sq } fails { db.Refused } {
+    let found = db.texts(c, "SELECT group_id FROM task_group_members WHERE task_id = ?1", [db.t(task_id)])?
+    if found.is_empty() { .None } else { .Some(path_of(c, found[0])?) }
+}
+
+priv fn all(c: db.Conn, project: Option<str>) -> Vec<Group> needs { db.Sq } fails { db.Refused } {
+    let out: Vec<Group> = []
+    let found = db.rows(c, r#"WITH RECURSIVE tree(id, path) AS (
+           SELECT id, slug FROM task_groups WHERE parent_id IS NULL AND (?1 IS NULL OR project = ?1)
+           UNION ALL
+           SELECT g.id, tree.path || '/' || g.slug
+           FROM task_groups g JOIN tree ON g.parent_id = tree.id
+         )
+         SELECT g.id, tree.path, g.title, g.body, g.created_by, g.created_at
+         FROM tree JOIN task_groups g ON g.id = tree.id
+         ORDER BY g.project, tree.path"#, [db.opt(project)])?
+    for row in found {
+        out.push(Group { id: row.text(0), path: row.text(1), title: row.text(2), body: row.text(3), created_by: row.text(4), created_at: row.text(5) })
+    }
+    out
+}
+
+/// A project's groups with how many tasks sit in each, and in and under it.
+pub fn list(c: db.Conn, project: str) -> Vec<Listed> needs { db.Sq } fails { db.Refused } {
+    let direct: std.Map<str, i64> = std.Map.new()
+    let counted = db.rows(c, r#"SELECT m.group_id, COUNT(*) FROM task_group_members m
+             JOIN task_groups g ON g.id = m.group_id
+             WHERE g.project = ?1 GROUP BY m.group_id"#, [db.t(project)])?
+    for row in counted { direct.insert(row.text(0), row.int(1)) }
+    let known = all(c, .Some(project.clone()))?
+    let out: Vec<Listed> = []
+    for group in known {
+        let total: i64 = 0
+        for other in known {
+            if other.path == group.path || other.path.starts_with("${group.path}/") { total += direct.lookup(other.id) ?? 0 }
+        }
+        out.push(Listed { group: group.clone(), direct: direct.lookup(group.id) ?? 0, total })
+    }
+    out
+}
+
+/// What became of one task put into a group: `from` names the group it left.
+pub struct Placed {
+    pub seq: i64
+    pub joined: bool
+    pub from: Option<str>
+}
+
+pub fn put(c: db.Conn, project: str, raw: str, seqs: Vec<i64>, actor: str) -> Vec<Placed> needs { db.Store } fails { db.Refused } {
+    let path = normalize_path(raw)?
+    db.tx(c) {
+        let group_id = need(c, project, path)?
+        let found: Vec<model.Task> = []
+        for seq in seqs {
+            let task = tasks.get(c, seq)?
+            if task.project != project {
+                fail db.Refused { msg: "task $seq belongs to project ${task.project}; groups are per project, and $path is in $project" }
+            }
+            found.push(move task)
+        }
+        let now = text.now()
+        let out: Vec<Placed> = []
+        for task in found { out.push(join(c, task.id, task.seq, group_id, actor, now, "")?) }
+        out
+    }?
+}
+
+priv fn join(c: db.Conn, task_id: str, seq: i64, group_id: str, actor: str, now: str, because: str) -> Placed needs { db.Store } fails { db.Refused } {
+    let current = db.texts(c, "SELECT group_id FROM task_group_members WHERE task_id = ?1", [db.t(task_id)])?
+    if current.contains(group_id) { return Placed { seq, joined: false, from: .None } }
+    let to = path_of(c, group_id)?
+    let from: Option<str> = if current.is_empty() { .None } else { .Some(path_of(c, current[0])?) }
+    let _ = db.exec(c, r#"INSERT INTO task_group_members (task_id, group_id, actor, at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (task_id) DO UPDATE SET
+           group_id = excluded.group_id, actor = excluded.actor, at = excluded.at"#,
+        [db.t(task_id), db.t(group_id), db.t(actor), db.t(now)])?
+    let what = match from {
+        .Some(old) => "moved from group $old to group $to"
+        .None => "joined group $to"
+    }
+    audit.event(c, task_id, now, actor, "grouped", if because.is_empty() { what } else { "$what ($because)" })?
+    Placed { seq, joined: true, from }
+}
+
+/// Put a task made from another where the other one sits.
+pub fn inherit(c: db.Conn, from_id: str, from_seq: i64, to_id: str, actor: str, now: str) needs { db.Store } fails { db.Refused } {
+    let found = db.texts(c, "SELECT group_id FROM task_group_members WHERE task_id = ?1", [db.t(from_id)])?
+    if !found.is_empty() { let _ = join(c, to_id, 0, found[0], actor, now, "with task $from_seq")? }
+}
+
+pub struct Taken { pub seq: i64, pub from: str }
+
+pub fn take(c: db.Conn, seqs: Vec<i64>, actor: str) -> Vec<Taken> needs { db.Store } fails { db.Refused } {
+    db.tx(c) {
+        let found: Vec<model.Task> = []
+        for seq in seqs { found.push(tasks.get(c, seq)?) }
+        let now = text.now()
+        let out: Vec<Taken> = []
+        for task in found {
+            let .Some(from) = of_task(c, task.id)? else { continue }
+            let _ = db.exec(c, "DELETE FROM task_group_members WHERE task_id = ?1", [db.t(task.id)])?
+            audit.event(c, task.id, now, actor, "grouped", "left group $from")?
+            out.push(Taken { seq: task.seq, from: from.clone() })
+        }
+        out
+    }?
+}
+
+const UNDER: str = "WITH RECURSIVE sub(id) AS (SELECT ?1 UNION ALL SELECT g.id FROM task_groups g JOIN sub ON g.parent_id = sub.id)"
+
+pub fn move_to(c: db.Conn, project: str, raw_from: str, raw_to: str, actor: str, parents: bool) -> Group needs { db.Store } fails { db.Refused } {
+    let from = normalize_path(raw_from)?
+    let to = normalize_path(raw_to)?
+    if from == to { fail db.Refused { msg: "group $from is already at $to" } }
+    if to.starts_with("$from/") {
+        fail db.Refused { msg: "group $from cannot move to $to: that is inside it, and a group cannot contain itself" }
+    }
+    db.tx(c) {
+        let id = need(c, project, from)?
+        if resolve(c, project, to)? is .Some(_) {
+            fail db.Refused { msg: "group $to already exists; move $from somewhere free, or move its tasks with `hird group put $to …`" }
+        }
+        let at = place(c, project, to, actor, parents)?
+        if !at.missing.is_empty() {
+            fail db.Refused { msg: "group ${at.missing} does not exist, so $from cannot move to $to; add ${at.missing} first, or pass --parents" }
+        }
+        let members = db.rows(c, "$UNDER SELECT m.task_id, m.group_id FROM task_group_members m JOIN sub ON sub.id = m.group_id", [db.t(id)])?
+        let details: Vec<str> = []
+        for row in members {
+            let old = path_of(c, row.text(1))?
+            details.push("group $old moved to $to${old[from.len()..]}")
+        }
+        let _ = db.exec(c, "UPDATE task_groups SET parent_id = ?1, slug = ?2 WHERE id = ?3", [db.opt(at.parent), db.t(at.slug), db.t(id)])?
+        let now = text.now()
+        for i in 0..members.len() { audit.event(c, members[i].text(0), now, actor, "grouped", details[i])? }
+        fetch(c, id)?
+    }?
+}
+
+pub fn remove(c: db.Conn, project: str, raw: str) needs { db.Sq } fails { db.Refused } {
+    let path = normalize_path(raw)?
+    db.tx(c) {
+        let id = need(c, project, path)?
+        let children = db.number(c, "SELECT COUNT(*) FROM task_groups WHERE parent_id = ?1", [db.t(id)])?
+        let members = db.number(c, "SELECT COUNT(*) FROM task_group_members WHERE group_id = ?1", [db.t(id)])?
+        if children > 0 || members > 0 {
+            fail db.Refused { msg: "group $path is not empty: it holds $members task${text.plural(members.to_u64())} and $children group${text.plural(children.to_u64())}. Move or take the tasks out first (`hird group take`), and remove the groups under it" }
+        }
+        let _ = db.exec(c, "DELETE FROM task_groups WHERE id = ?1", [db.t(id)])?
+    }?
+}
+
+/// The group each grouped task is in.
+pub fn membership(c: db.Conn, project: Option<str>) -> std.Map<i64, str> needs { db.Sq } fails { db.Refused } {
+    let paths: std.Map<str, str> = std.Map.new()
+    for group in all(c, project)? { paths.insert(group.id.clone(), group.path.clone()) }
+    let out: std.Map<i64, str> = std.Map.new()
+    let found = db.rows(c, r#"SELECT t.seq, m.group_id FROM task_group_members m
+             JOIN tasks t ON t.id = m.task_id
+             JOIN task_groups g ON g.id = m.group_id
+             WHERE (?1 IS NULL OR g.project = ?1)"#, [db.opt(project)])?
+    for row in found {
+        if paths.lookup(row.text(1)) is .Some(path) { out.insert(row.int(0), path.clone()) }
+    }
+    out
+}
+
+/// The numbers of every task in a group or anywhere under it.
+pub fn tasks_under(c: db.Conn, project: str, raw: str) -> Vec<i64> needs { db.Sq } fails { db.Refused } {
+    let id = need(c, project, normalize_path(raw)?)?
+    let out: Vec<i64> = []
+    let found = db.rows(c, "$UNDER SELECT t.seq FROM task_group_members m JOIN sub ON sub.id = m.group_id JOIN tasks t ON t.id = m.task_id", [db.t(id)])?
+    for row in found { out.push(row.int(0)) }
+    out
+}
+
+test "group paths are checked level by level" {
+    assert normalize_path("/v1.2/a_b/")? == "v1.2/a_b"
+    assert (try normalize_path("a//b")).is_err()
+    assert (try normalize_path("-a")).is_err()
+    assert (try normalize_path("/")).is_err()
+    assert (try normalize_path("a/b/c/d/e/f/g/h/i")).is_err()
+}

@@ -1,0 +1,35 @@
+/// Capability and tag labels: lower case, short, no surprises.
+namespace tokens
+
+pub fn normalize_all(labels: Vec<str>, noun: str) -> Vec<str> fails { db.Refused } {
+    let out: Vec<str> = []
+    for raw in labels {
+        let label = std.text.ascii_lower_str(raw.trim())
+        if label.is_empty() { fail db.Refused { msg: "a $noun must not be empty" } }
+        if label.len() > 48 {
+            fail db.Refused { msg: "$noun ${text.quoted(label)} is too long; keep it to 48 characters" }
+        }
+        for b in std.bytes.of_str(label) {
+            if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' {
+                fail db.Refused { msg: "$noun ${text.quoted(label)} contains an unsupported character; use letters, numbers, '.', '-' or '_'" }
+            }
+        }
+        out.push(move label)
+    }
+    text.sorted_unique(out)
+}
+
+pub fn missing(required: Vec<str>, available: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for label in required {
+        if !available.contains(label) { out.push(label.clone()) }
+    }
+    out
+}
+
+test "labels are folded, sorted and checked" {
+    assert normalize_all([" Browser", "gpu", "GPU"], "capability")? == ["browser", "gpu"]
+    assert (try normalize_all(["a b"], "tag")).is_err()
+    assert (try normalize_all([""], "tag")) is .Err(_)
+    assert missing(["a", "b"], ["b"]) == ["a"]
+}

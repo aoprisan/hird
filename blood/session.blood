@@ -1,0 +1,195 @@
+/// One connected agent, and what every tool call does on its behalf.
+namespace session
+
+/// Everything a call may reach.
+pub bundle Live = { db.Sq, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Env }
+
+pub struct Session {
+    pub c: db.Conn
+    pub db_path: str
+    pub config: config.Config
+    pub agent: identity.Agent
+    pub project: str
+    pub capabilities: Vec<str>
+    pub witness: Option<eyes.Witness>
+    /// The actor whose model has been put on record.
+    pub declared: str
+}
+
+pub fn Session.setting(s: Session) -> prose.Setting {
+    prose.Setting {
+        ttl: s.config.lease_ttl_minutes, heartbeat: s.heartbeat(), capabilities: s.capabilities.clone()
+        person: s.agent.person.clone(), project: s.project.clone()
+        footing: s.footing() is .Some(_), witness: s.witness is .Some(_)
+    }
+}
+
+pub fn Session.heartbeat(s: Session) -> i64 { std.num.max(s.config.lease_ttl_minutes / 2, 1) }
+
+/// The witness memory may read the tree through, if it may.
+pub fn Session.footing(s: Session) -> Option<eyes.Witness> {
+    if s.config.memory_footing { s.witness.clone() } else { .None }
+}
+
+/// This project, or nothing for all of them.
+pub fn Session.within(s: Session, all_projects: Option<bool>) -> Option<str> {
+    if all_projects ?? s.config.all_projects_by_default { .None } else { .Some(s.project.clone()) }
+}
+
+/// Put the model this session runs on record, once per name it goes by.
+pub fn Session.declare(mut s: Session) needs { Live } {
+    let .Some(model) = s.agent.model else { return }
+    let actor = s.agent.actor()
+    if s.declared == actor { return }
+    if (try audit.declare(s.c, actor, model, "")).is_ok() { s.declared = actor }
+}
+
+pub fn Session.terms(s: Session, avoid: Option<bool>) -> tasks.Terms {
+    tasks.Terms {
+        actor: s.agent.actor(), lease_minutes: s.config.lease_minutes(), capabilities: s.capabilities.clone()
+        holds: s.config.holds_for_review, refuse: s.config.refuse_conflicts
+        avoid_conflicts: avoid ?? s.config.dispatch_avoids_conflicts
+    }
+}
+
+priv fn Session.hooked(s: Session) -> bool { !s.config.dispatch_hook.trim().is_empty() }
+
+pub fn Session.announce(s: Session, list: Vec<herald.Announcement>) needs { std.sys.Process } {
+    herald.announce(s.config.dispatch_hook, s.db_path, list)
+}
+
+/// The announcement for a task, when a hook wants it and it is claimable.
+pub fn Session.dispatchable(s: Session, cause: str, seq: i64) -> Vec<herald.Announcement> needs { db.Sq } {
+    if !s.hooked() { return [] }
+    match (deps.claimable(s.c, seq, s.config.holds_for_review) ?? .None) {
+        .Some(about) => [herald.Announcement { cause: cause.clone(), about: about.clone() }]
+        .None => []
+    }
+}
+
+/// Return expired leases to the pool now, so the hook hears about them.
+/// Without a hook the calls that care sweep for themselves.
+pub fn Session.sweep_announcing(s: Session) needs { Live } {
+    if s.hooked() { s.announce_expired(tasks.sweep_leases(s.c) ?? []) }
+}
+
+pub fn Session.announce_expired(s: Session, expired: Vec<i64>) needs { Live } {
+    for seq in expired { s.announce(s.dispatchable("lease_expired", seq)) }
+}
+
+/// Everything a finished task lets happen next.
+pub fn Session.dispatched(s: Session, done: tasks.Finished) -> Vec<herald.Announcement> needs { db.Sq } {
+    let out: Vec<herald.Announcement> = []
+    if !s.hooked() { return out }
+    let holds = s.config.holds_for_review
+    let freed = deps.released_by(s.c, done.task.seq, holds) ?? []
+    for verdict in done.verdicts {
+        if verdict.upheld { freed.append_move(deps.released_by(s.c, verdict.seq, holds) ?? []) }
+    }
+    freed.sort_by_key { about => about.seq }
+    let last: i64 = 0
+    for about in freed {
+        if about.seq == last { continue }
+        last = about.seq
+        out.push(herald.Announcement { cause: "unblocked", about: about.clone() })
+    }
+    for verdict in done.verdicts {
+        if verdict.reopened { out.append_move(s.dispatchable("sent_back", verdict.seq)) }
+    }
+    if done.review is .Some(review) { out.append_move(s.dispatchable("review_filed", review)) }
+    out
+}
+
+pub fn Session.recall(s: Session, seq: i64) -> Vec<recall.Recalled> needs { std.sys.Fs, db.Sq } {
+    let .Ok(task) = try tasks.get(s.c, seq) else { return [] }
+    recall.of_task(s.c, s.footing(), task, s.config.recall_cap().to_u64()) ?? []
+}
+
+/// Take the baseline a claim is measured from. A tree that cannot be read
+/// never costs anybody their claim.
+pub fn Session.begin_witnessing(s: Session, seq: i64) needs { Live } {
+    if s.witness is .Some(w) { let _ = try w.begin(s.c, s.project, seq, s.agent.actor()) }
+}
+
+/// Who held this task before, and what they left in the tree.
+pub fn Session.inheritance(s: Session, task_id: str, seq: i64) -> Option<str> needs { db.Sq } {
+    if s.witness is .None { return .None }
+    let held = sightings.tenures(s.c, task_id) ?? []
+    if held.is_empty() { return .None }
+    let sentence = held[held.len() - 1].describe(seq)
+    if held.len() > 1 {
+        sentence.push(". This task has changed hands ${held.len()} times — `hird show $seq` lists every holding")
+    }
+    .Some(sentence)
+}
+
+/// What the witness has on a task.
+pub struct Evidence {
+    pub watched: model.Footprint = .Unwatched
+    pub live: bool = false
+    pub changed: Vec<str> = []
+    pub contended: Vec<str> = []
+    pub undeclared: Vec<str> = []
+    pub partial: bool = false
+    pub alone: bool = true
+}
+
+pub fn Session.evidence(s: Session, seq: i64) -> Evidence needs { db.Sq } {
+    let out = Evidence {}
+    if s.witness is .None { return out }
+    let .Ok(task) = try tasks.get(s.c, seq) else { return out }
+    out.live = model.is_active(task.status)
+    out.watched = sightings.footprint(s.c, task.id) ?? .Unwatched
+    for seen in (sightings.touched(s.c, task.id) ?? []) { out.changed.push(seen.describe()) }
+    for clash in (sightings.contention(s.c, task.id) ?? []) { out.contended.push(clash.describe()) }
+    out.undeclared = sightings.undeclared(s.c, task.id) ?? []
+    out.alone = (sightings.baselines(s.c, s.project) ?? []).len() <= 1
+    out
+}
+
+/// Look at the tree again, then answer with what it shows. Contention is
+/// read before the holder's own versions are confirmed, or it would vanish.
+pub fn Session.witnessed(s: Session, seq: i64) -> Evidence needs { Live } {
+    let .Some(w) = s.witness else { return Evidence {} }
+    let .Ok(task) = try tasks.get(s.c, seq) else { return Evidence {} }
+    let swept = try w.sweep(s.c, s.project, task.id, s.agent.actor())
+    let out = s.evidence(seq)
+    if swept is .Ok(sweep) {
+        let _ = try sightings.confirm(s.c, task.id, sweep.changes)
+        out.partial = sweep.truncated
+    }
+    out
+}
+
+/// The evidence as fields of an answer; `live` picks the footprint's tense.
+pub fn Evidence.write(e: Evidence, mut o: reply.Obj, live: bool) {
+    o.maybe("footprint", e.watched.describe(live))
+    o.strings("changed", e.changed)
+    o.strings("contended", e.contended)
+    o.strings("undeclared", e.undeclared)
+    if e.partial {
+        o.put("partial", "the working tree has more uncommitted files than hird will fingerprint in one go, so `changed` is a floor and not the whole story")
+    }
+}
+
+/// The one thing in the evidence worth stopping for.
+pub fn Evidence.advice(e: Evidence) -> Option<str> {
+    if !e.contended.is_empty() {
+        return .Some("a file you declared has changed under another agent that declared it too — re-read it before your next write, and tell the human")
+    }
+    if e.undeclared.is_empty() { return .None }
+    let listed = std.text.join(e.undeclared, ", ")
+    let one = e.undeclared.len() == 1
+    let it = if one { "it" } else { "them" }
+    .Some(if e.alone {
+        "you have changed ${if one { "a file" } else { "files" }} nobody was told about: $listed. Call task_scope with $it so the other agents' collision checks can see it"
+    } else {
+        "$listed moved while you held this task and nobody has declared $it. If the edit was yours, call task_scope so the other agents can see it; if it was not, another agent is working outside what it declared"
+    })
+}
+
+test "advice names the undeclared files" {
+    let e = Evidence { undeclared: ["a", "b"] }
+    assert e.advice() == .Some("you have changed files nobody was told about: a, b. Call task_scope with them so the other agents' collision checks can see it")
+    assert Evidence {}.advice() == .None
+}

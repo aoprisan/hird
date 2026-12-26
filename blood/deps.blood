@@ -1,0 +1,156 @@
+/// Which tasks wait for which, and what a finished dependency left behind.
+namespace deps
+
+const PENDING_REVIEW: str = r#"(SELECT rev.seq FROM task_recusals rec
+        JOIN tasks rev ON rev.id = rec.task_id
+        WHERE rec.from_task_id = t.id
+          AND rev.status IN ('open','claimed','in_progress')
+        ORDER BY rev.seq LIMIT 1)"#
+
+priv fn blocker(row: db.Row) -> model.Blocker {
+    model.Blocker { seq: row.int(0), title: row.text(1), status: row.text(2), pending_review: row.maybe_int(3) }
+}
+
+/// Everything `task_id` waits for, met or not.
+pub fn blockers(c: db.Conn, task_id: str) -> Vec<model.Blocker> needs { db.Sq } fails { db.Refused } {
+    let out: Vec<model.Blocker> = []
+    let found = db.rows(c, "SELECT t.seq, t.title, t.status, $PENDING_REVIEW FROM task_deps d JOIN tasks t ON t.id = d.depends_on_id WHERE d.task_id = ?1 ORDER BY t.seq", [db.t(task_id)])?
+    for row in found { out.push(blocker(row)) }
+    out
+}
+
+pub fn unmet(c: db.Conn, task_id: str, holds: bool) -> Vec<model.Blocker> needs { db.Sq } fails { db.Refused } {
+    let out: Vec<model.Blocker> = []
+    for b in blockers(c, task_id)? {
+        if !b.is_cleared(holds) { out.push(b.clone()) }
+    }
+    out
+}
+
+/// Every task that waits for `task_id`.
+pub fn dependents(c: db.Conn, task_id: str) -> Vec<model.Blocker> needs { db.Sq } fails { db.Refused } {
+    let out: Vec<model.Blocker> = []
+    let found = db.rows(c, "SELECT t.seq, t.title, t.status, $PENDING_REVIEW FROM task_deps d JOIN tasks t ON t.id = d.task_id WHERE d.depends_on_id = ?1 ORDER BY t.seq", [db.t(task_id)])?
+    for row in found { out.push(blocker(row)) }
+    out
+}
+
+/// An open task somebody could take right now, and who may not.
+pub struct Claimable {
+    pub seq: i64
+    pub title: str
+    pub project: str
+    pub recused: Vec<str>
+    pub requirements: Vec<str>
+}
+
+priv fn claimable_row(c: db.Conn, row: db.Row, holds: bool) -> Option<Claimable> needs { db.Sq } fails { db.Refused } {
+    let id = row.text(0)
+    if !unmet(c, id, holds)?.is_empty() || questions.unanswered(c, id)? is .Some(_) { return .None }
+    .Some(Claimable {
+        seq: row.int(1)
+        title: row.text(2)
+        project: row.text(3)
+        recused: recusals.barred_harnesses(c, id)?
+        requirements: labels.requirements(c, id)?
+    })
+}
+
+/// The dependents of a task that now wait for nothing.
+pub fn released_by(c: db.Conn, seq: i64, holds: bool) -> Vec<Claimable> needs { db.Sq } fails { db.Refused } {
+    let out: Vec<Claimable> = []
+    let found = db.rows(c, r#"SELECT t.id, t.seq, t.title, t.project FROM task_deps d
+             JOIN tasks t ON t.id = d.task_id
+             JOIN tasks dep ON dep.id = d.depends_on_id
+             WHERE dep.seq = ?1 AND t.status = 'open'
+             ORDER BY t.seq"#, [db.n(seq)])?
+    for row in found {
+        if claimable_row(c, row, holds)? is .Some(free) { out.push(free.clone()) }
+    }
+    out
+}
+
+pub fn claimable(c: db.Conn, seq: i64, holds: bool) -> Option<Claimable> needs { db.Sq } fails { db.Refused } {
+    let .Some(row) = db.one(c, "SELECT id, seq, title, project FROM tasks WHERE seq = ?1 AND status = 'open'", [db.n(seq)])? else { return .None }
+    if recess.current(c, row.text(3))? is .Some(_) { return .None }
+    claimable_row(c, row, holds)?
+}
+
+/// The finished work a task builds on, each with how far it can be trusted.
+pub fn ground(c: db.Conn, task_id: str) -> Vec<model.Ground> needs { db.Sq } fails { db.Refused } {
+    let out: Vec<model.Ground> = []
+    let found = db.rows(c, r#"SELECT t.seq, t.title, t.result,
+                (SELECT rev.seq FROM task_recusals rec
+                   JOIN tasks rev ON rev.id = rec.task_id
+                  WHERE rec.from_task_id = t.id
+                    AND rev.status IN ('open','claimed','in_progress')
+                  ORDER BY rev.seq LIMIT 1),
+                (SELECT v.verdict FROM task_verdicts v WHERE v.task_id = t.id
+                 ORDER BY v.at DESC, v.id DESC LIMIT 1)
+         FROM task_deps d
+         JOIN tasks t ON t.id = d.depends_on_id
+         WHERE d.task_id = ?1 AND t.status = 'done'
+         ORDER BY t.seq"#, [db.t(task_id)])?
+    for row in found {
+        let standing: model.GroundStanding = match row.maybe_int(3) {
+            .Some(review) => .UnderReview(review)
+            .None => if row.text(4) == "upheld" { .Upheld } else { .Done }
+        }
+        out.push(model.Ground { seq: row.int(0), title: row.text(1), result: row.maybe(2), standing })
+    }
+    out
+}
+
+/// Dependencies that are no longer done, though the task was built on them.
+pub fn shifted(c: db.Conn, task_id: str) -> Vec<model.Shifted> needs { db.Sq } fails { db.Refused } {
+    let out: Vec<model.Shifted> = []
+    let found = db.rows(c, r#"SELECT t.seq, t.title, t.status,
+                (SELECT CASE WHEN v.verdict = 'sent_back' THEN rev.seq END
+                 FROM task_verdicts v JOIN tasks rev ON rev.id = v.review_id
+                 WHERE v.task_id = t.id
+                 ORDER BY v.at DESC, v.id DESC LIMIT 1)
+         FROM task_deps d
+         JOIN tasks t ON t.id = d.depends_on_id
+         WHERE d.task_id = ?1 AND t.status <> 'done'
+         ORDER BY t.seq"#, [db.t(task_id)])?
+    for row in found {
+        out.push(model.Shifted { seq: row.int(0), title: row.text(1), status: row.text(2), sent_back_by: row.maybe_int(3) })
+    }
+    out
+}
+
+/// For each unfinished task that waits, the tasks it still waits for.
+pub fn unmet_map(c: db.Conn, project: Option<str>, holds: bool) -> std.Map<i64, Vec<i64>> needs { db.Sq } fails { db.Refused } {
+    let out: std.Map<i64, Vec<i64>> = std.Map.new()
+    let found = db.rows(c, r#"SELECT t.seq, dep.seq FROM task_deps d
+             JOIN tasks t ON t.id = d.task_id
+             JOIN tasks dep ON dep.id = d.depends_on_id
+             WHERE (?1 IS NULL OR t.project = ?1)
+               AND (dep.status <> 'done' OR (?2 = 1 AND EXISTS (SELECT 1 FROM task_recusals rec
+                    JOIN tasks rev ON rev.id = rec.task_id
+                    WHERE rec.from_task_id = dep.id
+                      AND rev.status IN ('open','claimed','in_progress'))))
+               AND t.status IN ('open','claimed','in_progress')
+             ORDER BY t.seq, dep.seq"#, [db.opt(project), db.n(if holds { 1 } else { 0 })])?
+    for row in found { out.push_entry(row.int(0), row.int(1)) }
+    out
+}
+
+@derive(Copy, Eq, Show) pub struct Edge { pub task: i64, pub on: i64 }
+
+/// Every dependency in a project, met or not.
+pub fn edges(c: db.Conn, project: str) -> Vec<Edge> needs { db.Sq } fails { db.Refused } {
+    let out: Vec<Edge> = []
+    let found = db.rows(c, r#"SELECT t.seq, dep.seq FROM task_deps d
+             JOIN tasks t ON t.id = d.task_id
+             JOIN tasks dep ON dep.id = d.depends_on_id
+             WHERE t.project = ?1
+             ORDER BY t.seq, dep.seq"#, [db.t(project)])?
+    for row in found { out.push(Edge { task: row.int(0), on: row.int(1) }) }
+    out
+}
+
+pub fn insert(c: db.Conn, task_id: str, on_id: str, actor: str, now: str) needs { db.Sq } fails { db.Refused } {
+    let _ = db.exec(c, "INSERT OR IGNORE INTO task_deps (task_id, depends_on_id, actor, created_at) VALUES (?1, ?2, ?3, ?4)",
+        [db.t(task_id), db.t(on_id), db.t(actor), db.t(now)])?
+}

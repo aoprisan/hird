@@ -1,0 +1,116 @@
+/// No agent reviews its own work: who is barred from a task, and the review
+/// tasks filed when marked work is finished.
+namespace recusals
+
+pub fn of_task(c: db.Conn, task_id: str) -> Vec<model.Recusal> needs { db.Sq } fails { db.Refused } {
+    let out: Vec<model.Recusal> = []
+    let found = db.rows(c, r#"SELECT t.seq, t.title, r.reason, t.id FROM task_recusals r
+         JOIN tasks t ON t.id = r.from_task_id
+         WHERE r.task_id = ?1 ORDER BY t.seq"#, [db.t(task_id)])?
+    for row in found {
+        let worker = worker_of(c, row.text(3))?
+        let earlier: Vec<str> = []
+        for holder in holders_of(c, row.text(3))? {
+            if holder != (worker ?? "") { earlier.push(holder.clone()) }
+        }
+        out.push(model.Recusal { from_seq: row.int(0), from_title: row.text(1), reason: row.text(2), worker, earlier })
+    }
+    out
+}
+
+/// The harnesses that may not take a task, each once.
+pub fn barred_harnesses(c: db.Conn, task_id: str) -> Vec<str> needs { db.Sq } fails { db.Refused } {
+    let out: Vec<str> = []
+    for recusal in of_task(c, task_id)? {
+        for holder in recusal.holders() { out.push(identity.harness_of(holder).clone()) }
+    }
+    text.sorted_unique(out)
+}
+
+/// The recusal that keeps `actor` off a task, naming whose work bars it.
+pub fn bars(c: db.Conn, task_id: str, actor: str) -> Option<model.Recusal> needs { db.Sq } fails { db.Refused } {
+    let mine = identity.harness_of(actor)
+    for recusal in of_task(c, task_id)? {
+        for holder in recusal.holders() {
+            if identity.harness_of(holder) == mine {
+                return .Some(model.Recusal { worker: .Some(holder.clone()), ..recusal.clone() })
+            }
+        }
+    }
+    .None
+}
+
+pub fn worker_of(c: db.Conn, task_id: str) -> Option<str> needs { db.Sq } fails { db.Refused } {
+    let found = db.one(c, r#"SELECT actor FROM task_events
+             WHERE task_id = ?1 AND kind IN ('claimed','completed','failed')
+             ORDER BY at DESC, id DESC LIMIT 1"#, [db.t(task_id)])?
+    match found {
+        .Some(row) => row.maybe(0)
+        .None => .None
+    }
+}
+
+priv fn holders_of(c: db.Conn, task_id: str) -> Vec<str> needs { db.Sq } fails { db.Refused } {
+    db.texts(c, r#"SELECT actor FROM task_events
+         WHERE task_id = ?1 AND kind IN ('claimed','completed','failed')
+         GROUP BY actor ORDER BY MIN(rowid)"#, [db.t(task_id)])?
+}
+
+/// For each task that is a review, the task it reviews.
+pub fn reviews(c: db.Conn, project: Option<str>) -> std.Map<i64, i64> needs { db.Sq } fails { db.Refused } {
+    let out: std.Map<i64, i64> = std.Map.new()
+    let found = db.rows(c, r#"SELECT t.seq, MIN(f.seq) FROM task_recusals r
+             JOIN tasks t ON t.id = r.task_id
+             JOIN tasks f ON f.id = r.from_task_id
+             WHERE (?1 IS NULL OR t.project = ?1)
+             GROUP BY t.seq"#, [db.opt(project)])?
+    for row in found { out.insert(row.int(0), row.int(1)) }
+    out
+}
+
+/// File the review a finished task asked for, unless one is already under
+/// way or there is nothing anyone could look at.
+pub fn file_review(c: db.Conn, task: model.Task, actor: str, result: str, exhibit: str) -> Option<i64> needs { db.Store } fails { db.Refused } {
+    if !task.review { return .None }
+    let pending = db.number(c, r#"SELECT COUNT(*) FROM task_recusals r JOIN tasks t ON t.id = r.task_id
+         WHERE r.from_task_id = ?1 AND t.status NOT IN ('done','failed','cancelled')"#, [db.t(task.id)])?
+    if pending > 0 { return .None }
+    let observed: Vec<str> = []
+    let paths: Vec<str> = []
+    for seen in sightings.touched(c, task.id)? {
+        observed.push(seen.describe())
+        paths.push(seen.path.clone())
+    }
+    let declared = scopes.patterns(c, task.id)?
+    if observed.is_empty() && declared.is_empty() { return .None }
+    let body = review_body(task, result, observed, declared, exhibit)
+    let review = tasks.create(c, task.project, "Review: ${task.title}", body, task.priority, actor)?
+    labels.set_requirements(c, review.id, labels.requirements(c, task.id)?, actor, text.now())?
+    labels.set_tags(c, review.id, labels.tags(c, task.id)?, actor, text.now())?
+    let _ = scopes.declare(c, review.id, review.seq, if paths.is_empty() { declared } else { paths }, actor, false)?
+    let now = text.now()
+    let _ = db.exec(c, r#"INSERT INTO task_recusals (task_id, from_task_id, reason, actor, at)
+         VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(task_id, from_task_id) DO NOTHING"#,
+        [db.t(review.id), db.t(task.id), db.t("no agent reviews its own work"), db.t(actor), db.t(now)])?
+    audit.event(c, review.id, now, actor, "recused", "recused from task ${task.seq}")?
+    groups.inherit(c, task.id, task.seq, review.id, actor, now)?
+    audit.event(c, task.id, now, actor, "reviewed", "review filed as task ${review.seq}")?
+    .Some(review.seq)
+}
+
+priv fn review_body(task: model.Task, result: str, observed: Vec<str>, declared: Vec<str>, exhibit: str) -> str {
+    let out = "Review the work done on task ${task.seq} (${task.title}).\n\nWhat its agent said it did:\n\n> ${result.replace("\n", "\n> ")}\n"
+    if !observed.is_empty() {
+        out.push("\nWhat the working tree was seen to do while it was held:\n\n- ${std.text.join(observed, "\n- ")}\n")
+    } else if !declared.is_empty() {
+        out.push("\nThe files it said it would touch (nothing was witnessed):\n\n- ${std.text.join(declared, "\n- ")}\n")
+    }
+    let diff = exhibit.trim()
+    if !diff.is_empty() {
+        out.push("\nThe change under review, as the witness kept it:\n\n```diff\n$diff\n```\n")
+    }
+    let brief = task.body.trim()
+    if !brief.is_empty() { out.push("\nThe original brief:\n\n$brief\n") }
+    out.push("\nRead the code, not the summary — the summary is what is under review. Complete this task with what you found and a verdict: `upheld` if the work stands, `sent_back` if it does not. Sending it back reopens the work with your findings appended to its brief, so write the result as instructions for whoever redoes it — they will not see your session. Do not fix the work here either way, and `mem_store` anything durable you learn.\n")
+    out
+}

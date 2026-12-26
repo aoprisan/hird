@@ -1,0 +1,238 @@
+/// The witness: hird reading the working tree for itself, through git and
+/// the files on disk, rather than taking an agent's word for it.
+namespace eyes
+
+const MAX_HASH_BYTES: u64 = 4 * 1024 * 1024
+const MAX_WATCHED: u64 = 4096
+const MAX_GIT_OUTPUT: u64 = 256 * 1024 * 1024
+const KEEP_DAYS: i64 = 90
+
+/// What watching the tree takes.
+pub bundle Look = { std.sys.Fs, std.sys.Process }
+
+/// A git work tree, and whether to keep the versions seen in it.
+pub struct Witness {
+    pub root: str
+    pub keeping: bool
+}
+
+/// A look at the tree: a fingerprint for each path worth watching, sorted;
+/// an empty fingerprint is a file that is not there.
+pub struct Tree {
+    pub head: str
+    pub entries: std.Map<str, str>
+    pub truncated: bool
+}
+
+pub struct Change {
+    pub path: str
+    pub kind: str
+    pub hash: str
+}
+
+pub fn discover(root: str, keeping: bool) -> Option<Witness> needs { Look } {
+    let inside = git_text(root, ["rev-parse", "--is-inside-work-tree"]) ?? ""
+    if inside.trim() != "true" { return .None }
+    .Some(Witness { root: root.clone(), keeping })
+}
+
+/// Run git in `root` and answer its output, or nothing when it fails. It
+/// takes no locks, so it never gets in the way of the agent's own git.
+pub fn git(root: str, args: Vec<str>) -> Option<Vec<u8>> needs { std.sys.Process } { git_up_to(root, args, 0) }
+
+/// The same, for a git command whose exit codes up to `most` are answers.
+pub fn git_up_to(root: str, args: Vec<str>, most: u8) -> Option<Vec<u8>> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.args.push("--no-optional-locks")
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.cwd = root.clone()
+    cmd.stderr = .Null
+    let ran = std.sys.run_bytes(cmd, MAX_GIT_OUTPUT) catch { std.sys.IoError { .. } => { return .None } }
+    if ran.truncated { return .None }
+    match ran.status {
+        .Code(code) if code <= most => .Some(ran.stdout)
+        _ => .None
+    }
+}
+
+priv fn git_text(root: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let .Some(raw) = git(root, args) else { return .None }
+    (try std.bytes.to_str(raw)).ok()
+}
+
+/// The non-empty NUL-terminated records git printed.
+priv fn records(root: str, args: Vec<str>) -> Vec<str> needs { std.sys.Process } {
+    let out: Vec<str> = []
+    let raw = git_text(root, args) ?? ""
+    for record in raw.split("\0") {
+        if !record.is_empty() { out.push(record.clone()) }
+    }
+    out
+}
+
+/// Look at every uncommitted file, the paths in `also`, and whatever moved
+/// between the commits in `heads` and this one.
+pub fn Witness.observe(w: Witness, also: Vec<str>, heads: Vec<str>) -> Tree needs { Look } {
+    let head = (git_text(w.root, ["rev-parse", "HEAD"]) ?? "").trim()
+    let found = also.clone()
+    for record in records(w.root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"]) {
+        if record.len() > 3 { found.push(record[3..].clone()) }
+    }
+    for earlier in heads {
+        if earlier.is_empty() || earlier == head || head.is_empty() { continue }
+        for path in records(w.root, ["diff", "--name-only", "-z", earlier.clone(), head.clone()]) { found.push(path.clone()) }
+    }
+    let candidates = text.sorted_unique(found)
+    let entries: std.Map<str, str> = std.Map.new()
+    for i in 0..std.num.min(candidates.len(), MAX_WATCHED) {
+        entries.insert(candidates[i].clone(), w.fingerprint(candidates[i]))
+    }
+    Tree { head, entries, truncated: candidates.len() > MAX_WATCHED }
+}
+
+/// What moved between two looks, in path order.
+pub fn Witness.diff(w: Witness, before: Tree, after: Tree) -> Vec<Change> needs { Look } {
+    let unexamined: Vec<str> = []
+    for path in after.entries.keys() {
+        if !before.entries.contains(path) { unexamined.push(path.clone()) }
+    }
+    let tracked = w.tracked_at(before.head, unexamined)
+    let out: Vec<Change> = []
+    for path in after.entries.keys() {
+        let hash = after.entries.lookup(path) ?? ""
+        let existed = match before.entries.lookup(path) {
+            .Some(was) => {
+                if was == hash { continue }
+                !was.is_empty()
+            }
+            .None => tracked.contains(path)
+        }
+        if !existed && hash.is_empty() { continue }
+        let kind = if !existed { "added" } else if hash.is_empty() { "deleted" } else { "modified" }
+        out.push(Change { path: path.clone(), kind, hash })
+    }
+    out
+}
+
+/// Which of `paths` were in the repository at a commit.
+priv fn Witness.tracked_at(w: Witness, head: str, paths: Vec<str>) -> std.Map<str, bool> needs { std.sys.Process } {
+    let out: std.Map<str, bool> = std.Map.new()
+    if head.is_empty() { return out }
+    let from: u64 = 0
+    while from < paths.len() {
+        let upto = std.num.min(from + 256, paths.len())
+        let args: Vec<str> = ["ls-tree", "-r", "-z", "--name-only", head.clone(), "--"]
+        args.append_move(paths.slice(from, upto))
+        for path in records(w.root, args) { out.insert(path.clone(), true) }
+        from = upto
+    }
+    out
+}
+
+/// A file's bytes, when it is a file small enough to keep.
+pub fn Witness.read(w: Witness, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let full = std.path.join(w.root, path)
+    let .Ok(stat) = try std.sys.Fs.stat(full) else { return .None }
+    if stat.kind is .Dir || stat.len > MAX_HASH_BYTES { return .None }
+    (try std.sys.Fs.read(full)).ok()
+}
+
+pub fn Witness.content_at(w: Witness, head: str, path: str) -> Option<Vec<u8>> needs { std.sys.Process } {
+    if head.is_empty() { .None } else { git(w.root, ["show", "$head:$path"]) }
+}
+
+/// The SHA-256 of a file; its size and time when it is too big to read, and
+/// nothing when it is not there.
+pub fn Witness.fingerprint(w: Witness, path: str) -> str needs { std.sys.Fs } {
+    let .Ok(stat) = try std.sys.Fs.stat(std.path.join(w.root, path)) else { return "" }
+    if stat.kind is .Dir { return "" }
+    if stat.len > MAX_HASH_BYTES { return "size:${stat.len}:${stat.modified.ns}" }
+    match w.read(path) {
+        .Some(bytes) => digest(bytes)
+        .None => ""
+    }
+}
+
+priv fn digest(bytes: Vec<u8>) -> str {
+    let raw = std.crypto.sha256(bytes)
+    let out: Vec<u8> = []
+    for b in raw { out.push(b) }
+    std.text.to_hex(out)
+}
+
+pub struct Sweep {
+    pub changes: Vec<Change>
+    pub truncated: bool
+}
+
+/// Compare the tree with every live task's baseline, recording what moved
+/// under each, and answer with what moved under one of them.
+pub fn Witness.sweep(w: Witness, c: db.Conn, project: str, task_id: str, actor: str) -> Sweep needs { Look, db.Store } fails { db.Refused } {
+    let live = sightings.baselines(c, project)?
+    let out = Sweep { changes: [], truncated: false }
+    if live.is_empty() { return out }
+    let tree = w.observe_against(live)
+    out.truncated = tree.truncated
+    let seen: std.Map<str, str> = std.Map.new()
+    for baseline in live {
+        let changes = w.diff(baseline.tree, tree)
+        sightings.record(c, baseline.task_id, changes, actor)?
+        note_versions(mut seen, changes)
+        if baseline.task_id == task_id { out.changes = changes }
+    }
+    w.keep_versions(c, seen)
+    out
+}
+
+/// Take a new claim's baseline, first settling what the tree has done to
+/// everyone else.
+pub fn Witness.begin(w: Witness, c: db.Conn, project: str, seq: i64, actor: str) needs { Look, db.Store } fails { db.Refused } {
+    let others: Vec<sightings.Baseline> = []
+    for baseline in sightings.baselines(c, project)? {
+        if baseline.seq != seq { others.push(baseline.clone()) }
+    }
+    let tree = w.observe_against(others)
+    let seen: std.Map<str, str> = std.Map.new()
+    for baseline in others {
+        let changes = w.diff(baseline.tree, tree)
+        sightings.record(c, baseline.task_id, changes, actor)?
+        note_versions(mut seen, changes)
+    }
+    tree.entries.for_each { path, hash => note_version(mut seen, path, hash) }
+    w.keep_versions(c, seen)
+    let _ = try sightings.prune_blobs(c, text.minutes_from_now(0 - KEEP_DAYS * 24 * 60))
+    sightings.begin(c, seq, tree, actor)?
+}
+
+priv fn note_versions(mut seen: std.Map<str, str>, changes: Vec<Change>) {
+    for change in changes { note_version(mut seen, change.path, change.hash) }
+}
+
+priv fn note_version(mut seen: std.Map<str, str>, path: str, hash: str) {
+    if hash.is_empty() || hash.starts_with("size:") || seen.contains(hash) { return }
+    seen.insert(hash.clone(), path.clone())
+}
+
+/// Keep the content behind each fingerprint, so a diff can be shown after
+/// the file has moved on. Best effort: the queue works without it.
+priv fn Witness.keep_versions(w: Witness, c: db.Conn, seen: std.Map<str, str>) needs { std.sys.Fs, db.Store } {
+    if !w.keeping { return }
+    let blobs: Vec<sightings.Kept> = []
+    for hash in seen.keys() {
+        if (sightings.has_blob(c, hash) ?? true) { continue }
+        if w.read(seen.lookup(hash) ?? "") is .Some(content) {
+            blobs.push(sightings.Kept { hash: digest(content), content: content.clone() })
+        }
+    }
+    let _ = try sightings.keep(c, blobs)
+}
+
+priv fn Witness.observe_against(w: Witness, live: Vec<sightings.Baseline>) -> Tree needs { Look } {
+    let also: Vec<str> = []
+    let heads: Vec<str> = []
+    for baseline in live {
+        for path in baseline.tree.entries.keys() { also.push(path.clone()) }
+        heads.push(baseline.tree.head.clone())
+    }
+    w.observe(also, text.sorted_unique(heads))
+}

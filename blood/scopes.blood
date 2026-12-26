@@ -1,0 +1,87 @@
+/// The files a task says it will touch, and who else said the same.
+namespace scopes
+
+pub fn normalize_all(patterns: Vec<str>) -> Vec<str> fails { db.Refused } {
+    let out: Vec<str> = []
+    for raw in patterns {
+        if raw.trim().is_empty() { continue }
+        let .Some(clean) = glob.normalize(raw) else {
+            fail db.Refused { msg: "${text.quoted(raw)} is not a usable path pattern; give a path relative to the project root, like \"src/config.rs\" or \"tests/**\"" }
+        }
+        if !out.contains(clean) { out.push(clean.clone()) }
+    }
+    out
+}
+
+pub fn patterns(c: db.Conn, task_id: str) -> Vec<str> needs { db.Sq } fails { db.Refused } {
+    db.texts(c, "SELECT pattern FROM task_paths WHERE task_id = ?1 ORDER BY rowid", [db.t(task_id)])?
+}
+
+/// Every live task in the same project whose files could be these files.
+pub fn conflicts(c: db.Conn, task_id: str, wanted: Vec<str>) -> Vec<model.Conflict> needs { db.Sq } fails { db.Refused } {
+    if wanted.is_empty() { return [] }
+    let others = db.rows(c, r#"SELECT t.seq, t.title, t.status, t.claimed_by, p.pattern
+         FROM task_paths p
+         JOIN tasks t ON t.id = p.task_id
+         WHERE p.task_id <> ?1
+           AND t.status IN ('claimed','in_progress')
+           AND t.project = (SELECT project FROM tasks WHERE id = ?1)
+         ORDER BY t.seq, p.rowid"#, [db.t(task_id)])?
+    let out: Vec<model.Conflict> = []
+    for pattern in wanted {
+        for other in others {
+            if glob.intersects(pattern, other.text(4)) {
+                out.push(model.Conflict {
+                    pattern: pattern.clone(), other_seq: other.int(0), other_title: other.text(1)
+                    other_pattern: other.text(4), other_status: other.text(2), other_holder: other.maybe(3)
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Add to a task's files, answering with the overlaps it now has.
+pub fn declare(c: db.Conn, task_id: str, seq: i64, wanted: Vec<str>, actor: str, refuse: bool) -> Vec<model.Conflict> needs { db.Store } fails { db.Refused } {
+    let clean = normalize_all(wanted)?
+    if clean.is_empty() { return [] }
+    let overlaps = conflicts(c, task_id, clean)?
+    if refuse && !overlaps.is_empty() {
+        let listed: Vec<str> = []
+        for overlap in overlaps { listed.push(overlap.describe()) }
+        fail db.Refused { msg: "task $seq would collide with work already under way: ${text.join_and(listed)}" }
+    }
+    let now = text.now()
+    let added: Vec<str> = []
+    for pattern in clean {
+        let inserted = db.exec(c, "INSERT OR IGNORE INTO task_paths (id, task_id, pattern, declared_by, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            [db.t(text.new_id()), db.t(task_id), db.t(pattern), db.t(actor), db.t(now)])?
+        if inserted > 0 { added.push(pattern.clone()) }
+    }
+    if !added.is_empty() {
+        audit.event(c, task_id, now, actor, "scoped", "will touch ${std.text.join(added, ", ")}")?
+    }
+    overlaps
+}
+
+/// The patterns each live task in a project has declared, by task number.
+pub fn live(c: db.Conn, project: str) -> std.Map<i64, Vec<str>> needs { db.Sq } fails { db.Refused } {
+    let out: std.Map<i64, Vec<str>> = std.Map.new()
+    let found = db.rows(c, r#"SELECT t.seq, p.pattern
+             FROM task_paths p JOIN tasks t ON t.id = p.task_id
+             WHERE t.project = ?1 AND t.status IN ('claimed','in_progress')
+             ORDER BY t.seq, p.rowid"#, [db.t(project)])?
+    for row in found { out.push_entry(row.int(0), row.text(1)) }
+    out
+}
+
+/// Every pattern each task has declared.
+pub fn declared(c: db.Conn, project: Option<str>) -> std.Map<i64, Vec<str>> needs { db.Sq } fails { db.Refused } {
+    let out: std.Map<i64, Vec<str>> = std.Map.new()
+    let found = db.rows(c, r#"SELECT t.seq, p.pattern
+             FROM task_paths p JOIN tasks t ON t.id = p.task_id
+             WHERE (?1 IS NULL OR t.project = ?1)
+             ORDER BY t.seq, p.rowid"#, [db.opt(project)])?
+    for row in found { out.push_entry(row.int(0), row.text(1)) }
+    out
+}

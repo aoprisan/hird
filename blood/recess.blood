@@ -1,0 +1,10 @@
+/// A queue the human has stood down for now.
+namespace recess
+
+pub fn current(c: db.Conn, project: str) -> Option<model.Recess> needs { db.Sq } fails { db.Refused } {
+    let found = db.one(c, "SELECT project, reason, actor, at FROM project_recess WHERE project = ?1", [db.t(project)])?
+    match found {
+        .Some(row) => .Some(model.Recess { project: row.text(0), reason: row.text(1), actor: row.text(2), at: row.text(3) })
+        .None => .None
+    }
+}

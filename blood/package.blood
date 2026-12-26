@@ -1,0 +1,18 @@
+Package {
+    name: "hird-mcp"
+    version: "0.3.1"
+    toolchain: "0.0.23"
+    entry: "server.main"
+    ffi: Ffi {
+        symbols: ["hs_*"]
+        common: Link {
+            c_sources: ["shim.c", "vendor/sqlite3.c"]
+            c_flags: ["-O2", "-DSQLITE_ENABLE_FTS5", "-DSQLITE_THREADSAFE=1", "-DSQLITE_OMIT_LOAD_EXTENSION"]
+        }
+    }
+    deps: [
+        Dep { name: "mcp", source: .Blood, caps: [] },
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] },
+        Dep { name: "toml", source: .Blood, caps: [] },
+    ]
+}

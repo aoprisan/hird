@@ -1,0 +1,77 @@
+/// The two label sets a task carries: the capabilities it requires and the
+/// tags it is filed under.
+namespace labels
+
+pub fn requirements(c: db.Conn, task_id: str) -> Vec<str> needs { db.Sq } fails { db.Refused } {
+    db.texts(c, "SELECT capability FROM task_requirements WHERE task_id = ?1 ORDER BY capability", [db.t(task_id)])?
+}
+
+pub fn tags(c: db.Conn, task_id: str) -> Vec<str> needs { db.Sq } fails { db.Refused } {
+    db.texts(c, "SELECT tag FROM task_tags WHERE task_id = ?1 ORDER BY tag", [db.t(task_id)])?
+}
+
+pub fn set_requirements(c: db.Conn, task_id: str, wanted: Vec<str>, actor: str, now: str) needs { db.Store } fails { db.Refused } {
+    if requirements(c, task_id)? == wanted { return }
+    let _ = db.exec(c, "DELETE FROM task_requirements WHERE task_id = ?1", [db.t(task_id)])?
+    for label in wanted {
+        let _ = db.exec(c, "INSERT INTO task_requirements (task_id, capability) VALUES (?1, ?2)", [db.t(task_id), db.t(label)])?
+    }
+    let detail = if wanted.is_empty() { "cleared capability requirements" } else { "requires ${std.text.join(wanted, ", ")}" }
+    audit.event(c, task_id, now, actor, "required", detail)?
+}
+
+pub fn set_tags(c: db.Conn, task_id: str, wanted: Vec<str>, actor: str, now: str) needs { db.Store } fails { db.Refused } {
+    let current = tags(c, task_id)?
+    if current == wanted { return }
+    let _ = db.exec(c, "DELETE FROM task_tags WHERE task_id = ?1", [db.t(task_id)])?
+    for label in wanted {
+        let _ = db.exec(c, "INSERT INTO task_tags (task_id, tag) VALUES (?1, ?2)", [db.t(task_id), db.t(label)])?
+    }
+    let added = tokens.missing(wanted, current)
+    let removed = tokens.missing(current, wanted)
+    let parts: Vec<str> = []
+    if !added.is_empty() { parts.push("tagged ${std.text.join(added, ", ")}") }
+    if !removed.is_empty() { parts.push("untagged ${std.text.join(removed, ", ")}") }
+    audit.event(c, task_id, now, actor, "tagged", std.text.join(parts, "; "))?
+}
+
+/// A tag search: letters and `*`, checked and folded like the tags it seeks.
+pub fn tag_pattern(raw: str) -> str fails { db.Refused } {
+    let wanted = std.text.ascii_lower_str(raw.trim())
+    if wanted.replace("*", "").is_empty() {
+        fail db.Refused { msg: "a tag search needs at least one letter or digit, e.g. sec* or deploy.*" }
+    }
+    for piece in wanted.split("*") {
+        if !piece.is_empty() { let _ = tokens.normalize_all([piece.clone()], "tag")? }
+    }
+    wanted
+}
+
+pub fn tag_matches(pattern: str, tag: str) -> bool {
+    let p: u64 = 0
+    let t: u64 = 0
+    let star: Option<(u64, u64)> = .None
+    while t < tag.len() {
+        if p < pattern.len() && pattern.byte(p) == '*' {
+            star = .Some((p, t))
+            p += 1
+        } else if p < pattern.len() && pattern.byte(p) == tag.byte(t) {
+            p += 1
+            t += 1
+        } else {
+            let .Some(back) = star else { return false }
+            p = back.0 + 1
+            t = back.1 + 1
+            star = .Some((back.0, back.1 + 1))
+        }
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' { p += 1 }
+    p == pattern.len()
+}
+
+test "tag searches use stars" {
+    let p = tag_pattern(" Sec* ")?
+    assert tag_matches(p, "security") && !tag_matches(p, "insecure")
+    assert tag_matches("*.sql", "db.sql")
+    assert (try tag_pattern("**")).is_err()
+}
