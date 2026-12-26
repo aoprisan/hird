@@ -14,6 +14,8 @@ pub struct Session {
     pub witness: Option<eyes.Witness>
     /// The actor whose model has been put on record.
     pub declared: str
+    /// What a factory lets this connection do; a local queue has none.
+    pub gate: Option<factory_gate.Gate> = .None
 }
 
 /// Open the queue the way this process was told to: its flags, then the
@@ -84,19 +86,21 @@ pub fn Session.within(s: Session, all_projects: Option<bool>) -> Option<str> {
     if all_projects ?? s.config.all_projects_by_default { .None } else { .Some(s.project.clone()) }
 }
 
-/// Put the model this session runs on record, once per name it goes by.
+/// Put the model and role this session runs as on record, once per name it
+/// goes by.
 pub fn Session.declare(mut s: Session) needs { Live } {
-    let .Some(model) = s.agent.model else { return }
+    let role = if s.gate is .Some(gate) { gate.roles.describe() } else { "" }
+    if s.agent.model is .None && role.is_empty() { return }
     let actor = s.agent.actor()
     if s.declared == actor { return }
-    if (try audit.declare(s.c, actor, model, "")).is_ok() { s.declared = actor }
+    if (try audit.declare(s.c, actor, s.agent.model.clone() ?? "", role)).is_ok() { s.declared = actor }
 }
 
 pub fn Session.terms(s: Session, avoid: Option<bool>) -> tasks.Terms {
     tasks.Terms {
         actor: s.agent.actor(), lease_minutes: s.config.lease_minutes(), capabilities: s.capabilities.clone()
         holds: s.config.holds_for_review, refuse: s.config.refuse_conflicts
-        avoid_conflicts: avoid ?? s.config.dispatch_avoids_conflicts
+        avoid_conflicts: avoid ?? s.config.dispatch_avoids_conflicts, gate: s.gate
     }
 }
 
@@ -106,9 +110,31 @@ pub fn Session.announce(s: Session, list: Vec<herald.Announcement>) needs { std.
     herald.announce(s.config.dispatch_hook, s.db_path, list)
 }
 
+/// Whether the factory holds a task against everyone, so that announcing it
+/// would summon an agent only to refuse it.
+priv fn Session.is_held(s: Session, seq: i64) -> bool needs { db.Sq } {
+    if s.gate is .None { return false }
+    let .Ok(task) = try tasks.get(s.c, seq) else { return true }
+    match (try factory_gate.holds(s.c, task)) {
+        .Ok(why) => why is .Some(_)
+        .Err(_) => true
+    }
+}
+
+/// Tell the hook about the open tasks that waited for this one and now wait
+/// for nothing, after a move no core tool makes.
+pub fn Session.announce_unblocked_by(s: Session, seq: i64) needs { Live } {
+    if !s.hooked() { return }
+    let list: Vec<herald.Announcement> = []
+    for about in (deps.released_by(s.c, seq, s.config.holds_for_review) ?? []) {
+        if !s.is_held(about.seq) { list.push(herald.Announcement { cause: "unblocked", about: about.clone() }) }
+    }
+    s.announce(list)
+}
+
 /// The announcement for a task, when a hook wants it and it is claimable.
 pub fn Session.dispatchable(s: Session, cause: str, seq: i64) -> Vec<herald.Announcement> needs { db.Sq } {
-    if !s.hooked() { return [] }
+    if !s.hooked() || s.is_held(seq) { return [] }
     match (deps.claimable(s.c, seq, s.config.holds_for_review) ?? .None) {
         .Some(about) => [herald.Announcement { cause: cause.clone(), about: about.clone() }]
         .None => []
@@ -139,6 +165,7 @@ pub fn Session.dispatched(s: Session, done: tasks.Finished) -> Vec<herald.Announ
     for about in freed {
         if about.seq == last { continue }
         last = about.seq
+        if s.is_held(last) { continue }
         out.push(herald.Announcement { cause: "unblocked", about: about.clone() })
     }
     for verdict in done.verdicts {

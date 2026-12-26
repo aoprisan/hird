@@ -1,0 +1,68 @@
+/// The factory in front of the core tools. Core hird has no roles; a server
+/// that runs a factory puts this in front of a connection, and the claims
+/// and finishes it makes are checked here inside their own transaction, after
+/// every check of the queue's own and before anything is written.
+namespace factory_gate
+
+@derive(Copy) pub struct Gate {
+    pub roles: factory_roles.Roles
+    pub policy: factory_policy.Policy
+}
+
+priv fn Gate.lacks(g: Gate, role: factory_roles.Role, what: str) -> Option<str> {
+    if g.roles.has(role) { return .None }
+    .Some("$what needs ${factory_roles.needed([role])}, and this connection is ${g.roles.describe()}")
+}
+
+/// Why this connection may not claim a task, if it may not.
+pub fn Gate.bars_claim(g: Gate, c: db.Conn, task: model.Task, actor: str) -> Option<str> needs { db.Sq } fails { db.Refused } {
+    match factory_stages.of(c, task)? {
+        .Review(work) => match g.lacks(.Reviewer, "taking a review") {
+            .Some(why) => .Some(why.clone())
+            .None => g.bars_review(c, work, actor)?
+        }
+        .Work(_) => match g.lacks(.Builder, "building") {
+            .Some(why) => .Some(why.clone())
+            .None => holds(c, task)?
+        }
+    }
+}
+
+/// The self-review rule, checked here as well as by recusal so that the two
+/// guard independently: no hand that held the work may review it, and under
+/// the policy no harness that held it either.
+priv fn Gate.bars_review(g: Gate, c: db.Conn, work: i64, actor: str) -> Option<str> needs { db.Sq } fails { db.Refused } {
+    let holders = recusals.holders_of(c, tasks.get(c, work)?.id)?
+    if holders.contains(actor) { return .Some("$actor worked task $work, and nobody reviews their own work") }
+    if g.policy.reviewer_harness_differs {
+        let mine = identity.harness_of(actor)
+        for holder in holders {
+            if identity.harness_of(holder) == mine {
+                return .Some("$holder worked task $work in the $mine harness; its review needs a different harness")
+            }
+        }
+    }
+    if g.policy.require_ci_before_review && moves.latest_report(c, work)? != .Some(true) {
+        return .Some("task $work has no passing CI report yet, and this factory reviews only work CI has passed")
+    }
+    .None
+}
+
+/// Why nobody may claim a task right now: something it depends on is not
+/// merged. A review is never held; it waits on the work it reviews.
+pub fn holds(c: db.Conn, task: model.Task) -> Option<str> needs { db.Sq } fails { db.Refused } {
+    if factory_stages.reviewed_work(c, task.id)? is .Some(_) { return .None }
+    let named: Vec<str> = []
+    for dep in factory_stages.unmerged(c, task.id)? { named.push("${dep.seq} (${dep.title})") }
+    if named.is_empty() { return .None }
+    .Some("task ${task.seq} depends on work that is not merged yet: ${std.text.join(named, ", ")}; in this factory a dependency clears only once it is merged")
+}
+
+/// Why the holder may not finish a task this way; `what` is "completing" or
+/// "failing".
+pub fn Gate.bars_finish(g: Gate, c: db.Conn, task: model.Task, what: str) -> Option<str> needs { db.Sq } fails { db.Refused } {
+    match factory_stages.of(c, task)? {
+        .Review(_) => g.lacks(.Reviewer, "$what a review")
+        .Work(_) => g.lacks(.Builder, "$what work")
+    }
+}

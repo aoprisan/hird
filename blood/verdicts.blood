@@ -70,8 +70,9 @@ pub fn standing(c: db.Conn, project: Option<str>) -> std.Map<i64, str> needs { d
 }
 
 /// Carry a finished review's verdict to the work it judged. A review needs
-/// one and nothing else may have one.
-pub fn deliver(c: db.Conn, review: model.Task, verdict: Option<str>, actor: str, result: str, escalate_after: i64) -> Vec<Delivered> needs { db.Store } fails { db.Refused } {
+/// one and nothing else may have one. `outcome` is what work sent back is
+/// put on record as.
+pub fn deliver(c: db.Conn, review: model.Task, verdict: Option<str>, actor: str, result: str, escalate_after: i64, outcome: str) -> Vec<Delivered> needs { db.Store } fails { db.Refused } {
     let judged = db.rows(c, r#"SELECT t.seq, t.id, t.status FROM task_recusals r
          JOIN tasks t ON t.id = r.from_task_id
          WHERE r.task_id = ?1 ORDER BY t.seq"#, [db.t(review.id)])?
@@ -115,7 +116,7 @@ pub fn deliver(c: db.Conn, review: model.Task, verdict: Option<str>, actor: str,
             for dependent in live {
                 audit.event(c, dependent, now, actor, "ground_shifted", "task $work_seq, which this task builds on, was sent back by review ${review.seq} and reopened")?
             }
-            attempts.record(c, work_id, worker, "sent_back", "review ${review.seq}", actor, result, escalate_after)?
+            attempts.record(c, work_id, worker, outcome, "review ${review.seq}", actor, result, escalate_after)?
         } else {
             audit.event(c, work_id, now, actor, "reviewed", "sent back by review ${review.seq}, but the work is $status; left as it is")?
         }
