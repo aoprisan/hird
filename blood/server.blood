@@ -2,12 +2,15 @@
 namespace server
 
 /// A protocol session in its first state, offering the tools.
-priv fn wire(s: session.Session) -> mcp.Session fails { mcp.Error } {
+priv fn wire(s: session.Session) -> mcp.Session fails { mcp.Error } { opened(prose.instructions(s.setting()), catalog.tools()?)? }
+
+/// The same with these instructions and tools.
+pub fn opened(instructions: str, move tools: Vec<mcp.Tool>) -> mcp.Session fails { mcp.Error } {
     let setup = mcp.Session.Config.new("hird", "0.3.1")
     setup.server.title = .Some("hird work queue & memory")
-    setup.instructions = .Some(prose.instructions(s.setting()))
+    setup.instructions = .Some(instructions.clone())
     setup.cache = mcp.CachePolicy { ttl: .Some(std.time.millis(0)), scope: .Private }
-    mcp.Session.new(move setup, mcp.Catalog.new(tools: catalog.tools()?)?)?
+    mcp.Session.new(move setup, mcp.Catalog.new(tools: move tools)?)?
 }
 
 @derive(std.Json) priv struct Method { method: Option<str> = .None }
@@ -71,15 +74,18 @@ priv fn react(mut s: session.Session, mut w: mcp.Session, mut client: str, event
             s.agent.name_from_client(name)
             let result = handlers.answer(mut s, call) catch {
                 db.Refused { msg } => mcp.Tool.Result.error(msg)
-                std.json.Bad { field, expected, .. } => {
-                    let what = if field is .Some(name) { "`$name`: " } else { "" }
-                    mcp.Tool.Result.error("failed to deserialize parameters: ${what}expected $expected")
-                }
+                std.json.Bad { field, expected, .. } => misread(field, expected)
             }
             let _ = w.reply_tool(call.id, move result)
         }
         _ => ()
     }
+}
+
+/// The answer to a call whose arguments are not what the tool takes.
+pub fn misread(field: Option<str>, expected: str) -> mcp.Tool.Result {
+    let what = if field is .Some(name) { "`$name`: " } else { "" }
+    mcp.Tool.Result.error("failed to deserialize parameters: ${what}expected $expected")
 }
 
 pub fn run(db_path: str, said: options.McpArgs) needs { session.Live, std.sys.Stdio } fails { db.Refused } {

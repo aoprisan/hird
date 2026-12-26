@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Bring in what the Blood hird shares with the Rust one.
 
-  python3 blood/sync.py [path/to/hird]
+  python3 blood/sync.py [path/to/hird [path/to/hird-server]]
 
 Copies SQLite's source out of the libsqlite3-sys crate the Rust build already
 uses, so both run the same SQLite; schema.blood from the migrations in
 src/db.rs; assets.blood from the skill and the OpenCode plugin the Rust binary
-embeds; page.blood from src/web/index.html, the page `hird web` serves; and
-catalog.blood from the tool descriptions the given Rust binary
-serves. Without a binary the catalog is left alone.
+embeds; page.blood and watch_page.blood from the pages in src/web/index.html and
+server/src/watch.html; and, from the given Rust binaries, catalog.blood and
+factory_catalog.blood with the tool descriptions they serve and
+central_help.blood with what `hird-server --help` says. Without a binary its
+files are left alone.
 """
 import json
 import os
@@ -18,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
 
@@ -116,27 +119,85 @@ def tools(binary):
     sys.exit("the server never listed its tools")
 
 
-def write_catalog(binary):
+def write_catalog(name, about, listed):
     out = [
-        "/// The tools, as the Rust server describes them. Written by sync.py; do not",
+        f"/// {about}, as the Rust server describes them. Written by sync.py; do not",
         "/// edit it by hand.",
-        "namespace catalog",
+        f"namespace {name}",
         "",
         "pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {",
         "    [",
     ]
-    for tool in tools(binary):
+    for tool in listed:
         schema = json.dumps(tool["inputSchema"], ensure_ascii=False, separators=(",", ":"))
         assert '"##' not in schema + tool["description"]
         out.append(f'        mcp.Tool.new("{tool["name"]}", r##"{tool["description"]}"##, mcp.Schema.parse(r##"{schema}"##)?),')
     out += ["    ]", "}", ""]
-    (HERE / "catalog.blood").write_text("\n".join(out))
-    print("catalog.blood: written")
+    (HERE / f"{name}.blood").write_text("\n".join(out))
+    print(f"{name}.blood: {len(listed)} tools")
+
+
+def write_watch_page():
+    page = (HERE.parent / "server/src/watch.html").read_text()
+    assert '"###' not in page
+    (HERE / "watch_page.blood").write_text(
+        "/// The page at `/watch`. Copied from `server/src/watch.html` by sync.py; do not\n"
+        "/// edit it by hand.\n"
+        f'namespace watch_page\n\npub const HTML: str = r###"{page}"###\n')
+    print("watch_page.blood: written")
+
+
+def server_tools(binary):
+    """What `hird-server` serves to a worker in a factory."""
+    token = "sync-token-0123456789abcdef"
+    version = "2026-07-28"
+    with tempfile.TemporaryDirectory() as scratch:
+        roster = pathlib.Path(scratch, "roster.toml")
+        roster.write_text(f'project = "{scratch}"\n[[worker]]\ntoken = "{token}"\nidentity = "sync"\nroles = ["human"]\n')
+        env = dict(os.environ, HOME=scratch, XDG_CONFIG_HOME=scratch, XDG_DATA_HOME=scratch)
+        server = subprocess.Popen([binary, "--roster", str(roster), "--db", f"{scratch}/q.db", "--port", "0"],
+                                  stdout=subprocess.PIPE, text=True, env=env)
+        try:
+            address = server.stdout.readline().split()[2]
+            meta = {f"io.modelcontextprotocol/{key}": value for key, value in (
+                ("protocolVersion", version), ("clientInfo", {"name": "sync", "version": "0"}), ("clientCapabilities", {}))}
+            body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"_meta": meta}}
+            asked = urllib.request.Request(f"{address}/mcp", json.dumps(body).encode(), {
+                "Authorization": f"Bearer {token}", "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream", "MCP-Protocol-Version": version,
+                "Mcp-Method": "tools/list"})
+            local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            text = local.open(asked, timeout=30).read().decode()
+        finally:
+            server.kill()
+            server.wait()
+    said = next(line[5:] for line in text.splitlines() if line.startswith("data:") and line[5:].strip())
+    return [tool for tool in json.loads(said)["result"]["tools"] if tool["name"].startswith("factory_")]
+
+
+def write_help(binary):
+    out = [
+        "/// What `hird-server --help` prints, taken from the Rust binary by sync.py; do",
+        "/// not edit it by hand.",
+        "namespace central_help",
+    ]
+    for name, args in (("LONG", ["--help"]), ("SHORT", ["-h"]), ("QUICKSTART_LONG", ["quickstart", "--help"]),
+                       ("QUICKSTART_SHORT", ["quickstart", "-h"])):
+        text = subprocess.run([binary, *args], capture_output=True, text=True, check=True).stdout
+        assert '"#' not in text
+        out += ["", f'pub const {name}: str = r#"{text}"#']
+    (HERE / "central_help.blood").write_text("\n".join(out) + "\n")
+    print("central_help.blood: written")
 
 
 vendor_sqlite()
 write_schema()
 write_assets()
 write_page()
+write_watch_page()
 if len(sys.argv) > 1:
-    write_catalog(os.path.abspath(sys.argv[1]))
+    write_catalog("catalog", "The tools", tools(os.path.abspath(sys.argv[1])))
+if len(sys.argv) > 2:
+    server = os.path.abspath(sys.argv[2])
+    write_catalog("factory_catalog", "The factory's tools", server_tools(server))
+    write_help(server)

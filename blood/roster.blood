@@ -1,0 +1,249 @@
+/// Who may connect to the central queue, and as whom: a file the operator
+/// writes, naming each token and the session it stands for. It stays outside
+/// the database so that a compromised queue cannot grant access to itself.
+namespace roster
+
+/// Short enough to type, long enough not to guess.
+const MIN_TOKEN: u64 = 24
+
+/// One token, and what it connects as.
+pub struct Worker {
+    pub token: str
+    /// The person this token acts for, recorded on everything it does.
+    pub identity: str
+    /// The harness, when the operator pins it. Unset, the client names itself.
+    pub harness: Option<str>
+    /// The project this token's calls scope to.
+    pub project: str
+    /// The pinned harness's labels and the worker's own.
+    pub capabilities: Vec<str>
+    pub roles: factory_roles.Roles
+    pub model: Option<str>
+}
+
+pub struct Roster {
+    /// In the order of their tokens.
+    pub workers: Vec<Worker>
+    /// The policy, when the file has a `[factory]` table or gives anyone a role.
+    pub factory: Option<factory_policy.Policy>
+}
+
+pub fn load(path: str) -> Roster needs { std.sys.Fs } fails { db.Refused } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => { fail db.Refused { msg: "cannot read roster $path: ${reason(kind)}" } }
+        std.Malformed { .. } => { fail db.Refused { msg: "cannot read roster $path: stream did not contain valid UTF-8" } }
+    }
+    parse(raw)?
+}
+
+/// What the system said, with its number, as Rust words it.
+pub fn reason(kind: std.sys.IoKind) -> str {
+    let code: i32 = match kind {
+        .NotFound => 2
+        .Denied => 13
+        .Exists => 17
+        .NotDir => 20
+        .IsDir => 21
+        .Invalid => 22
+        .BrokenPipe => 32
+        .NotEmpty => 39
+        .Other(code) => code
+        _ => 0
+    }
+    if code == 0 { kind.message() } else { "${kind.message()} (os error $code)" }
+}
+
+priv struct Default { name: str, capabilities: Vec<str> }
+
+/// Read a roster, refusing the mistakes that would quietly credit work to
+/// the wrong session: a shared token, a missing project, a label the session
+/// would refuse, a harness table nobody pins.
+pub fn parse(raw: str) -> Roster fails { db.Refused } {
+    let doc = toml.parse(raw) catch {
+        toml.Error { line, col, msg, .. } => { fail db.Refused { msg: "TOML parse error at line $line, column $col: $msg" } }
+    }
+    let project = maybe_words(doc, "project")?
+    let factory: Option<factory_policy.Policy> = .None
+    if doc.get("factory") is .Some(table) { factory = .Some(policy(table)?) }
+    let defaults = harnesses(doc)?
+    let pinned: Vec<str> = []
+    let workers: Vec<Worker> = []
+    for entry in tables(doc, "worker")? {
+        let who = worker(entry, project, defaults)?
+        for other in workers {
+            if other.token == who.token {
+                fail db.Refused { msg: "two workers share one token; the second would act as ${text.quoted(who.identity)} and the queue could not tell them apart" }
+            }
+        }
+        if who.harness is .Some(name) { pinned.push(name.clone()) }
+        if factory is .None && who.roles != (factory_roles.Roles {}) { factory = .Some(factory_policy.Policy {}) }
+        workers.push(move who)
+    }
+    if workers.is_empty() { fail db.Refused { msg: "the roster names no workers, so nobody could connect" } }
+    for table in defaults {
+        if pinned.contains(table.name) { continue }
+        let name = text.quoted(table.name)
+        fail db.Refused { msg: "[harness.${table.name}] grants capabilities, but no worker pins harness $name; a client naming itself $name would not inherit them, so either pin a worker to it or remove the table" }
+    }
+    workers.sort_by_key { w => w.token.clone() }
+    Roster { workers, factory }
+}
+
+/// Which worker a bearer token names.
+pub fn Roster.worker(r: Roster, token: str) -> Option<u64> {
+    for i in 0..r.workers.len() { if r.workers[i].token == token { return .Some(i) } }
+    .None
+}
+
+/// The worker whose token a request carries.
+pub fn Roster.caller(r: Roster, ask: streamable.Ask) -> Option<u64> {
+    match ask.bearer() {
+        .Some(token) => r.worker(token)
+        .None => .None
+    }
+}
+
+/// What every worker pinned to a harness starts with, by its clean name.
+priv fn harnesses(doc: toml.Value) -> Vec<Default> fails { db.Refused } {
+    let out: Vec<Default> = []
+    let .Some(table) = doc.get("harness") else { return out }
+    let .Table(entries) = table else { fail wrong(table, "a map") }
+    let names: Vec<str> = [e.key.clone() for e in entries]
+    names.sort()
+    for raw in names {
+        let .Some(entry) = table.get(raw) else { continue }
+        let labels = strings(entry, "capabilities")?
+        let .Some(name) = identity.clamp(raw, 32) else {
+            fail db.Refused { msg: "a [harness] table is named ${text.quoted(raw)}, which no worker could pin" }
+        }
+        let capabilities = tokens.normalize_all(labels, "capability") catch {
+            db.Refused { msg } => { fail db.Refused { msg: "[harness.$name]: $msg" } }
+        }
+        for other in out {
+            if other.name == name {
+                fail db.Refused { msg: "two [harness] tables both name ${text.quoted(name)} once the name is normalized;                      keep one" }
+            }
+        }
+        out.push(Default { name, capabilities })
+    }
+    out
+}
+
+priv fn worker(entry: toml.Value, project: Option<str>, defaults: Vec<Default>) -> Worker fails { db.Refused } {
+    let token = words(entry, "token")?.trim()
+    let raw_identity = words(entry, "identity")?
+    let said_harness = maybe_words(entry, "harness")?
+    let said_project = maybe_words(entry, "project")?
+    let own = strings(entry, "capabilities")?
+    let said_roles = strings(entry, "roles")?
+    let model = maybe_words(entry, "model")?
+    if token.is_empty() { fail db.Refused { msg: "worker ${text.quoted(raw_identity)} has an empty token" } }
+    if token.len() < MIN_TOKEN {
+        fail db.Refused { msg: "the token for ${text.quoted(raw_identity)} is ${token.len()} characters; use at least $MIN_TOKEN — this is the only thing standing between a stranger and the queue" }
+    }
+    let person = raw_identity.trim()
+    if person.is_empty() { fail db.Refused { msg: "a worker entry has no identity" } }
+    let who = text.quoted(person)
+    let place = if said_project is .Some(_) { said_project } else { project.clone() }
+    let .Some(at) = place else {
+        fail db.Refused { msg: "worker $who has no project, and the roster sets no default; a server cannot guess one from its own working directory" }
+    }
+    let harness: Option<str> = .None
+    if said_harness is .Some(raw) {
+        harness = identity.clamp(raw, 32)
+        if harness is .None { fail db.Refused { msg: "worker $who pins harness ${text.quoted(raw)}, which is not a usable name" } }
+    }
+    let labels: Vec<str> = []
+    for table in defaults {
+        if harness == .Some(table.name.clone()) { labels = table.capabilities.clone() }
+    }
+    for label in own { labels.push(label.clone()) }
+    let capabilities = tokens.normalize_all(labels, "capability") catch {
+        db.Refused { msg } => { fail db.Refused { msg: "worker $who: $msg" } }
+    }
+    let held: Vec<factory_roles.Role> = []
+    for raw in said_roles {
+        held.push(factory_roles.parse(raw) catch { db.Refused { msg } => { fail db.Refused { msg: "worker $who: $msg" } } })
+    }
+    let roles = factory_roles.of(held)
+    // The different-harness rule is only as good as the harness name, and an
+    // unpinned harness is whatever the client says.
+    if roles.any([.Builder, .Reviewer]) && harness is .None {
+        fail db.Refused { msg: "worker $who is a ${roles.describe()} but pins no harness; a builder or reviewer must pin one, or it could name itself into reviewing its own work" }
+    }
+    let runs: Option<str> = .None
+    if model is .Some(name) && !name.trim().is_empty() { runs = .Some(name.trim()) }
+    Worker { token, identity: person, harness, project: at, capabilities, roles, model: runs }
+}
+
+priv fn policy(table: toml.Value) -> factory_policy.Policy fails { db.Refused } {
+    let .Table(entries) = table else { fail wrong(table, "struct Policy") }
+    let p = factory_policy.Policy {}
+    for entry in entries {
+        let key = entry.key.clone()
+        if key == "reviewer_harness_differs" { p.reviewer_harness_differs = switch(entry.value)? }
+        else if key == "max_attempts" { p.max_attempts = whole(entry.value)? }
+        else if key == "require_ci_to_merge" { p.require_ci_to_merge = switch(entry.value)? }
+        else if key == "require_ci_before_review" { p.require_ci_before_review = switch(entry.value)? }
+        else {
+            fail db.Refused { msg: "unknown field `$key`, expected one of `reviewer_harness_differs`, `max_attempts`, `require_ci_to_merge`, `require_ci_before_review`" }
+        }
+    }
+    p
+}
+
+priv fn switch(v: toml.Value) -> bool fails { db.Refused } {
+    let .Bool(b) = v else { fail wrong(v, "a boolean") }
+    b
+}
+
+priv fn whole(v: toml.Value) -> i64 fails { db.Refused } {
+    let .Int(n) = v else { fail wrong(v, "u32") }
+    if n < 0 || n > 4_294_967_295 { fail db.Refused { msg: "invalid value: integer `$n`, expected u32" } }
+    n
+}
+
+priv fn maybe_words(v: toml.Value, key: str) -> Option<str> fails { db.Refused } {
+    let .Some(said) = v.get(key) else { return .None }
+    let .Str(s) = said else { fail wrong(said, "a string") }
+    .Some(s.clone())
+}
+
+priv fn words(v: toml.Value, key: str) -> str fails { db.Refused } {
+    let .Some(said) = maybe_words(v, key)? else { fail db.Refused { msg: "missing field `$key`" } }
+    said
+}
+
+priv fn strings(v: toml.Value, key: str) -> Vec<str> fails { db.Refused } {
+    let out: Vec<str> = []
+    let .Some(said) = v.get(key) else { return out }
+    let .Array(items) = said else { fail wrong(said, "a sequence") }
+    for item in items {
+        let .Str(s) = item else { fail wrong(item, "a string") }
+        out.push(s.clone())
+    }
+    out
+}
+
+priv fn tables(v: toml.Value, key: str) -> Vec<toml.Value> fails { db.Refused } {
+    let .Some(said) = v.get(key) else { return [] }
+    let .Array(items) = said else { fail wrong(said, "a sequence") }
+    for item in items {
+        if item is .Table(_) { continue }
+        fail wrong(item, "struct WorkerFile")
+    }
+    items.clone()
+}
+
+/// What a value is, against what it had to be.
+priv fn wrong(v: toml.Value, expected: str) -> db.Refused {
+    let what = match v {
+        .Str(s) => "string ${text.quoted(s)}"
+        .Int(n) => "integer `$n`"
+        .Float(x) => "floating point `$x`"
+        .Bool(b) => "boolean `$b`"
+        .Array(_) => "sequence"
+        _ => "map"
+    }
+    db.Refused { msg: "invalid type: $what, expected $expected" }
+}

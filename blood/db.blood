@@ -1,7 +1,8 @@
 /// SQLite, reached through `shim.c`, and the opening of a hird database.
 namespace db
 
-pub extern service Sq {
+/// SQLite is built to be called from several threads at once.
+pub shareable extern service Sq {
     fn open(path: [u8]) -> i64 = "hs_open"
     fn error(db: i64, mut out: [u8]) -> i64 = "hs_error"
     fn prepare(db: i64, sql: [u8]) -> i64 = "hs_prepare"

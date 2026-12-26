@@ -1,0 +1,263 @@
+/// The moves no core tool offers: a CI report, a merge, a human's decision,
+/// and the board that shows where all the work stands. Each move is one
+/// transaction that checks the caller's roles, reads the stage it moves from
+/// and writes, so of two callers racing for it one wins and a refused one
+/// leaves no trace.
+namespace factory
+
+/// Who is moving the work, and what they may do.
+pub struct Hand {
+    pub actor: str
+    pub gate: factory_gate.Gate
+}
+
+/// Where the work stood, and where it stands now.
+@derive(Copy) pub struct Moved {
+    pub seq: i64
+    pub from: factory_stages.Stage
+    pub to: factory_stages.Stage
+    /// Rejected attempts so far, this move's included.
+    pub attempts: u64
+}
+
+pub fn Moved.json(m: Moved) -> str {
+    let o = reply.new()
+    o.int("seq", m.seq)
+    o.put("from", m.from.name())
+    o.put("to", m.to.name())
+    o.count("attempts", m.attempts)
+    o.done()
+}
+
+/// What a human may decide.
+@derive(Copy, Eq, Show) pub enum Decision {
+    /// Close the review as upheld, or as sent back, on the human's word.
+    Approve
+    Reject
+    /// Answer the question escalated work waits on.
+    Answer
+    /// Put failed, approved, merged or cancelled work back in the pool.
+    Reopen
+    /// Abandon work nobody has finished.
+    Cancel
+}
+
+pub fn decision(raw: str) -> Decision fails { db.Refused } {
+    match raw.trim() {
+        "approve" => .Approve
+        "reject" => .Reject
+        "answer" => .Answer
+        "reopen" => .Reopen
+        "cancel" => .Cancel
+        other => { fail db.Refused { msg: "unknown action ${text.quoted(other)}; the actions are approve, reject, answer, reopen and cancel" } }
+    }
+}
+
+priv fn gated(seq: i64, why: str) -> db.Refused { db.Refused { msg: "task $seq: $why" } }
+
+priv fn Hand.must_be(by: Hand, seq: i64, allowed: Vec<factory_roles.Role>, what: str) fails { db.Refused } {
+    if by.gate.roles.any(allowed) { return }
+    fail gated(seq, "$what needs ${factory_roles.needed(allowed)}, and this connection is ${by.gate.roles.describe()}")
+}
+
+priv fn expect(seq: i64, stage: factory_stages.Stage, allowed: Vec<factory_stages.Stage>, what: str) fails { db.Refused } {
+    if allowed.contains(stage) { return }
+    let names: Vec<str> = []
+    for s in allowed { names.push(s.name()) }
+    fail gated(seq, "it is ${stage.name()}, and only work that is ${std.text.join(names, " or ")} can $what")
+}
+
+/// The stage of a piece of work; a review has none of its own.
+pub fn stage(c: db.Conn, seq: i64) -> factory_stages.Stage needs { db.Sq } fails { db.Refused } {
+    match factory_stages.of(c, tasks.get(c, seq)?)? {
+        .Work(at) => at
+        .Review(work) => { fail gated(seq, "it is the review of task $work; factory moves act on the work itself") }
+    }
+}
+
+priv fn moved(c: db.Conn, seq: i64, from: factory_stages.Stage) -> Moved needs { db.Sq } fails { db.Refused } {
+    Moved { seq, from, to: stage(c, seq)?, attempts: rejections(c, tasks.get(c, seq)?.id)? }
+}
+
+priv fn rejections(c: db.Conn, task_id: str) -> u64 needs { db.Sq } fails { db.Refused } {
+    db.number(c, "SELECT COUNT(*) FROM task_attempts WHERE task_id = ?1", [db.t(task_id)])?.to_u64()
+}
+
+/// CI reports on finished work. A failure sends it back to the pool with the
+/// output added to its brief.
+pub fn report(c: db.Conn, seq: i64, by: Hand, passed: bool, output: str, evidence: str) -> Moved needs { db.Store } fails { db.Refused } {
+    by.must_be(seq, [.Ci], "reporting a gate")?
+    if !passed && output.trim().is_empty() {
+        fail db.Refused { msg: "a failing report needs the output: the next builder has to know what broke" }
+    }
+    db.tx(c) {
+        let from = stage(c, seq)?
+        expect(seq, from, [.Built, .InReview, .Approved], "report on")?
+        let work = tasks.get(c, seq)?
+        moves.report(c, work, by.actor, passed, output, evidence)?
+        if !passed { moves.send_back(c, work, by.actor, "CI", output, evidence, by.gate.policy.max_attempts)? }
+        moved(c, seq, from)?
+    }?
+}
+
+/// Record that approved work is in.
+pub fn merge(c: db.Conn, seq: i64, by: Hand, evidence: str) -> Moved needs { db.Store } fails { db.Refused } {
+    by.must_be(seq, [.Ci, .Human], "recording a merge")?
+    db.tx(c) {
+        let from = stage(c, seq)?
+        expect(seq, from, [.Approved], "merge")?
+        if by.gate.policy.require_ci_to_merge && moves.latest_report(c, seq)? != .Some(true) {
+            fail gated(seq, "the latest CI report on it is not a pass, and this factory merges only work CI has passed")
+        }
+        moves.merge(c, tasks.get(c, seq)?, by.actor, evidence)?
+        moved(c, seq, from)?
+    }?
+}
+
+/// A human's decision, with the reason, the findings or the answer.
+pub fn decide(c: db.Conn, seq: i64, by: Hand, what: Decision, said: str) -> Moved needs { db.Store } fails { db.Refused } {
+    by.must_be(seq, [.Human], "deciding")?
+    let from = stage(c, seq)?
+    match what {
+        .Approve => { return rule(c, seq, by, "upheld", said)? }
+        .Reject => { return rule(c, seq, by, "sent_back", said)? }
+        .Answer => { let _ = questions.answer(c, seq, by.actor, said)? }
+        .Reopen => {
+            expect(seq, from, [.Approved, .Merged, .Escalated, .Cancelled], "reopen")?
+            let _ = tasks.reopen(c, seq, by.actor, said)?
+        }
+        .Cancel => {
+            expect(seq, from, [.Ready, .Claimed, .Escalated], "cancel")?
+            let _ = tasks.cancel(c, seq, by.actor, said)?
+        }
+    }
+    moved(c, seq, from)?
+}
+
+priv fn rule(c: db.Conn, seq: i64, by: Hand, verdict: str, said: str) -> Moved needs { db.Store } fails { db.Refused } {
+    db.tx(c) {
+        let from = stage(c, seq)?
+        expect(seq, from, [.Built, .InReview], "rule on")?
+        let .Some(review) = factory_stages.unfinished_review(c, tasks.get(c, seq)?.id)? else {
+            fail gated(seq, "it has no unfinished review to rule on")
+        }
+        moves.rule(c, review, by.actor, verdict, said, by.gate.policy.max_attempts)?
+        moved(c, seq, from)?
+    }?
+}
+
+/// The work's review still waiting to be finished, if there is one.
+pub fn review_of(c: db.Conn, seq: i64) -> Option<i64> needs { db.Sq } fails { db.Refused } {
+    factory_stages.unfinished_review(c, tasks.get(c, seq)?.id)?
+}
+
+/// One line of the board: the work, who built it, and what it waits for.
+pub struct Row {
+    pub task: model.Task
+    pub stage: factory_stages.Stage
+    pub builders: Vec<str>
+    pub attempts: u64
+    /// The dependencies not merged yet.
+    pub waiting_on: Vec<i64>
+    /// The review in flight, open or held.
+    pub review: Option<model.Task>
+    /// The latest CI report: true for a pass.
+    pub ci: Option<bool>
+    pub links: Option<model.Links>
+}
+
+/// Every piece of work in a project, or everywhere, by number.
+pub fn board(c: db.Conn, project: Option<str>) -> Vec<Row> needs { db.Sq } fails { db.Refused } {
+    let out: Vec<Row> = []
+    for found in db.rows(c, r#"SELECT seq FROM tasks t
+         WHERE (?1 IS NULL OR project = ?1)
+           AND NOT EXISTS (SELECT 1 FROM task_recusals r WHERE r.task_id = t.id)
+         ORDER BY seq"#, [db.opt(project)])? { out.push(row(c, found.int(0))?) }
+    out
+}
+
+priv fn row(c: db.Conn, seq: i64) -> Row needs { db.Sq } fails { db.Refused } {
+    let task = tasks.get(c, seq)?
+    let at = stage(c, seq)?
+    let review: Option<model.Task> = match factory_stages.unfinished_review(c, task.id)? {
+        .Some(found) => .Some(tasks.get(c, found)?)
+        .None => .None
+    }
+    let waiting_on: Vec<i64> = []
+    for dep in factory_stages.unmerged(c, task.id)? { waiting_on.push(dep.seq) }
+    let id = task.id.clone()
+    Row {
+        task, stage: at, waiting_on, review
+        builders: recusals.holders_of(c, id)?, attempts: rejections(c, id)?
+        ci: moves.latest_report(c, seq)?, links: links.of_task(c, id)?
+    }
+}
+
+priv fn Row.write(r: Row, mut o: reply.Obj) {
+    o.int("seq", r.task.seq)
+    o.put("title", r.task.title)
+    o.put("stage", r.stage.name())
+    o.array("builders", handlers.quoted(r.builders))
+    o.count("attempts", r.attempts)
+    let waiting: Vec<str> = []
+    for seq in r.waiting_on { waiting.push("$seq") }
+    o.array("waiting_on", waiting)
+    o.int("priority", r.task.priority)
+    o.maybe("holder", r.task.claimed_by)
+    o.maybe("lease_expires_at", r.task.lease_expires_at)
+    if r.review is .Some(review) { o.raw("review", review_json(review)) }
+    if r.ci is .Some(passed) { o.bool("ci", passed) }
+    if r.links is .Some(found) { o.raw("links", handlers.links_json(found)) }
+    o.put("updated_at", r.task.updated_at)
+}
+
+priv fn review_json(review: model.Task) -> str {
+    let o = reply.new()
+    o.int("seq", review.seq)
+    o.put("status", review.status)
+    o.maybe("holder", review.claimed_by)
+    o.maybe("lease_expires_at", review.lease_expires_at)
+    o.done()
+}
+
+pub fn Row.json(r: Row) -> str {
+    let o = reply.new()
+    r.write(mut o)
+    o.done()
+}
+
+/// One piece of work in full, as a viewer opens it: its row, every review of
+/// it, every rejected attempt and its whole trail.
+pub struct View {
+    pub row: Row
+    pub reviews: Vec<model.Task>
+    pub attempts: Vec<model.Attempt>
+    pub trail: Vec<audit.Line>
+}
+
+pub fn view(c: db.Conn, seq: i64) -> View needs { db.Sq } fails { db.Refused } {
+    let found = row(c, seq)?
+    let id = found.task.id.clone()
+    let reviews: Vec<model.Task> = []
+    for review in factory_stages.reviews(c, id)? { reviews.push(tasks.get(c, review.seq)?) }
+    View { row: found, reviews, attempts: attempts.of_task(c, id)?, trail: audit.of_task(c, id)? }
+}
+
+pub fn View.json(v: View) -> str {
+    let o = reply.new()
+    v.row.write(mut o)
+    o.put("body", v.row.task.body)
+    o.maybe("result", v.row.task.result)
+    let reviews: Vec<str> = []
+    for review in v.reviews { reviews.push(review_json(review)) }
+    o.array("reviews", reviews)
+    o.array("attempts_detail", handlers.attempt_rows(v.attempts))
+    let trail: Vec<str> = []
+    for line in v.trail {
+        let r = reply.new()
+        line.write(mut r)
+        trail.push(r.done())
+    }
+    o.array("trail", trail)
+    o.done()
+}

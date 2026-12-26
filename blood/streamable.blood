@@ -1,0 +1,476 @@
+/// What a message to an MCP endpoint over streamable HTTP must look like, and
+/// the shapes of what comes back. Nothing here opens a socket: `fleet` keeps
+/// the sessions and `central` speaks HTTP.
+namespace streamable
+
+/// The longest body read, and the revision that did away with sessions.
+pub const MAX_BODY: u64 = 4_194_304
+pub const STATELESS: str = "2026-07-28"
+const KNOWN: str = "2024-11-05,2025-03-26,2025-06-18,2025-11-25,2026-07-28"
+
+pub struct Ask {
+    pub method: str
+    pub path: str
+    pub query: str = ""
+    /// Lower-case names, in the order they came.
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8> = []
+    /// The body was longer than `MAX_BODY` and is not here.
+    pub too_long: bool = false
+}
+
+pub struct Answer {
+    pub status: u16
+    pub headers: Vec<(str, str)> = []
+    pub body: str = ""
+    /// The session this answer stays open for, as an event stream.
+    pub open: Option<str> = .None
+}
+
+pub fn Answer.with(move a: Answer, name: str, value: str) -> Answer {
+    a.headers.push((name.clone(), value.clone()))
+    a
+}
+
+/// A refusal in plain words, with no type named, as rmcp gives them.
+pub fn plain(status: u16, body: str) -> Answer { Answer { status, body: body.clone() } }
+
+pub fn typed(status: u16, kind: str, body: str) -> Answer { plain(status, body).with("content-type", kind) }
+
+pub fn words(status: u16, body: str) -> Answer { typed(status, "text/plain; charset=utf-8", body) }
+
+pub fn json(status: u16, body: str) -> Answer { typed(status, "application/json", body) }
+
+pub fn accepted() -> Answer { Answer { status: 202 } }
+
+pub fn events(body: str) -> Answer {
+    typed(200, "text/event-stream", body).with("cache-control", "no-cache").with("x-accel-buffering", "no")
+}
+
+/// The empty event a stream opens with, so that a client has an id to
+/// resume from.
+pub fn priming(id: str) -> str { "data: \nid: $id\nretry: 3000\n\n" }
+
+pub fn event(message: str, id: Option<str>) -> str {
+    match id {
+        .Some(name) => "data: $message\nid: $name\n\n"
+        .None => "data: $message\n\n"
+    }
+}
+
+/// A header's value, when it is there and is plain ASCII.
+pub fn Ask.header(a: Ask, name: str) -> Option<str> {
+    for (key, value) in a.headers { if key == name { return if is_plain(value) { .Some(value.clone()) } else { .None } } }
+    .None
+}
+
+pub fn Ask.has(a: Ask, name: str) -> bool { a.times(name) > 0 }
+
+priv fn Ask.times(a: Ask, name: str) -> u64 {
+    let n: u64 = 0
+    for (key, _) in a.headers { if key == name { n += 1 } }
+    n
+}
+
+priv fn is_plain(value: str) -> bool {
+    for b in std.bytes.of_str(value) { if b != '\t' && (b < 32 || b > 126) { return false } }
+    true
+}
+
+/// The token an `Authorization: Bearer` header carries.
+pub fn Ask.bearer(a: Ask) -> Option<str> {
+    let said = a.header("authorization") ?? ""
+    if !said.starts_with("Bearer ") { return .None }
+    let token = said[7..].trim()
+    if token.is_empty() { .None } else { .Some(token) }
+}
+
+/// Whether a request belongs to no session: it names a revision without them
+/// and carries no session id. Revisions are dates, so they compare as text.
+pub fn Ask.is_stateless(a: Ask) -> bool {
+    !a.has("mcp-session-id") && (a.header("mcp-protocol-version") ?? "").trim() >= STATELESS
+}
+
+// The way in.
+
+/// Refuse a host that is not this machine's own name for itself, which is
+/// how a page in somebody's browser would reach a local server.
+pub fn Ask.wrong_host(a: Ask) -> Option<Answer> {
+    if !a.has("host") { return .Some(words(400, "Bad Request: missing Host header")) }
+    let .Some(raw) = a.header("host") else { return .Some(words(400, "Bad Request: Invalid Host header encoding")) }
+    let .Some(name) = host_name(raw) else { return .Some(words(400, "Bad Request: Invalid Host header")) }
+    if name == "localhost" || name == "127.0.0.1" || name == "::1" { return .None }
+    .Some(plain(403, "Forbidden: Host header is not allowed"))
+}
+
+/// The host an authority names, in lower case, or nothing if it is not one.
+priv fn host_name(raw: str) -> Option<str> {
+    if raw.is_empty() { return .None }
+    for b in std.bytes.of_str(raw) {
+        if !std.text.is_ascii_alnum(b) && !"-._~!$&'()*+,;=:@[]%".contains(std.text.from_scalar(b.to_u32())) { return .None }
+    }
+    let at = match (try raw.rfind("@")).ok() { .Some(i) => i + 1, .None => 0 }
+    let rest = std.text.ascii_lower_str(raw[at..].clone())
+    if rest.starts_with("[") {
+        let .Ok(end) = try rest.find("]") else { return .None }
+        return .Some(rest[1..end].clone())
+    }
+    if rest.split(":").len() > 2 { return .None }
+    .Some(text.before(rest, ":").clone())
+}
+
+/// The media types a client takes, leaving out those it weighs at nothing.
+pub fn Ask.accepts(a: Ask, kind: str) -> bool {
+    for (key, value) in a.headers {
+        if key != "accept" || !is_plain(value) { continue }
+        for entry in split_unquoted(value, ',') {
+            let parts = split_unquoted(entry, ';')
+            if std.text.ascii_lower_str(parts[0].trim()) == kind && !is_zero(parts) { return true }
+        }
+    }
+    false
+}
+
+priv fn is_zero(parts: Vec<str>) -> bool {
+    for i in 1..parts.len() {
+        let part = parts[i].clone()
+        let .Ok(eq) = try part.find("=") else { continue }
+        if std.text.ascii_lower_str(part[0..eq].trim()) != "q" { continue }
+        let weight = part[eq + 1..].trim()
+        if weight == "0" || weight == "0." || weight == "0.0" || weight == "0.00" || weight == "0.000" { return true }
+    }
+    false
+}
+
+/// `value` cut at `by`, except inside a quoted string.
+priv fn split_unquoted(value: str, by: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let quoted = false
+    let escaped = false
+    let bytes = std.bytes.of_str(value)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if escaped { escaped = false }
+        else if quoted && b == '\\' { escaped = true }
+        else if b == '"' { quoted = !quoted }
+        else if !quoted && b == by {
+            out.push(value[from..i].clone())
+            from = i + 1
+        }
+    }
+    out.push(value[from..].clone())
+    out
+}
+
+/// Whether a POST may be read at all.
+pub fn Ask.unreadable(a: Ask) -> Option<Answer> {
+    if !a.accepts("application/json") || !a.accepts("text/event-stream") {
+        return .Some(plain(406, "Not Acceptable: Client must accept both application/json and text/event-stream"))
+    }
+    let kind = text.before(a.header("content-type") ?? "", ";").trim()
+    if std.text.ascii_lower_str(kind) != "application/json" {
+        return .Some(plain(415, "Unsupported Media Type: Content-Type must be application/json"))
+    }
+    if a.too_long { return .Some(plain(413, "Payload Too Large: request body exceeds $MAX_BODY bytes")) }
+    .None
+}
+
+// The message.
+
+@derive(Copy, Eq, Show) pub enum Kind { Request, Notification, Response }
+
+pub struct Message {
+    pub kind: Kind
+    /// As it was written, or empty.
+    pub id: str = ""
+    pub method: str = ""
+    /// `params.name`, `params.uri` or `params.taskId`: what the call is about.
+    pub about: Option<str> = .None
+    /// The revision an `initialize` asks for, or a request's `_meta` names.
+    pub version: Option<str> = .None
+    /// The `_meta` a stateless request must carry and this one does not.
+    pub missing: Vec<str> = []
+    /// Why no method takes the request as it is.
+    pub is_odd: bool = false
+}
+
+pub fn Message.is_initialize(m: Message) -> bool { m.kind == .Request && m.method == "initialize" && !m.is_odd }
+
+pub fn Message.is_discover(m: Message) -> bool { m.kind == .Request && m.method == "server/discover" }
+
+pub fn failure(id: str, code: i64, message: str) -> str { failure_with(id, code, message, "") }
+
+pub fn failure_with(id: str, code: i64, message: str, data: str) -> str {
+    let e = reply.new()
+    e.int("code", code)
+    e.put("message", message)
+    if !data.is_empty() { e.raw("data", data) }
+    let o = reply.new()
+    o.put("jsonrpc", "2.0")
+    if !id.is_empty() { o.raw("id", id) }
+    o.raw("error", e.done())
+    o.done()
+}
+
+/// Read a body as one JSON-RPC message, or say what is wrong with it.
+pub fn read(body: [u8]) -> Message fails { Answer } {
+    let whole = std.json.Cursor.new(body)
+    let raw = whole.raw() catch { std.json.Bad { .. } => { fail unparsed(body) } }
+    if !is_blank(body[offset_after(body, raw)..]) { fail unparsed(body) }
+    let found = message(whole) catch { std.json.Bad { .. } => .None }
+    match found {
+        .Some(m) => m
+        .None => { fail json(400, failure(id_of(whole), -32600, "Invalid request: unrecognized JSON-RPC message")) }
+    }
+}
+
+priv fn unparsed(body: [u8]) -> Answer {
+    let why = match (try std.json.Cursor.new(body).skip_all()) {
+        .Err(bad) => {
+            let at = bad.location(body)
+            "expected ${bad.expected} at line ${at.line} column ${at.column}"
+        }
+        .Ok(_) => "trailing characters"
+    }
+    json(400, failure("", -32700, "Parse error: $why"))
+}
+
+priv fn std.json.Cursor.skip_all(c: std.json.Cursor) -> u64 fails { std.json.Bad } { c.raw()?.len() }
+
+priv fn offset_after(body: [u8], raw: [u8]) -> u64 {
+    let at: u64 = 0
+    while at < body.len() && is_space(body[at]) { at += 1 }
+    std.num.min(at + raw.len(), body.len())
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\r' || b == '\t' }
+
+priv fn is_blank(rest: [u8]) -> bool {
+    for b in rest { if !is_space(b) { return false } }
+    true
+}
+
+/// A request's id as it was written: a string or a whole number.
+priv fn id_of(c: std.json.Cursor) -> str {
+    let .Ok(.Some(id)) = try c.get_field("id") else { return "" }
+    let usable = (try id.as_str()).is_ok() || (try id.as_i64()).is_ok()
+    if !usable { return "" }
+    std.bytes.to_str(id.raw() ?? []) ?? ""
+}
+
+priv fn message(c: std.json.Cursor) -> Option<Message> fails { std.json.Bad } {
+    if !(c.kind()? is .Object) { return .None }
+    if c.str_or("jsonrpc", "")? != "2.0" { return .None }
+    let id = id_of(c)
+    let has_id = c.get_field("id")? is .Some(_)
+    let .Some(named) = c.get_field("method")? else {
+        if c.get_field("error")? is .Some(_) { return .Some(Message { kind: .Response, id }) }
+        if !id.is_empty() && c.get_field("result")? is .Some(_) { return .Some(Message { kind: .Response, id }) }
+        return .None
+    }
+    let method = named.as_str()?
+    if !has_id { return .Some(Message { kind: .Notification, method }) }
+    if id.is_empty() { return .None }
+    let out = Message { kind: .Request, id, method }
+    let params = c.get_field("params")?
+    out.missing = lacking(params)
+    let .Some(p) = params else {
+        out.is_odd = out.method == "tools/call" || out.method == "initialize"
+        return .Some(out)
+    }
+    if !(p.kind()? is .Object) {
+        out.is_odd = true
+        return .Some(out)
+    }
+    out.about = field(p, subject(out.method))
+    if out.method == "initialize" {
+        out.version = field(p, "protocolVersion")
+        out.is_odd = out.version is .None || !is_object(p, "capabilities") || !is_object(p, "clientInfo")
+        return .Some(out)
+    }
+    if meta(p) is .Some(m) { out.version = field(m, VERSION_KEY) }
+    if out.method == "tools/call" {
+        out.is_odd = out.about is .None || !(is_object(p, "arguments") || is_absent(p, "arguments"))
+    }
+    .Some(out)
+}
+
+const VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
+const CAPABILITIES_KEY: str = "io.modelcontextprotocol/clientCapabilities"
+
+priv fn meta(params: std.json.Cursor) -> Option<std.json.Cursor> { params.get_field("_meta") ?? .None }
+
+priv fn field(c: std.json.Cursor, key: str) -> Option<str> {
+    if key.is_empty() { return .None }
+    let .Ok(.Some(found)) = try c.get_field(key) else { return .None }
+    (try found.as_str()).ok()
+}
+
+priv fn is_object(c: std.json.Cursor, key: str) -> bool {
+    let .Ok(.Some(found)) = try c.get_field(key) else { return false }
+    (try found.kind()) is .Ok(.Object)
+}
+
+priv fn is_absent(c: std.json.Cursor, key: str) -> bool {
+    let .Ok(.Some(found)) = try c.get_field(key) else { return true }
+    (try found.kind()) is .Ok(.Null)
+}
+
+priv fn lacking(params: Option<std.json.Cursor>) -> Vec<str> {
+    let out: Vec<str> = []
+    let has_version = false
+    let has_capabilities = false
+    if params is .Some(p) {
+        if meta(p) is .Some(m) {
+            has_version = field(m, VERSION_KEY) is .Some(_)
+            has_capabilities = is_object(m, CAPABILITIES_KEY)
+        }
+    }
+    if !has_version { out.push(VERSION_KEY.clone()) }
+    if !has_capabilities { out.push(CAPABILITIES_KEY.clone()) }
+    out
+}
+
+/// The parameter an `Mcp-Name` header repeats, for the methods that have one.
+priv fn subject(method: str) -> str {
+    match method {
+        "tools/call" => "name"
+        "prompts/get" => "name"
+        "resources/read" => "uri"
+        "resources/subscribe" => "uri"
+        "resources/unsubscribe" => "uri"
+        "tasks/get" => "taskId"
+        "tasks/update" => "taskId"
+        "tasks/cancel" => "taskId"
+        _ => ""
+    }
+}
+
+// What the headers say against what the body says.
+
+const MISMATCH: i64 = -32020
+
+priv fn mismatch(m: Message, why: str) -> Answer { json(400, failure(m.id, MISMATCH, why)) }
+
+/// The revision header, if there is one, has to name a revision there is. A
+/// request that names its own in the body is told so in JSON instead.
+pub fn Ask.known_version(a: Ask, m: Option<Message>) fails { Answer } {
+    if !a.has("mcp-protocol-version") { return }
+    let .Some(said) = a.header("mcp-protocol-version") else {
+        fail words(400, "Bad Request: Invalid MCP-Protocol-Version header encoding")
+    }
+    if m is .Some(sent) && !sent.is_initialize() && sent.version is .Some(_) { return }
+    if !versions().contains(said) { fail plain(400, "Bad Request: Unsupported MCP-Protocol-Version: $said") }
+}
+
+pub fn versions() -> Vec<str> { [v.clone() for v in KNOWN.split(",")] }
+
+/// Whether a request belongs to the lifecycle with sessions, once its
+/// headers and body are found to agree on the revision.
+pub fn Ask.is_legacy(a: Ask, m: Option<Message>) -> bool fails { Answer } {
+    a.known_version(m)?
+    let said = a.header("mcp-protocol-version")
+    let .Some(sent) = m else { return (said ?? "") < STATELESS }
+    if sent.is_initialize() {
+        let asked = sent.version ?? ""
+        if said is .Some(header) && header != asked {
+            fail json(400, failure(sent.id, -32600, "Invalid Request: MCP-Protocol-Version header ($header) does not match initialize params.protocolVersion ($asked)"))
+        }
+        return true
+    }
+    a.agrees(sent)?
+    if sent.kind == .Request && sent.missing.is_empty() { return false }
+    let version = if sent.version is .Some(named) { named.clone() } else { said ?? "" }
+    version < STATELESS
+}
+
+/// A stateless request names its revision twice, and the two must be one.
+priv fn Ask.agrees(a: Ask, m: Message) fails { Answer } {
+    if m.kind != .Request { return }
+    let said = a.header("mcp-protocol-version")
+    let .Some(named) = m.version else {
+        if m.is_discover() || (said ?? "") >= STATELESS {
+            fail json(400, failure(m.id, -32602, "Invalid params: request _meta is missing or has malformed required fields: ${std.text.join(m.missing, ", ")}"))
+        }
+        return
+    }
+    let .Some(header) = said else { fail mismatch(m, "request _meta protocolVersion requires MCP-Protocol-Version header") }
+    if header != named {
+        fail mismatch(m, "MCP-Protocol-Version header ($header) does not match request _meta protocolVersion ($named)")
+    }
+}
+
+/// The method and the name are repeated in headers, for whatever stands
+/// between client and server to route by. They have to be the body's.
+pub fn Ask.repeats(a: Ask, m: Message) fails { Answer } {
+    if (a.header("mcp-protocol-version") ?? "") < STATELESS || m.kind == .Response { return }
+    if m.is_initialize() {
+        if !a.has("mcp-method") { return }
+        if a.times("mcp-method") > 1 { fail mismatch(m, "multiple Mcp-Method header values supplied; initialize requires exactly one") }
+        let said = a.header("mcp-method") ?? ""
+        if said != "initialize" { fail mismatch(m, "Mcp-Method header `$said` does not match body method `initialize`") }
+        return
+    }
+    let .Some(method) = a.only(m, "mcp-method", "Mcp-Method")? else { fail mismatch(m, "missing required Mcp-Method header") }
+    if method != m.method { fail mismatch(m, "Mcp-Method header `$method` does not match body method `${m.method}`") }
+    let .Some(expected) = m.about else { return }
+    let .Some(raw) = a.only(m, "mcp-name", "Mcp-Name")? else { fail mismatch(m, "missing required Mcp-Name header for `${m.method}`") }
+    let .Some(name) = decoded(raw) else { fail mismatch(m, "Mcp-Name header is not valid Base64") }
+    if name != expected { fail mismatch(m, "Mcp-Name header `$name` does not match body value `$expected`") }
+}
+
+priv fn Ask.only(a: Ask, m: Message, key: str, name: str) -> Option<str> fails { Answer } {
+    if !a.has(key) { return .None }
+    if a.times(key) > 1 { fail mismatch(m, "duplicate $name header") }
+    let .Some(value) = a.header(key) else { fail mismatch(m, "$name header contains invalid characters") }
+    .Some(value)
+}
+
+/// A value that could not travel as it is comes as `=?base64?...?=`.
+priv fn decoded(raw: str) -> Option<str> {
+    if !raw.starts_with("=?base64?") || !raw.ends_with("?=") || raw.len() < 11 { return .Some(raw.clone()) }
+    let .Ok(bytes) = try std.enc.base64_decode_vec(std.bytes.of_str(raw[9..raw.len() - 2]), .Standard) else { return .None }
+    (try std.bytes.to_str(bytes)).ok()
+}
+
+priv fn asking(move headers: Vec<(str, str)>) -> Ask { Ask { method: "POST", path: "/mcp", headers } }
+
+test "a request is stateless when it names 2026-07-28 and carries no session" {
+    assert asking([("mcp-protocol-version", "2026-07-28")]).is_stateless()
+    assert asking([("mcp-protocol-version", "2027-01-01")]).is_stateless()
+    assert !asking([("mcp-protocol-version", "2025-06-18")]).is_stateless()
+    assert !asking([]).is_stateless()
+    assert !asking([("mcp-protocol-version", "2026-07-28"), ("mcp-session-id", "abc")]).is_stateless()
+}
+
+test "a token is read only from a proper bearer header" {
+    assert asking([("authorization", "Bearer  abc ")]).bearer() == .Some("abc")
+    assert asking([("authorization", "bearer abc")]).bearer() is .None
+    assert asking([("authorization", "Bearer  ")]).bearer() is .None
+}
+
+test "accept lists are read with their weights and quotes" {
+    let a = asking([("accept", r#"text/html;x="a,b;q=0", application/json;q=0.1"#), ("accept", "text/event-stream;q=0.000")])
+    assert a.accepts("application/json") && a.accepts("text/html") && !a.accepts("text/event-stream")
+}
+
+test "only this machine's own names are answered" {
+    assert host_name("LocalHost:80") == .Some("localhost") && host_name("[::1]:7") == .Some("::1")
+    assert host_name("a b") is .None && host_name("::1") is .None && host_name("") is .None
+    assert asking([("host", "evil.example")]).wrong_host() is .Some(_)
+    assert asking([("host", "127.0.0.1:9")]).wrong_host() is .None
+}
+
+test "a message is told from what is not one" {
+    assert (try read(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":"a","method":"ping"}"#))) is .Ok(m) && m.id == "\"a\""
+    assert (try read(std.bytes.of_str(r#"{"jsonrpc":"2.0","method":"ping"}"#))) is .Ok(m) && m.kind == .Notification
+    assert (try read(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":1,"result":3} "#))) is .Ok(m) && m.kind == .Response
+    for bad in ["{", "", "[]", "3", r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#, r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#, "{} x"] {
+        assert (try read(std.bytes.of_str(bad))).is_err()
+    }
+}
+
+test "names travel in Base64 when they must" {
+    assert decoded("plain") == .Some("plain") && decoded("=?base64?aGk=?=") == .Some("hi") && decoded("=?base64?!!?=") is .None
+}

@@ -1,0 +1,130 @@
+/// What `hird-server --help` prints, taken from the Rust binary by sync.py; do
+/// not edit it by hand.
+namespace central_help
+
+pub const LONG: str = r#"The central queue. Harnesses on other machines reach it over MCP streamable HTTP, each authenticated
+by a bearer token that the roster maps to a person. Every claim is still atomic, because there is
+still one SQLite file.
+
+Terminate TLS in front of this: it speaks plain HTTP, and a bearer token on an unencrypted
+connection is a token you have given away.
+
+New here? `hird-server quickstart --tour` sets up a software factory to try, walks you through a
+sample step by step, and serves it.
+
+Usage: hird-server [OPTIONS] --roster <PATH>
+       hird-server [OPTIONS] <COMMAND>
+
+Commands:
+  quickstart  Set up a software factory to try, print a step-by-step guide, and serve it
+  help        Print this message or the help of the given subcommand(s)
+
+Options:
+      --roster <PATH>
+          The roster file: which tokens may connect, and as whom
+
+      --bind <ADDR>
+          Address to listen on
+          
+          [default: 127.0.0.1]
+
+      --port <PORT>
+          Port to listen on
+          
+          [default: 7474]
+
+      --db <PATH>
+          Database file to use. Overrides HIRD_DB and the default location
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+  -V, --version
+          Print version
+"#
+
+pub const SHORT: str = r#"Serve a hird queue over HTTP to harnesses on other machines.
+
+Usage: hird-server [OPTIONS] --roster <PATH>
+       hird-server [OPTIONS] <COMMAND>
+
+Commands:
+  quickstart  Set up a software factory to try, print a step-by-step guide, and serve it
+  help        Print this message or the help of the given subcommand(s)
+
+Options:
+      --roster <PATH>  The roster file: which tokens may connect, and as whom
+      --bind <ADDR>    Address to listen on [default: 127.0.0.1]
+      --port <PORT>    Port to listen on [default: 7474]
+      --db <PATH>      Database file to use. Overrides HIRD_DB and the default location
+  -h, --help           Print help (see more with '--help')
+  -V, --version        Print version
+"#
+
+pub const QUICKSTART_LONG: str = r#"Set up a software factory to try, print a step-by-step guide, and serve it.
+
+Writes everything into one directory: a factory roster with fresh tokens (you as the human, one
+builder-reviewer token per agent harness, and CI), a database, the snippet that connects each
+harness, `ci` and `human` scripts for the moves no agent makes, and GUIDE.md. Without --project the
+project is a playground git repository with a three-task sample release already filed. Run it again
+to come back: the same tokens, the same board.
+
+Usage: hird-server quickstart [OPTIONS]
+
+Options:
+      --dir <DIR>
+          Where the factory lives. Created if missing; reused if already set up
+          
+          [default: hird-factory]
+
+      --harness <NAME>
+          An agent harness to give a token: claude-code, codex, copilot, copilot-cli, gemini,
+          opencode, or any other name. Repeatable. Two or more, so that each can review what the
+          other built
+          
+          [default: claude-code codex]
+
+      --project <PATH>
+          Work on this repository instead of a playground. Nothing is filed for you
+
+      --bind <ADDR>
+          Address to listen on
+          
+          [default: 127.0.0.1]
+
+      --port <PORT>
+          Port to listen on
+          
+          [default: 7474]
+
+      --no-serve
+          Set up and print the guide, but do not start serving
+
+      --tour
+          Before handing over, walk through the sample step by step: task #1 played from ready to
+          merged by the crew, pausing after each gate to say what happened and why. #2 and #3 are
+          left for your own agents
+
+  -h, --help
+          Print help (see a summary with '-h')
+"#
+
+pub const QUICKSTART_SHORT: str = r#"Set up a software factory to try, print a step-by-step guide, and serve it
+
+Usage: hird-server quickstart [OPTIONS]
+
+Options:
+      --dir <DIR>       Where the factory lives. Created if missing; reused if already set up
+                        [default: hird-factory]
+      --harness <NAME>  An agent harness to give a token: claude-code, codex, copilot, copilot-cli,
+                        gemini, opencode, or any other name. Repeatable. Two or more, so that each
+                        can review what the other built [default: claude-code codex]
+      --project <PATH>  Work on this repository instead of a playground. Nothing is filed for you
+      --bind <ADDR>     Address to listen on [default: 127.0.0.1]
+      --port <PORT>     Port to listen on [default: 7474]
+      --no-serve        Set up and print the guide, but do not start serving
+      --tour            Before handing over, walk through the sample step by step: task #1 played
+                        from ready to merged by the crew, pausing after each gate to say what
+                        happened and why. #2 and #3 are left for your own agents
+  -h, --help            Print help (see more with '--help')
+"#

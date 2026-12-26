@@ -74,7 +74,8 @@ pub fn worker_of(c: db.Conn, task_id: str) -> Option<str> needs { db.Sq } fails 
     }
 }
 
-priv fn holders_of(c: db.Conn, task_id: str) -> Vec<str> needs { db.Sq } fails { db.Refused } {
+/// Everyone who ever held a task, oldest first.
+pub fn holders_of(c: db.Conn, task_id: str) -> Vec<str> needs { db.Sq } fails { db.Refused } {
     db.texts(c, r#"SELECT actor FROM task_events
          WHERE task_id = ?1 AND kind IN ('claimed','completed','failed')
          GROUP BY actor ORDER BY MIN(rowid)"#, [db.t(task_id)])?
@@ -93,9 +94,13 @@ pub fn reviews(c: db.Conn, project: Option<str>) -> std.Map<i64, i64> needs { db
 }
 
 /// File the review a finished task asked for, unless one is already under
-/// way or there is nothing anyone could look at.
-pub fn file_review(c: db.Conn, task: model.Task, actor: str, result: str, exhibit: str) -> Option<i64> needs { db.Store } fails { db.Refused } {
-    if !task.review { return .None }
+/// way or there is nothing anyone could look at. A factory forces one for
+/// all work, whatever was seen of it, but never a review of a review.
+pub fn file_review(c: db.Conn, task: model.Task, actor: str, result: str, exhibit: str, forced: bool) -> Option<i64> needs { db.Store } fails { db.Refused } {
+    if !task.review {
+        let is_review = db.number(c, "SELECT COUNT(*) FROM task_recusals WHERE task_id = ?1", [db.t(task.id)])? > 0
+        if !forced || is_review { return .None }
+    }
     let pending = db.number(c, r#"SELECT COUNT(*) FROM task_recusals r JOIN tasks t ON t.id = r.task_id
          WHERE r.from_task_id = ?1 AND t.status NOT IN ('done','failed','cancelled')"#, [db.t(task.id)])?
     if pending > 0 { return .None }
@@ -106,7 +111,7 @@ pub fn file_review(c: db.Conn, task: model.Task, actor: str, result: str, exhibi
         paths.push(seen.path.clone())
     }
     let declared = scopes.patterns(c, task.id)?
-    if observed.is_empty() && declared.is_empty() { return .None }
+    if observed.is_empty() && declared.is_empty() && !forced { return .None }
     let body = review_body(task, result, observed, declared, exhibit)
     let review = tasks.create(c, task.project, "Review: ${task.title}", body, task.priority, actor)?
     labels.set_requirements(c, review.id, labels.requirements(c, task.id)?, actor, text.now())?

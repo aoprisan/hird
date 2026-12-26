@@ -1,0 +1,27 @@
+/// The factory's knobs, read from the `[factory]` table of the roster.
+namespace factory_policy
+
+@derive(Copy, Eq, Show) pub struct Policy {
+    /// A reviewer's harness must differ from every harness that held the work.
+    pub reviewer_harness_differs: bool = true
+    /// Rejected attempts before the work goes to a human; 0 never asks one.
+    pub max_attempts: i64 = 3
+    /// A merge needs the latest CI report to be a pass.
+    pub require_ci_to_merge: bool = true
+    /// A review may be claimed only once CI has passed the work.
+    pub require_ci_before_review: bool = false
+}
+
+pub fn Policy.json(p: Policy) -> str {
+    let o = reply.new()
+    o.bool("reviewer_harness_differs", p.reviewer_harness_differs)
+    o.int("max_attempts", p.max_attempts)
+    o.bool("require_ci_to_merge", p.require_ci_to_merge)
+    o.bool("require_ci_before_review", p.require_ci_before_review)
+    o.done()
+}
+
+test "the defaults are the approved ones" {
+    let p = Policy {}
+    assert p.reviewer_harness_differs && p.max_attempts == 3 && p.require_ci_to_merge && !p.require_ci_before_review
+}
