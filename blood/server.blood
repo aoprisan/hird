@@ -98,7 +98,7 @@ priv fn react(mut s: session.Session, mut w: mcp.Session, mut client: str, event
             s.agent.name_from_client(name)
             let result = handlers.answer(mut s, call) catch {
                 db.Refused { msg } => mcp.Tool.Result.error(msg)
-                std.json.Bad { field, expected, .. } => misread(field, expected)
+                bad => misread(call.arguments_raw, bad)
             }
             let _ = w.reply_tool(call.id, move result)
         }
@@ -106,10 +106,52 @@ priv fn react(mut s: session.Session, mut w: mcp.Session, mut client: str, event
     }
 }
 
-/// The answer to a call whose arguments are not what the tool takes.
-pub fn misread(field: Option<str>, expected: str) -> mcp.Tool.Result {
-    let what = if field is .Some(name) { "`$name`: " } else { "" }
-    mcp.Tool.Result.error("failed to deserialize parameters: ${what}expected $expected")
+/// The answer to a call whose arguments are not what the tool takes, in the
+/// words the Rust server's parser has for it.
+pub fn misread(args: str, bad: std.json.Bad) -> mcp.Tool.Result {
+    if bad.found is .Missing { return mcp.Tool.Result.error("failed to deserialize parameters: missing field `${bad.field ?? ""}`") }
+    let wanted = match bad.expected {
+        "str" => "a string"
+        "bool" => "a boolean"
+        "a list" => "a sequence"
+        "u64" => "usize"
+        _ => bad.expected.clone()
+    }
+    let found = found_at(args, bad.at)
+    let wrong = if wanted == "usize" && found.starts_with("integer") { "value" } else { "type" }
+    mcp.Tool.Result.error("failed to deserialize parameters: invalid $wrong: $found, expected $wanted")
+}
+
+/// What the value at `at` in a JSON text is. A number or a word may be
+/// pointed at from behind.
+priv fn found_at(args: str, at: u64) -> str {
+    let raw = std.bytes.of_str(args)
+    if at < raw.len() {
+        let value = std.json.Cursor.new(raw[at..])
+        if raw[at] == '"' { return "string ${text.quoted(value.as_str() ?? "")}" }
+        if raw[at] == '[' { return "sequence" }
+        if raw[at] == '{' { return "map" }
+    }
+    let from = at
+    let end = at
+    while from > 0 && is_scalar(raw[from - 1]) { from -= 1 }
+    while end < raw.len() && is_scalar(raw[end]) { end += 1 }
+    match args[from..end] {
+        "null" => "null"
+        "true" => "boolean `true`"
+        "false" => "boolean `false`"
+        number if number.contains(".") || number.contains("e") || number.contains("E") => "floating point `$number`"
+        number => "integer `$number`"
+    }
+}
+
+priv fn is_scalar(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b == 'E' || b == '.' || b == '+' || b == '-' }
+
+test "arguments of the wrong type are named as Rust names them" {
+    assert found_at(r#"{"seq":1.5}"#, 10) == "floating point `1.5`"
+    assert found_at(r#"{"seq":true}"#, 7) == "boolean `true`"
+    assert found_at(r#"{"seq":"a"}"#, 7) == "string \"a\""
+    assert found_at(r#"{"seq":-3}"#, 9) == "integer `-3`"
 }
 
 pub fn run(db_path: str, said: options.McpArgs) needs { session.Live, std.sys.Stdio } fails { db.Refused } {

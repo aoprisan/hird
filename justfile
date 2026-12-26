@@ -43,6 +43,13 @@ test-blood: build
     cd blood && blood check --all-errors && blood test && blood build
     HIRD_BIN="$PWD/blood/hird" cargo test --tests
 
+# Build the Blood `hird-server` and hold it against the Rust one: the same
+# checks on both, then the same requests, options and directories to each.
+test-blood-server: build
+    cargo build -p hird-server
+    cd blood && blood build central.main -o hird-server
+    python3 blood/tests/central_test.py blood/hird-server --hird target/debug/hird --against target/debug/hird-server
+
 # Just the fast in-process tests, without spawning the binary.
 test-unit:
     cargo test --lib

@@ -138,7 +138,7 @@ priv fn playground(path: str) -> str needs { std.sys.Fs, std.sys.Process } fails
     make_dir(path)?
     if !there("$path/README.md") {
         let words = "# playground\n\nA project for trying the hird factory. The agents build here.\n"
-        std.sys.Fs.write("$path/README.md", std.bytes.of_str(words)) catch { std.sys.IoError { kind, .. } => { fail no_file(kind) } }
+        publish("$path/README.md", words) catch { std.sys.IoError { kind, .. } => { fail no_file(kind) } }
     }
     if !there("$path/.git") && git(path, ["init", "--quiet"]) is .Some(_) {
         let _ = git(path, ["add", "README.md"])
@@ -231,14 +231,21 @@ priv fn guide(dir: str, url: str, crew: Crew, is_playground: bool, notes: Vec<st
 
 /// Write a file only its owner may read: it holds tokens.
 priv fn write(path: str, words: str, mode: u32) needs { std.sys.Fs } fails { db.Refused } {
+    // A mode is given to a file as it is made, so one that others may read
+    // is made again.
     try {
-        // A mode is given to a file as it is made, so one that is not
-        // private yet is made again.
         if std.sys.Fs.exists(path)? && (std.sys.Fs.stat(path)?.mode.to_u32() & 0o777) != mode { std.sys.Fs.remove(path)? }
-        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, mode)?
-        defer { let _ = try std.sys.Fs.close(move fd) }
-        std.sys.Fs.write_all(fd, std.bytes.of_str(words))?
+        put(path, words, mode)?
     } catch { std.sys.IoError { kind, .. } => { fail no_file(kind) } }
+}
+
+/// Write a file like any other in a project.
+pub fn publish(path: str, words: str) needs { std.sys.Fs } fails { std.sys.IoError } { put(path, words, 0o666)? }
+
+priv fn put(path: str, words: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, mode)?
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    std.sys.Fs.write_all(fd, std.bytes.of_str(words))?
 }
 
 priv fn make_dir(path: str) needs { std.sys.Fs } fails { db.Refused } {

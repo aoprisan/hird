@@ -16,7 +16,7 @@ pub struct Tour {
     pub playground: str
 }
 
-priv enum Expect { Done, Refused }
+@derive(Copy) priv enum Expect { Done, Refused }
 
 /// What a tool said, and whether it was a refusal.
 priv struct Said { text: str, is_refusal: bool }
@@ -60,7 +60,7 @@ pub fn Tour.can_start(t: Tour, at: std.sync.Shared<std.sync.Mutex<fleet.Fleet>>)
     let said = t.call(at, t.crew.human, "factory_board", "{}")?
     if said.is_refusal { return false }
     let is_first = false
-    for card in cards(said.text) {
+    for card in cards(said.text)? {
         if card.seq == 1 { is_first = card.stage == "ready" && card.attempts == 0 }
     }
     is_first && !(std.sys.Fs.exists("${t.playground}/fizzbuzz.py") ?? false)
@@ -100,7 +100,7 @@ pub fn Tour.play(t: Tour, at: std.sync.Shared<std.sync.Mutex<fleet.Fleet>>, is_p
     pause(is_paused)?
 
     step(5, "Work that comes back carries its reason", "$builder claims #1 again and is handed every earlier attempt: who rejected it and what they said. It fixes the order of the checks, commits, and completes. The factory files a new review.")
-    for attempt in attempts_of(t.act(at, builder, building, "task_claim", r#"{"seq":1}"#, .Done)?) { said(attempt) }
+    for attempt in attempts_of(t.act(at, builder, building, "task_claim", r#"{"seq":1}"#, .Done)?)? { said(attempt) }
     let sha = t.commit("fizzbuzz.py", FIXED, builder, "fizzbuzz: check 15 first")
     let again = filed(t.act(at, builder, building, "task_complete", completing(1, "Multiples of 15 are checked first${as_commit(sha)}."), .Done)?)
     said("#1 is built again; review #$again is filed")
@@ -189,7 +189,7 @@ priv fn Tour.board(t: Tour, at: std.sync.Shared<std.sync.Mutex<fleet.Fleet>>) ne
     let board = t.call(at, t.crew.human, "factory_board", "{}")?
     if board.is_refusal { fail db.Refused { msg: "factory_board: ${board.text}" } }
     let out = "\n"
-    for card in cards(board.text) {
+    for card in cards(board.text)? {
         out.push("  board  #${card.seq}  ${text.pad(card.stage, 10)}  ${card.title}")
         if card.attempts > 0 { out.push("  · attempts ${card.attempts}") }
         if !card.waits.is_empty() { out.push("  · waits on ${std.text.join(["#$seq" for seq in card.waits], ", ")}") }
@@ -201,7 +201,7 @@ priv fn Tour.board(t: Tour, at: std.sync.Shared<std.sync.Mutex<fleet.Fleet>>) ne
 /// A task as the board shows it.
 priv struct Card { seq: i64, stage: str, title: str, attempts: i64, waits: Vec<i64> = [] }
 
-priv fn cards(board: str) -> Vec<Card> {
+priv fn cards(board: str) -> Vec<Card> fails { db.Refused } {
     let out: Vec<Card> = []
     try {
         let rows = std.json.Cursor.new(std.bytes.of_str(board)).field("tasks")?
@@ -213,7 +213,7 @@ priv fn cards(board: str) -> Vec<Card> {
             }
             out.push(card)
         }
-    } catch { std.json.Bad { .. } => () }
+    } catch { std.json.Bad { .. } => { fail db.Refused { msg: "factory_board: not a board: $board" } } }
     out
 }
 
@@ -233,7 +233,7 @@ priv fn filed(answer: str) -> i64 {
     std.json.Cursor.new(std.bytes.of_str(answer)).i64_or("review_filed", 0) ?? 0
 }
 
-priv fn attempts_of(answer: str) -> Vec<str> {
+priv fn attempts_of(answer: str) -> Vec<str> fails { db.Refused } {
     let out: Vec<str> = []
     try {
         if std.json.Cursor.new(std.bytes.of_str(answer)).opt_field("attempts")? is .Some(found) {
@@ -242,7 +242,7 @@ priv fn attempts_of(answer: str) -> Vec<str> {
                 out.push("handed attempt ${row.i64_or("n", 0)?} by ${row.str_or("source", "?")?}: ${row.str_or("output", "")?}")
             }
         }
-    } catch { std.json.Bad { .. } => () }
+    } catch { std.json.Bad { .. } => { fail db.Refused { msg: "task_claim: not a claim: $answer" } } }
     out
 }
 
@@ -254,7 +254,7 @@ priv fn as_commit(sha: Option<str>) -> str { if sha is .Some(s) { " as $s" } els
 /// Write a file into the playground and commit it as `who`: the commit's
 /// short SHA, if git is there to make one.
 priv fn Tour.commit(t: Tour, name: str, words: str, who: str, message: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
-    if (try std.sys.Fs.write("${t.playground}/$name", std.bytes.of_str(words))) is .Err(_) { return .None }
+    if (try quickstart.publish("${t.playground}/$name", words)) is .Err(_) { return .None }
     if quickstart.git(t.playground, ["add", name.clone()]) is .None { return .None }
     let made = quickstart.git(t.playground, ["-c", "user.name=$who (hird tour)", "-c", "user.email=$who@hird.invalid", "commit", "--quiet", "-m", message.clone()])
     if made is .None { return .None }
@@ -339,7 +339,7 @@ test "the tour takes the first task through every gate, once" {
         let shown = std.sys.Stdio.Capture.stdout_text()?
         for n in 1..=8 { assert shown.contains("Step $n of 8") }
         assert shown.contains("refused:") && shown.contains("handed attempt 1 by CI")
-        assert [card.stage.clone() for card in cards(t.call(crew, t.crew.human, "factory_board", "{}")?.text)] == ["merged", "ready", "ready"]
+        assert [card.stage.clone() for card in cards(t.call(crew, t.crew.human, "factory_board", "{}")?.text)?] == ["merged", "ready", "ready"]
         assert std.sys.Fs.read_text("${t.playground}/fizzbuzz.py")? == FIXED
         assert !t.can_start(crew)?
     } }

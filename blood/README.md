@@ -69,8 +69,9 @@ What the commands do, print and store is the same, and so are exit codes.
 These are not:
 
 - **Words for mistakes.** A mistyped option or number is refused in Blood's
-  words, not clap's, and mostly without suggesting the option it resembles. So
-  are tool arguments of the wrong type, and a request body that is not JSON.
+  words, not clap's, and mostly without suggesting the option it resembles, and
+  so is a request body that is not JSON. When several arguments of a tool are
+  wrong, the one named first may differ.
 - **Broken TOML.** When a Codex config or a roster has two mistakes, each may
   name a different one. A line break right beside the `=` inside an inline
   table is refused here. Either way the file is left alone.
@@ -82,6 +83,8 @@ These are not:
 - **`hird-server`** takes at most 8 KiB and 32 lines of request headers, and on
   Ctrl-C gives open connections five seconds to finish. The Rust server waits
   for as long as they stay open.
+- **`hird-server` is one thread** and answers one request at a time. How it does
+  under load has not been measured.
 
 ## Adding a migration
 

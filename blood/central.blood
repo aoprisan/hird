@@ -18,6 +18,7 @@ priv layer Front(crew: std.sync.Shared<std.sync.Mutex<fleet.Fleet>>, open: std.s
         let ask = asked(req)
         ask.too_long = true
         let said = std.sync.Shared.with_mutex(crew) { mut f => f.answer(ask) }
+        // The package names a type for every body it writes itself.
         let out = http.Response.text(said.status, said.body.clone())
         for (name, value) in said.headers {
             out = if name == "content-type" { out.with_content_type(value) } else { out.with_added_header(name, value) }
@@ -58,7 +59,7 @@ priv fn asked(req: http.Request) -> streamable.Ask {
     let headers: Vec<(str, str)> = []
     for line in lossy(raw[span.off.to_u64()..(span.off + span.len).to_u64()]).split("\r\n") {
         let name = text.before(line, ":").clone()
-        if name.len() < line.len() { headers.push((std.text.ascii_lower_str(name.clone()), line[name.len() + 1..].trim().clone())) }
+        if name.len() < line.len() { headers.push((std.text.ascii_lower_str(name), line[name.len() + 1..].trim().clone())) }
     }
     streamable.Ask {
         method: http.method_name(req.method()).clone(), path: lossy(req.path()), query: lossy(req.query())
@@ -226,10 +227,12 @@ priv fn listen(p: Plan) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, std.sys.S
     listener
 }
 
+const NO_SUCH_HOST: str = "failed to lookup address information: Name or service not known"
+
 /// The first of the host's addresses that can be listened on.
 priv fn bound(host: str, port: u16) -> (std.os.Fd, std.sys.SocketAddr) needs { std.sys.Net, std.sys.Dns } fails { db.Refused } {
-    let last = "failed to lookup address information: Name or service not known"
-    for at in addresses(host, port) {
+    let last = NO_SUCH_HOST.clone()
+    for at in addresses(host, port)? {
         let got = try std.sys.Net.listen(at, std.sys.ListenOptions { backlog: 1024 })
         match move got {
             .Ok(listener) => { return (move listener, at) }
@@ -239,8 +242,8 @@ priv fn bound(host: str, port: u16) -> (std.os.Fd, std.sys.SocketAddr) needs { s
     fail db.Refused { msg: last }
 }
 
-priv fn addresses(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } {
+priv fn addresses(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { db.Refused } {
     if (try std.sys.SocketAddr.parse_ip(host, port)) is .Ok(at) { return [at] }
-    let found = std.sys.Dns.resolve(host) catch { _ => { return [] } }
+    let found = std.sys.Dns.resolve(host) catch { _ => { fail db.Refused { msg: NO_SUCH_HOST.clone() } } }
     std.sys.SocketAddr.from_dns(found, port) ?? []
 }

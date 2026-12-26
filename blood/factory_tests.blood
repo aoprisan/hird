@@ -80,6 +80,11 @@ priv fn lands(from: factory_stages.Stage, action: Action, role: factory_roles.Ro
 /// What the tests reach the queue through.
 bundle Bench = { db.Sq, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemProcess }
 
+/// The work's review still waiting to be finished, if there is one.
+priv fn review_of(c: db.Conn, seq: i64) -> Option<i64> needs { db.Sq } fails { db.Refused } {
+    factory_stages.unfinished_review(c, tasks.get(c, seq)?.id)?
+}
+
 priv fn world(policy: factory_policy.Policy) -> World needs { Bench } fails { db.Refused } { World { c: db.connect(":memory:")?, policy } }
 
 priv fn on(path: str) -> World needs { Bench } fails { db.Refused } { World { c: db.connect(path)?, policy: factory_policy.Policy {} } }
