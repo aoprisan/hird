@@ -5,7 +5,8 @@
 
 Copies SQLite's source out of the libsqlite3-sys crate the Rust build already
 uses, so both run the same SQLite; schema.blood from the migrations in
-src/db.rs; and catalog.blood from the tool descriptions the given Rust binary
+src/db.rs; page.blood from src/web/index.html, the page `hird web` serves; and
+catalog.blood from the tool descriptions the given Rust binary
 serves. Without a binary the catalog is left alone.
 """
 import json
@@ -54,6 +55,29 @@ def write_schema():
     print(f"schema.blood: {len(steps)} migrations")
 
 
+def write_page():
+    html = (HERE.parent / "src/web/index.html").read_text()
+    fence = "#"
+    while '"' + fence in html:
+        fence += "#"
+    out = [
+        "/// The page `hird web` serves. Copied from `src/web/index.html` by sync.py; do",
+        "/// not edit it by hand.",
+        "namespace page",
+        "",
+        f'pub const HTML: str = r{fence}"{html}"{fence}',
+        "",
+        'test "the page is the one in src/web" {',
+        "    provide { std.sys.SystemFs } {",
+        '        assert std.sys.Fs.read_text("../src/web/index.html")? == HTML',
+        "    }",
+        "}",
+        "",
+    ]
+    (HERE / "page.blood").write_text("\n".join(out))
+    print("page.blood: written")
+
+
 def tools(binary):
     with tempfile.TemporaryDirectory() as scratch:
         env = dict(os.environ, HIRD_DB=f"{scratch}/hird.db", XDG_CONFIG_HOME=scratch, HIRD_PROJECT=scratch)
@@ -96,5 +120,6 @@ def write_catalog(binary):
 
 vendor_sqlite()
 write_schema()
+write_page()
 if len(sys.argv) > 1:
     write_catalog(os.path.abspath(sys.argv[1]))

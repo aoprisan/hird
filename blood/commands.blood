@@ -4,9 +4,15 @@ namespace commands
 pub fn run(command: options.Command, db_path: str) needs { hird.World } fails { db.Refused } {
     let s = session.open(db_path, options.McpArgs {})?
     s.sweep_announcing()
+    within(s, command)?
+}
+
+/// Run a command in a session that is already open.
+pub fn within(s: session.Session, command: options.Command) needs { hird.World } fails { db.Refused } {
     match command {
         .Graph(args) => graph.command(s, args)?
         .Events(args) => events.command(s, args)?
+        .Ls(args) if args.at is .Some(_) => events.replay(s, args.at ?? "", args.all_projects)?
         _ => { fail db.Refused { msg: "not yet" } }
     }
 }

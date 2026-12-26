@@ -18,11 +18,11 @@ any `hird` command, such as `hird ls`, to create or migrate it.
 cd blood && blood build  # writes ./server
 ```
 
-Two things here are copies, both made by `sync.py` and committed: the SQLite
-source in `vendor/`, from the `libsqlite3-sys` crate, so both servers run the
-same version, and `catalog.blood`, from the tool descriptions the Rust server
-serves. After upgrading that crate, or changing a tool's description or
-arguments, copy them again:
+Some things here are copies, made by `sync.py` and committed: the SQLite source
+in `vendor/`, from the `libsqlite3-sys` crate, so both run the same version;
+`schema.blood`, from the migrations in `src/db.rs`; `page.blood`, from the page
+in `src/web/index.html`; and `catalog.blood`, from the tool descriptions the
+Rust server serves. After changing any of them, copy them again:
 
 ```sh
 cargo build

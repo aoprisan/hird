@@ -112,6 +112,32 @@ pub fn before(s: str, sep: str) -> str {
     s[0..at]
 }
 
+/// `s` with spaces after it up to `width` characters.
+pub fn pad(s: str, width: u64) -> str {
+    let have = s.char_count()
+    if have >= width { s.clone() } else { "$s${" ".repeat(width - have)}" }
+}
+
+/// "1 task", "2 tasks", "3 dependencies".
+pub fn count(n: u64, noun: str) -> str {
+    if n == 1 { return "1 $noun" }
+    match (try noun.strip_suffix("y")).ok() {
+        .Some(stem) => "$n ${stem}ies"
+        .None => "$n ${noun}s"
+    }
+}
+
+/// How long before `now` a stored instant was: "2h ago", "just now".
+pub fn age_phrase(at: str, now: std.time.Timestamp) -> str {
+    let .Some(then) = (try std.time.parse_rfc3339(at)).ok() else { return "at an unknown time" }
+    let secs = (now.ns - then.ns) / 1_000_000_000
+    if secs < 1 { "just now" }
+    else if secs < 60 { "${secs}s ago" }
+    else if secs < 3600 { "${secs / 60}m ago" }
+    else if secs < 86_400 { "${secs / 3600}h ago" }
+    else { "${secs / 86_400}d ago" }
+}
+
 test "stamps always carry milliseconds" {
     assert stamp(std.time.Timestamp { ns: 0 }) == "1970-01-01T00:00:00.000Z"
     assert stamp(std.time.Timestamp { ns: 1_700_000_000_045_999_999 }) == "2023-11-14T22:13:20.045Z"
@@ -138,4 +164,18 @@ test "lists read as prose" {
     assert join_and(["a", "b", "c"]) == "a, b and c"
     assert quoted("a\"b\n") == "\"a\\\"b\\n\""
     assert sorted_unique(["b", "a", "b"]) == ["a", "b"]
+}
+
+test "ages use the largest sensible unit" {
+    let now = std.time.Timestamp { ns: 1_800_000_000_000_000_000 }
+    let ages: Vec<(i64, str)> = [(0, "just now"), (-90, "just now"), (45, "45s ago"), (90, "1m ago"), (7200, "2h ago"), (172_800, "2d ago")]
+    for (secs, said) in ages {
+        assert age_phrase(stamp(std.time.Timestamp { ns: now.ns - secs * 1_000_000_000 }), now) == said
+    }
+    assert age_phrase("nonsense", now) == "at an unknown time"
+}
+
+test "columns and counts" {
+    assert pad("é", 3) == "é  " && pad("abcd", 3) == "abcd"
+    assert count(1, "event") == "1 event" && count(0, "task") == "0 tasks" && count(2, "dependency") == "2 dependencies"
 }

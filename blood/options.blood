@@ -120,7 +120,7 @@ namespace options
     @cli.Command(help: "One JSON object per line instead of columns, for piping into tools")
     pub json: bool
     @cli.Command(long: "kind", value_name: "KIND", delimiter: ",", help: "Only these kinds, comma-separated — e.g. claimed,completed,witnessed")
-    pub kinds: Vec<str>
+    pub kinds: Vec<events.Kind>
     @cli.Command(value_name: "SEQ", help: "Only events on this task")
     pub task: Option<i64>
     @cli.Command(value_name: "NAME", help: "Only events recorded by this actor, exactly as the board names it — e.g. codex:9f2c, or cli")
