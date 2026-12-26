@@ -450,10 +450,23 @@ priv fn wanted(usage: str, name: str) -> Option<str> {
     .Some("error: the following required arguments were not provided:\n  $name\n\nUsage: hird $usage\n\nFor more information, try '--help'.")
 }
 
-/// The refusal for a list a command cannot do without: `std.cli` lets an
-/// empty one through.
-pub fn missing(command: Command) -> Option<str> {
-    match command {
+/// The refusal for an option that names a file or a folder with nothing.
+priv fn unnamed(given: Option<str>, option: str) -> Option<str> {
+    if (given ?? ".").is_empty() { .Some("error: a value is required for '$option' but none was supplied\n\nFor more information, try '--help'.") } else { .None }
+}
+
+/// The refusal for what `std.cli` lets through and a command cannot work
+/// with: an empty list where there must be something, and an empty path.
+pub fn missing(said: Hird) -> Option<str> {
+    if unnamed(said.db, "--db <PATH>") is .Some(refusal) { return .Some(refusal) }
+    match said.command {
+        .Add(a) => if unnamed(a.project, "--project <PATH>") is .Some(refusal) { .Some(refusal) } else { unnamed(a.body_file, "--body-file <PATH>") }
+        .Recess { project, .. } => unnamed(project, "--project <PATH>")
+        .Resume { project } => unnamed(project, "--project <PATH>")
+        .Salvage { out, .. } => unnamed(out, "--out <FILE>")
+        .Plan(.Apply { file, project, .. }) | .Plan(.Lint { file, project }) =>
+            if file.is_empty() { unnamed(.Some(""), "<FILE>") } else { unnamed(project, "--project <PATH>") }
+        .Plan(.Export { project, .. }) => unnamed(project, "--project <PATH>")
         .Group(.Put { seqs, .. }) => if seqs.is_empty() { wanted("group put <PATH> <SEQS>...", "<SEQS>...") } else { .None }
         .Group(.Take { seqs }) => if seqs.is_empty() { wanted("group take <SEQS>...", "<SEQS>...") } else { .None }
         .Dep(.Add { needs: on, .. }) => if on.is_empty() { wanted("dep add --needs <SEQ> <SEQ>", "--needs <SEQ>") } else { .None }

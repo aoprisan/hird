@@ -21,6 +21,7 @@ priv fn run(said: options.Hird) needs { std.sys.Host, db.Sq, tui.Place } fails {
         .Web(args) => web.run(db_path, args)?
         .Register(args) => register.run(args, said.db)?
         .DbPath => say("$db_path\n")
+        .Nothing => { let _ = cli.parse<options.Hird>(["--help"]) catch { cli.Usage { message, .. } => { return say(message) } } }
         _ => commands.run(said.command, db_path)?
     }
 }
@@ -38,7 +39,7 @@ pub fn main() -> u8 {
         if args.is_empty() { args.push("--help") }
         try {
             let said = cli.parse<options.Hird>(args)?
-            if options.missing(said.command) is .Some(refusal) {
+            if options.missing(said) is .Some(refusal) {
                 std.sys.Stdio.eprintln(refusal)
                 return 2
             }

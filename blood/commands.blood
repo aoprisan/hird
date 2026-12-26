@@ -5,7 +5,6 @@ pub fn run(command: options.Command, db_path: str) needs { hird.World } fails { 
     let s = session.open(db_path, options.McpArgs {})?
     s.sweep_announcing()
     let c = s.c
-    let c = s.c
     match command {
         .Add(args) => add(s, args)?
         .Ls(args) => board.ls(s, args)?

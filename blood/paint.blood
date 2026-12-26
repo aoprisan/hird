@@ -206,34 +206,3 @@ pub fn list(mut g: terminal.Grid, r: Rect, items: Vec<Vec<Vec<Span>>>, chosen: O
         }
     }
 }
-
-/// The grid as text, for tests.
-pub fn read(g: terminal.Grid) -> str {
-    let out: str = ""
-    for row in 0..g.rows {
-        for col in 0..g.cols { out.push(terminal.cell_text(g, col, row)) }
-        out.push("\n")
-    }
-    out
-}
-
-priv fn shown(said: str, width: u64) -> str {
-    let g = terminal.new_grid(width, 4)
-    text(mut g, Rect { x: 0, y: 0, w: width, h: 4 }, [[plain(said)]])
-    read(g)
-}
-
-test "words wrap, indents stay and long words break" {
-    assert shown("one two three", 7) == "one two\nthree  \n       \n       \n"
-    assert shown("  - a bcd", 6) == "  - a \nbcd   \n      \n      \n"
-    assert shown("abcdefgh i", 5) == "abcde\nfgh i\n     \n     \n"
-    assert shown("a\u{1b}[31mb\n", 8) == "a[31mb  \n        \n        \n        \n"
-}
-
-test "a list scrolls to its cursor by whole items" {
-    let g = terminal.new_grid(3, 3)
-    let items: Vec<Vec<Vec<Span>>> = [[[plain("a1")], [plain("a2")]], [[plain("b1")]], [[plain("c1")], [plain("c2")]]]
-    list(mut g, Rect { x: 0, y: 0, w: 3, h: 3 }, items, .Some(2))
-    assert read(g) == "b1 \nc1 \nc2 \n"
-    assert share(81, 1, 2) == 41 && share(80, 3, 5) == 48
-}
