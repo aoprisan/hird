@@ -84,7 +84,8 @@ It differs from the Rust server in these ways:
   for the client's next try. The Rust server exits.
 - It speaks MCP 2025-06-18, 2025-11-25 and 2026-07-28. The Rust server also
   speaks the older revisions.
-- Arguments of the wrong type are refused in different words.
+- When several arguments are wrong, the one named first may differ, and a
+  whole number too large for 64 bits is named as it was written.
 
 ## Adding a migration
 

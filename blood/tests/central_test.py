@@ -98,7 +98,8 @@ class Server:
         reply = wire.send(self.port, "POST", "/mcp", heads, body, wait=60.0)
         assert "mcp-session-id" not in reply.headers
         message = reply.messages()[-1]
-        assert "result" in message, message
+        if "result" not in message:
+            return False, message["error"]["message"]
         text = message["result"]["content"][0]["text"]
         if message["result"].get("isError"):
             return False, text
@@ -567,6 +568,122 @@ def pair_the_wire(mine, theirs, hird):
             faults.append(str(e))
     assert not faults, "\n".join(faults)
     print(f"      {len(said[0])} requests")
+
+
+# Calls no tool can read, and one argument each that is why.
+ODD = [
+    ("task_get", args) for args in ({}, {"zeq": 1}, *({"seq": v} for v in ("x", 'a "q"\né', None, 1.5, -0.25, 1e3, True, [1], {})))
+] + [
+    ("task_list", {"all_projects": "yes"}), ("task_list", {"all_projects": 1}), ("task_list", {"status": 3}),
+    ("task_scope", {"seq": 1, "paths": "a"}), ("task_scope", {"seq": 1, "paths": [1]}), ("task_scope", {"seq": 1}),
+    ("task_split", {"seq": 1}), ("task_split", {"seq": 1, "subtasks": "x"}), ("task_split", {"seq": 1, "subtasks": [{"body": "x"}]}),
+    ("task_split", {"seq": 1, "subtasks": [{"title": 3}]}), ("task_complete", {"seq": 1, "result": "x", "verdict": 3}),
+    ("mem_store", {}), ("mem_store", {"content": 5}), ("mem_search", {"query": ["a"]}), ("mem_search", {"query": "x", "limit": "5"}),
+    ("mem_search", {"query": "x", "limit": -1}), ("mem_search", {"query": "x", "limit": 2.0}),
+    ("factory_gate", {"seq": 1, "outcome": None}), ("factory_merge", {"seq": 1}), ("factory_decide", {}), ("factory_board", {"stage": 3}),
+]
+
+
+def pair_arguments_nobody_can_read(mine, theirs, hird):
+    said = []
+    for binary in (mine, theirs):
+        with Server(binary, hird) as s:
+            s.add("a")
+            said.append([f"{tool} {json.dumps(args)}: {s.refused(BUILDER, tool, **args)}" for tool, args in ODD])
+    alike("odd arguments", *said)
+
+
+def play(s):
+    """A factory put through its moves, the refused ones included: what every
+    call answered, then the floor and each task as they ended."""
+    out = []
+
+    def go(token, tool, session=None, **args):
+        went, said = s.call(token, tool, session, **args)
+        # Events of one millisecond are listed in any order: their ids decide.
+        if went and "events" in said:
+            said["events"].sort(key=lambda e: (e["kind"], e["detail"]))
+        out.append(wire.steady(f"{tool} {json.dumps(args)}\n{'' if went else 'refused: '}{json.dumps(said)}"))
+        return said
+
+    one, two = s.add("lexer", "--body", "the brief", "--path", "src/lex.rs"), s.add("parser", "--priority", "2")
+    three = s.add("checker", "--needs", f"{one},{two}")
+    theirs = s.add("not ours", project="/srv/other")
+    for args in ({}, {"stage": "ready"}, {"stage": "merged"}, {"stage": "nowhere"}, {"stage": ""}, {"stage": 3}):
+        go(HUMAN, "factory_board", **args)
+    for seq in (one, 999, theirs, 0, -1, "x", None):
+        go(CI, "factory_gate", seq=seq, outcome="pass")
+        go(CI, "factory_merge", seq=seq, evidence="abc")
+        go(HUMAN, "factory_decide", seq=seq, action="approve", text="fine")
+    go(CI, "factory_gate")
+    go(CI, "factory_merge", seq=one)
+    go(HUMAN, "factory_decide", seq=one)
+    for seq in (one, two, three):
+        go(REVIEWER, "task_claim", seq=seq)
+    for token in (BUILDER, REVIEWER, GUEST, STRANGER, CI):
+        go(token, "factory_decide", seq=one, action="cancel", text="no")
+        go(token, "factory_merge", seq=one, evidence="abc")
+        go(token, "task_next")
+    held = next(seq for seq in (one, two) if s.stages()[seq] == "claimed")
+    free = one + two - held
+    go(HUMAN, "factory_decide", seq=held, action="approve", text="too soon")
+    go(CI, "factory_gate", seq=held, outcome="pass")
+    for outcome in ("maybe", "", "fail"):
+        go(CI, "factory_gate", seq=held, outcome=outcome)
+    # Three rejections, by CI, by a reviewer and by the human, and an answer.
+    review = go(BUILDER, "task_complete", seq=held, result="done")["review_filed"]
+    go(BUILDER, "task_claim", seq=review)
+    go(CI, "factory_gate", seq=held, outcome="fail")
+    go(CI, "factory_gate", seq=held, outcome="fail", output="it broke", evidence="run 1")
+    go(BUILDER, "task_claim", seq=held)
+    review = go(BUILDER, "task_complete", seq=held, result="again")["review_filed"]
+    go(REVIEWER, "task_claim", seq=review)
+    go(REVIEWER, "task_complete", seq=review, result="no verdict")
+    go(REVIEWER, "task_complete", seq=review, result="wrong", verdict="refuted")
+    go(BUILDER, "task_claim", seq=held)
+    go(BUILDER, "task_complete", seq=held, result="third")
+    go(HUMAN, "factory_decide", seq=held, action="reject", text="")
+    go(HUMAN, "factory_decide", seq=held, action="reject", text="still wrong")
+    go(BUILDER, "task_claim", seq=held)
+    for action, text in (("answer", ""), ("shrug", "x"), ("answer", "do it so")):
+        go(HUMAN, "factory_decide", seq=held, action=action, text=text)
+    go(BUILDER, "task_claim", seq=held)
+    go(BUILDER, "task_release", seq=held, reason="lunch")
+    go(BUILDER, "task_claim", seq=held)
+    go(BUILDER, "task_fail", seq=held, reason="cannot")
+    go(HUMAN, "factory_decide", seq=held, action="reopen", text="try")
+    go(BUILDER, "task_claim", seq=free)
+    go(BUILDER, "task_complete", seq=free, result="done")
+    go(HUMAN, "factory_decide", seq=free, action="approve", text="fine")
+    go(CI, "factory_merge", seq=free, evidence="")
+    go(CI, "factory_merge", seq=free, evidence="abc")
+    go(HUMAN, "factory_merge", seq=free, evidence="abc")
+    go(CI, "factory_gate", seq=free, outcome="pass")
+    go(CI, "factory_merge", seq=free, evidence="abc")
+    go(CI, "factory_merge", seq=free, evidence="abc")
+    go(BUILDER, "task_claim", seq=three)
+    go(HUMAN, "factory_decide", seq=free, action="reopen", text="it was not")
+    go(HUMAN, "factory_decide", seq=three, action="cancel", text="")
+    go(HUMAN, "factory_decide", seq=three, action="cancel", text="dropped")
+    for token in (BUILDER, HUMAN):
+        go(token, "task_split", seq=held, subtasks=[{"title": "a part"}, {"title": "another", "needs": ["#1"]}])
+        go(token, "task_split", seq=held, subtasks=[{"title": "more"}, {"title": "yet more", "body": "b"}])
+        go(token, "task_get", seq=held)
+    go(GUEST, "task_list", all_projects=True)
+    go(HUMAN, "factory_board")
+    for token in (BUILDER, STRANGER):
+        out.append(wire.shown(s.get("/watch/api/floor", token)))
+        out += [wire.shown(s.get(f"/watch/api/task/{seq}", token)) for seq in range(1, 16)]
+    return out
+
+
+def pair_the_factory(mine, theirs, hird):
+    said = []
+    for binary in (mine, theirs):
+        with Server(binary, hird) as s:
+            said.append([line for answer in play(s) for line in meaning(answer)])
+    alike("the factory", *said)
+    print(f"      {len(said[0])} lines of answers")
 
 
 ASKED = [

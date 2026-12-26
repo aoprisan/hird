@@ -246,7 +246,7 @@ priv fn Held.act(mut h: Held, event: mcp.Event) needs { session.Live } {
             h.agent.agent.name_from_client(name)
             let result = run(mut h.agent, call) catch {
                 db.Refused { msg } => mcp.Tool.Result.error(msg)
-                std.json.Bad { field, expected, .. } => server.misread(field, expected)
+                bad => server.misread(call.arguments_raw, bad)
             }
             let _ = h.wire.reply_tool(call.id, move result)
         }
