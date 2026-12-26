@@ -50,3 +50,20 @@ pub fn ask(c: db.Conn, task_id: str, actor: str, said: str, now: str) -> model.Q
     audit.event(c, task_id, now, actor, "asked", words)?
     model.Question { id, n, asked_by: actor.clone(), question: words, asked_at: now.clone(), answer: .None, answered_by: .None, answered_at: .None }
 }
+
+/// The human's answer to the open question, which lets the task go again.
+pub fn answer(c: db.Conn, seq: i64, actor: str, said: str) -> model.Question needs { db.Store } fails { db.Refused } {
+    let words = said.trim()
+    if words.is_empty() { fail db.Refused { msg: "answer must not be empty; say what the next agent should proceed with" } }
+    let now = text.now()
+    db.tx(c) {
+        let task = tasks.get(c, seq)?
+        if task.status != "open" { fail db.Refused { msg: "cannot answer task $seq: it is ${task.status}, not open" } }
+        let .Some(open) = unanswered(c, task.id)? else { fail db.Refused { msg: "task $seq is not awaiting an answer" } }
+        let _ = db.exec(c, "UPDATE task_questions SET answer = ?1, answered_by = ?2, answered_at = ?3 WHERE id = ?4 AND answer IS NULL",
+            [db.t(words), db.t(actor), db.t(now), db.t(open.id)])?
+        let _ = db.exec(c, "UPDATE tasks SET updated_at = ?1 WHERE id = ?2", [db.t(now), db.t(task.id)])?
+        audit.event(c, task.id, now, actor, "answered", words)?
+        model.Question { answer: .Some(words.clone()), answered_by: .Some(actor.clone()), answered_at: .Some(now.clone()), ..open.clone() }
+    }?
+}

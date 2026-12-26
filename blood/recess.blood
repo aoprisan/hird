@@ -8,3 +8,35 @@ pub fn current(c: db.Conn, project: str) -> Option<model.Recess> needs { db.Sq }
         .None => .None
     }
 }
+
+/// What calling a recess found: `since` is set when one already stood.
+pub struct Called {
+    pub since: Option<str>
+    pub reworded: bool
+}
+
+/// Stand a project's queue down. Calling again only updates the reason.
+pub fn call(c: db.Conn, project: str, raw: str, actor: str) -> Called needs { db.Store } fails { db.Refused } {
+    let reason = raw.trim()
+    db.tx(c) {
+        match current(c, project)? {
+            .Some(standing) => {
+                let reworded = standing.reason != reason
+                if reworded {
+                    let _ = db.exec(c, "UPDATE project_recess SET reason = ?1 WHERE project = ?2", [db.t(reason), db.t(project)])?
+                }
+                Called { since: .Some(standing.at.clone()), reworded }
+            }
+            .None => {
+                let _ = db.exec(c, "INSERT INTO project_recess (project, reason, actor, at) VALUES (?1, ?2, ?3, ?4)",
+                    [db.t(project), db.t(reason), db.t(actor), db.t(text.now())])?
+                Called { since: .None, reworded: false }
+            }
+        }
+    }?
+}
+
+/// Lift the recess; false when there was none.
+pub fn lift(c: db.Conn, project: str) -> bool needs { db.Sq } fails { db.Refused } {
+    db.exec(c, "DELETE FROM project_recess WHERE project = ?1", [db.t(project)])? > 0
+}

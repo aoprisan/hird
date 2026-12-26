@@ -168,8 +168,27 @@ pub struct Tenure {
     pub changes: Vec<Observed>
 }
 
+priv fn Tenure.who(t: Tenure) -> str { if t.holder.is_empty() { "an earlier holder" } else { t.holder.clone() } }
+
+/// The files that moved, cut short so that a long list stays a sentence.
+priv fn Tenure.moved(t: Tenure) -> str {
+    let listed: Vec<str> = []
+    for change in t.changes {
+        if listed.len() == 6 { break }
+        listed.push(change.describe())
+    }
+    if t.changes.len() > 6 { listed.push("and ${t.changes.len() - 6} more") }
+    std.text.join(listed, ", ")
+}
+
+/// One line about a finished holding.
+pub fn Tenure.label(t: Tenure) -> str {
+    let ended = if t.ended.is_empty() { "ended" } else { t.ended.replace("_", " ") }
+    "round ${t.n}: ${t.who()} — $ended; ${if t.changes.is_empty() { "read-only" } else { "saw ${t.moved()}" }}"
+}
+
 pub fn Tenure.describe(t: Tenure, seq: i64) -> str {
-    let who = if t.holder.is_empty() { "an earlier holder" } else { t.holder.clone() }
+    let who = t.who()
     let ending = if t.ended == "completed" { "completed it" }
         else if t.ended == "failed" { "failed it" }
         else if t.ended == "released" { "handed it back unfinished" }
@@ -179,13 +198,7 @@ pub fn Tenure.describe(t: Tenure, seq: i64) -> str {
     if t.changes.is_empty() {
         return "$who $ending without the tree moving — there are no leftover edits to inherit"
     }
-    let listed: Vec<str> = []
-    for change in t.changes {
-        if listed.len() == 6 { break }
-        listed.push(change.describe())
-    }
-    if t.changes.len() > 6 { listed.push("and ${t.changes.len() - 6} more") }
-    "$who $ending, and these files moved while they held it: ${std.text.join(listed, ", ")}. Whatever state they left is part of the tree this claim starts from — `hird diff $seq --tenure ${t.n}` shows that round's changes before you build on or over them"
+    "$who $ending, and these files moved while they held it: ${t.moved()}. Whatever state they left is part of the tree this claim starts from — `hird diff $seq --tenure ${t.n}` shows that round's changes before you build on or over them"
 }
 
 /// How much of a mark a holding left on the tree.
@@ -207,6 +220,15 @@ pub fn Footprint.describe(f: Footprint, live: bool) -> Option<str> {
             let label = "modified $paths file${text.plural(paths.to_u64())}"
             .Some(if shared { "$label, though another agent was live in some of them" } else { label })
         }
+    }
+}
+
+/// The footprint as one column of a list.
+pub fn Footprint.label(f: Footprint, live: bool) -> Option<str> {
+    match f {
+        .Unwatched => .None
+        .ReadOnly => .Some(if live { "read-only so far" } else { "read-only" })
+        .Modified { paths, .. } => .Some("modified $paths file${text.plural(paths.to_u64())}")
     }
 }
 
@@ -287,9 +309,13 @@ pub struct Recess {
     pub at: str
 }
 
+/// The reason in brackets, as every sentence about a recess carries it.
+pub fn Recess.quoted_reason(r: Recess) -> str {
+    if r.reason.is_empty() { "" } else { " (${text.quoted(r.reason)})" }
+}
+
 pub fn Recess.describe(r: Recess) -> str {
-    let why = if r.reason.is_empty() { "" } else { " (${text.quoted(r.reason)})" }
-    "the human stood this queue down$why — nothing is handed out until `hird resume` lifts it, though work already claimed continues"
+    "the human stood this queue down${r.quoted_reason()} — nothing is handed out until `hird resume` lifts it, though work already claimed continues"
 }
 
 pub struct Links {
@@ -348,6 +374,21 @@ pub fn Standing.rank(s: Standing) -> i64 {
 }
 
 pub fn Standing.needs_checking(s: Standing) -> bool { s.rank() >= 2 }
+
+/// The files a standing is about, the moved ones first.
+pub fn Standing.paths(s: Standing) -> Vec<str> {
+    match s {
+        .Unanchored => []
+        .Firm(paths) => paths.clone()
+        .Orphaned(paths) => paths.clone()
+        .Shaky { moved, firm } => {
+            let out: Vec<str> = []
+            for shift in moved { out.push(shift.path.clone()) }
+            for path in firm { out.push(path.clone()) }
+            out
+        }
+    }
+}
 
 pub fn Standing.describe(s: Standing) -> Option<str> {
     match s {

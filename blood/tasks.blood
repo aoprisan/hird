@@ -443,3 +443,56 @@ priv fn close(c: db.Conn, seq: i64, actor: str, status: str, kind: str, said: st
     })?
     held
 }
+
+/// What stands between an open task and an agent: unfinished dependencies,
+/// then overlaps with live work.
+pub struct Readiness {
+    pub blockers: Vec<model.Blocker>
+    pub conflicts: Vec<model.Conflict>
+}
+
+pub fn readiness(c: db.Conn, seq: i64, holds: bool) -> Readiness needs { db.Store } fails { db.Refused } {
+    let _ = sweep_leases(c)?
+    let id = get(c, seq)?.id.clone()
+    Readiness { blockers: deps.unmet(c, id, holds)?, conflicts: scopes.conflicts(c, id, scopes.patterns(c, id)?)? }
+}
+
+/// Mark a task for review by another harness when it is finished.
+pub fn mark_for_review(c: db.Conn, seq: i64, actor: str) needs { db.Store } fails { db.Refused } {
+    let id = get(c, seq)?.id.clone()
+    if db.exec(c, "UPDATE tasks SET review = 1 WHERE id = ?1 AND review <> 1", [db.t(id)])? > 0 {
+        audit.event(c, id, text.now(), actor, "reviewed", "marked for review by another harness")?
+    }
+}
+
+/// Abandon a task that is not finished yet.
+pub fn cancel(c: db.Conn, seq: i64, actor: str, reason: str) -> model.Task needs { db.Store } fails { db.Refused } {
+    by_hand(c, seq, actor, reason, true)?
+}
+
+/// Put a finished task back in the pool, without its result.
+pub fn reopen(c: db.Conn, seq: i64, actor: str, reason: str) -> model.Task needs { db.Store } fails { db.Refused } {
+    by_hand(c, seq, actor, reason, false)?
+}
+
+priv fn by_hand(c: db.Conn, seq: i64, actor: str, reason: str, cancelling: bool) -> model.Task needs { db.Store } fails { db.Refused } {
+    let _ = sweep_leases(c)?
+    let now = text.now()
+    db.tx(c) {
+        let was = get(c, seq)?
+        if model.is_terminal(was.status) == cancelling {
+            fail db.Refused { msg: "cannot ${if cancelling { "cancel" } else { "reopen" }} task $seq: it is ${was.status}" }
+        }
+        let next = if cancelling { "cancelled" } else { "open" }
+        let result = if cancelling { "result" } else { "NULL" }
+        let _ = db.exec(c, "UPDATE tasks SET status = ?1, claimed_by = NULL, lease_expires_at = NULL, result = $result, updated_at = ?2 WHERE id = ?3",
+            [db.t(next), db.t(now), db.t(was.id)])?
+        let said = reason.trim()
+        audit.append(c, audit.Entry {
+            task_id: was.id.clone(), at: now.clone(), actor: actor.clone(), kind: if cancelling { "cancelled" } else { "reopened" }
+            detail: if said.is_empty() { "${was.status} -> $next by $actor" } else { said }
+            from: was.status.clone(), to: next.clone()
+        })?
+        get(c, seq)?
+    }?
+}

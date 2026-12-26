@@ -35,6 +35,30 @@ pub fn set_tags(c: db.Conn, task_id: str, wanted: Vec<str>, actor: str, now: str
     audit.event(c, task_id, now, actor, "tagged", std.text.join(parts, "; "))?
 }
 
+/// Put tags on a task and take others off, in one step. Taking off a tag it
+/// does not have is refused: that is nearly always a typo.
+pub fn change_tags(c: db.Conn, seq: i64, add: Vec<str>, remove: Vec<str>, actor: str) -> Vec<str> needs { db.Store } fails { db.Refused } {
+    let wanted = tokens.normalize_all(add, "tag")?
+    let unwanted = tokens.normalize_all(remove, "tag")?
+    for tag in wanted {
+        if unwanted.contains(tag) { fail db.Refused { msg: "tag ${text.quoted(tag)} is both added and removed; say which one you mean" } }
+    }
+    db.tx(c) {
+        let task_id = tasks.get(c, seq)?.id.clone()
+        let current = tags(c, task_id)?
+        for tag in unwanted {
+            if !current.contains(tag) {
+                fail db.Refused { msg: "task $seq has no tag ${text.quoted(tag)}; `hird tag $seq` lists the ones it has" }
+            }
+        }
+        let next = tokens.missing(current, unwanted)
+        next.append_cloned(wanted)
+        next = text.sorted_unique(next)
+        set_tags(c, task_id, next, actor, text.now())?
+        next
+    }?
+}
+
 /// A tag search: letters and `*`, checked and folded like the tags it seeks.
 pub fn tag_pattern(raw: str) -> str fails { db.Refused } {
     let wanted = std.text.ascii_lower_str(raw.trim())

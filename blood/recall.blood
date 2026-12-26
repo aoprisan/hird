@@ -24,7 +24,19 @@ priv fn title_terms(title: str) -> Vec<str> {
     out
 }
 
+/// What bears on a task, best first, each with how far it can be trusted now.
 pub fn of_task(c: db.Conn, w: Option<eyes.Witness>, task: model.Task, limit: u64) -> Vec<Recalled> needs { std.sys.Fs, db.Sq } fails { db.Refused } {
+    let out = bearing_on(c, task, limit)?
+    for r in mut out {
+        r.standing = footing.standing(c, w, task.project, r.assertion.id)
+        r.corroboration = footing.corroboration(c, r.assertion)
+    }
+    out.sort_by_key { r => r.strength * 10 + rank(r.standing) }
+    out
+}
+
+/// The same facts by relevance alone, without looking at the files.
+pub fn bearing_on(c: db.Conn, task: model.Task, limit: u64) -> Vec<Recalled> needs { db.Sq } fails { db.Refused } {
     let out: Vec<Recalled> = []
     if limit == 0 { return out }
     let taken: Vec<str> = []
@@ -49,11 +61,6 @@ pub fn of_task(c: db.Conn, w: Option<eyes.Witness>, task: model.Task, limit: u64
     if out.len() < limit { by_wording(c, task, limit, taken, mut out)? }
     out.sort_by_key { r => r.strength }
     out.truncate(limit)
-    for r in mut out {
-        r.standing = footing.standing(c, w, task.project, r.assertion.id)
-        r.corroboration = footing.corroboration(c, r.assertion)
-    }
-    out.sort_by_key { r => r.strength * 10 + rank(r.standing) }
     out
 }
 

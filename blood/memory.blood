@@ -101,6 +101,32 @@ pub fn learned_on(c: db.Conn, task_id: str) -> Vec<model.Assertion> needs { db.S
     read(c, "SELECT $COLUMNS FROM assertions a WHERE a.task_id = ?1 AND a.superseded_by IS NULL ORDER BY a.created_at ASC", [db.t(task_id)])?
 }
 
+/// Every fact recorded on a task, replaced ones included.
+pub fn on_task(c: db.Conn, task_id: str) -> Vec<model.Assertion> needs { db.Sq } fails { db.Refused } {
+    read(c, "SELECT $COLUMNS FROM assertions a WHERE a.task_id = ?1 ORDER BY a.created_at ASC", [db.t(task_id)])?
+}
+
+/// Every standing fact that is tied to a file, oldest first.
+pub fn anchored(c: db.Conn, project: Option<str>) -> Vec<model.Assertion> needs { db.Sq } fails { db.Refused } {
+    read(c, "SELECT $COLUMNS FROM assertions a WHERE (?1 IS NULL OR a.project = ?1) AND a.superseded_by IS NULL AND EXISTS (SELECT 1 FROM assertion_footing f WHERE f.assertion_id = a.id) ORDER BY a.created_at ASC, a.rowid ASC", [db.opt(project)])?
+}
+
+/// A standing fact tied to one file, and since when.
+pub struct Tied { pub fact: model.Assertion, pub at: str }
+
+pub fn tied_to(c: db.Conn, project: str, path: str) -> Vec<Tied> needs { db.Sq } fails { db.Refused } {
+    let out: Vec<Tied> = []
+    let found = db.rows(c, "SELECT $COLUMNS, f.at FROM assertion_footing f JOIN assertions a ON a.id = f.assertion_id WHERE a.project = ?1 AND f.path = ?2 AND a.superseded_by IS NULL ORDER BY a.created_at ASC, a.rowid ASC", [db.t(project), db.t(path)])?
+    for row in found { out.push(Tied { fact: assertion(row), at: row.text(8) }) }
+    out
+}
+
+/// The files a fact is tied to.
+pub fn footing_of(c: db.Conn, project: str, id: str) -> Vec<str> needs { db.Sq } fails { db.Refused } {
+    db.texts(c, r#"SELECT f.path FROM assertion_footing f JOIN assertions a ON a.id = f.assertion_id
+                 WHERE f.assertion_id = ?1 AND a.project = ?2 ORDER BY f.path"#, [db.t(id), db.t(project)])?
+}
+
 /// A fact learned on another task that touched files like these.
 pub struct FileHit {
     pub assertion: model.Assertion

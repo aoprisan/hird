@@ -686,7 +686,7 @@ priv fn group_list(s: session.Session, a: GroupListArgs) -> str needs { session.
     for r in rollup.of_project(s.c, s.project, s.config.holds_for_review)? {
         if !base.is_empty() && !rollup.under(r.path, base) { continue }
         if a.depth is .Some(levels) && r.depth >= top + levels { continue }
-        rows.push(r.json.clone())
+        rows.push(r.json())
     }
     let o = reply.new()
     o.put("project", s.project)

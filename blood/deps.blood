@@ -154,3 +154,64 @@ pub fn insert(c: db.Conn, task_id: str, on_id: str, actor: str, now: str) needs 
     let _ = db.exec(c, "INSERT OR IGNORE INTO task_deps (task_id, depends_on_id, actor, created_at) VALUES (?1, ?2, ?3, ?4)",
         [db.t(task_id), db.t(on_id), db.t(actor), db.t(now)])?
 }
+
+/// Make one task wait for another; false when it already did.
+pub fn add(c: db.Conn, seq: i64, on_seq: i64, actor: str) -> bool needs { db.Store } fails { db.Refused } {
+    if seq == on_seq { fail db.Refused { msg: "task $seq cannot depend on itself" } }
+    db.tx(c) { link(c, tasks.get(c, seq)?.id, seq, tasks.get(c, on_seq)?.id, on_seq, actor, text.now())? }?
+}
+
+/// `add` inside the caller's transaction. An edge that would close a circle
+/// is refused with the chain that closes it.
+pub fn link(c: db.Conn, task_id: str, seq: i64, on_id: str, on_seq: i64, actor: str, now: str) -> bool needs { db.Store } fails { db.Refused } {
+    let chain = path_between(c, on_id, task_id)?
+    if !chain.is_empty() {
+        let steps: Vec<str> = []
+        for step in chain { steps.push("$step") }
+        fail db.Refused { msg: "task $seq cannot depend on task $on_seq: task $on_seq already depends on task $seq (${std.text.join(steps, " -> ")}), and that would be a cycle" }
+    }
+    let added = db.exec(c, "INSERT OR IGNORE INTO task_deps (task_id, depends_on_id, actor, created_at) VALUES (?1, ?2, ?3, ?4)",
+        [db.t(task_id), db.t(on_id), db.t(actor), db.t(now)])?
+    if added > 0 { audit.event(c, task_id, now, actor, "dep_added", "now waits for task $on_seq")? }
+    added > 0
+}
+
+/// Stop one task waiting for another; false when it was not.
+pub fn remove(c: db.Conn, seq: i64, on_seq: i64, actor: str) -> bool needs { db.Store } fails { db.Refused } {
+    db.tx(c) {
+        let task_id = tasks.get(c, seq)?.id.clone()
+        let on_id = tasks.get(c, on_seq)?.id.clone()
+        let removed = db.exec(c, "DELETE FROM task_deps WHERE task_id = ?1 AND depends_on_id = ?2", [db.t(task_id), db.t(on_id)])?
+        if removed > 0 { audit.event(c, task_id, text.now(), actor, "dep_removed", "no longer waits for task $on_seq")? }
+        removed > 0
+    }?
+}
+
+/// The shortest chain of dependencies between two tasks, as task numbers, or
+/// nothing when there is none.
+priv fn path_between(c: db.Conn, from: str, to: str) -> Vec<i64> needs { db.Sq } fails { db.Refused } {
+    let parents: std.Map<str, str> = std.Map.new()
+    let queue: Vec<str> = [from.clone()]
+    let at: u64 = 0
+    while at < queue.len() {
+        let current = queue[at].clone()
+        at += 1
+        if current == to {
+            let chain: Vec<i64> = []
+            let step = to.clone()
+            loop {
+                chain.push(db.number(c, "SELECT seq FROM tasks WHERE id = ?1", [db.t(step)])?)
+                if step == from { break }
+                step = parents.lookup(step) ?? from.clone()
+            }
+            chain.reverse()
+            return chain
+        }
+        for next in db.texts(c, "SELECT depends_on_id FROM task_deps WHERE task_id = ?1", [db.t(current)])? {
+            if next == from || parents.contains(next) { continue }
+            parents.insert(next.clone(), current.clone())
+            queue.push(next.clone())
+        }
+    }
+    []
+}

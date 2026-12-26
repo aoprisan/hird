@@ -85,3 +85,13 @@ pub fn declared(c: db.Conn, project: Option<str>) -> std.Map<i64, Vec<str>> need
     for row in found { out.push_entry(row.int(0), row.text(1)) }
     out
 }
+
+/// Forget everything a task declared, answering with how many patterns went.
+pub fn clear(c: db.Conn, seq: i64, actor: str) -> i64 needs { db.Store } fails { db.Refused } {
+    db.tx(c) {
+        let task_id = tasks.get(c, seq)?.id.clone()
+        let removed = db.exec(c, "DELETE FROM task_paths WHERE task_id = ?1", [db.t(task_id)])?
+        if removed > 0 { audit.event(c, task_id, text.now(), actor, "scoped", "file scope cleared")? }
+        removed
+    }?
+}

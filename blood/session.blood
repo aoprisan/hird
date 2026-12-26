@@ -50,6 +50,20 @@ pub fn Session.look(s: Session) needs { Live } {
 /// The project a command spans: this one, or none in particular for all.
 pub fn Session.scope(s: Session, all_projects: bool) -> Option<str> { s.within(.Some(all_projects)) }
 
+/// The witness for a task's own project, which may not be this one.
+pub fn Session.witness_of(s: Session, project: str) -> Option<eyes.Witness> needs { eyes.Look } {
+    if project == s.project { return s.witness.clone() }
+    if s.config.witness { eyes.discover(project, s.config.exhibit) } else { .None }
+}
+
+/// The same, where facts are allowed to be tied to files.
+pub fn Session.footing_of(s: Session, project: str) -> Option<eyes.Witness> needs { eyes.Look } {
+    if s.config.memory_footing { s.witness_of(project) } else { .None }
+}
+
+/// Tell the hook about a task that may just have become claimable.
+pub fn Session.announce_claimable(s: Session, cause: str, seq: i64) needs { Live } { s.announce(s.dispatchable(cause, seq)) }
+
 pub fn Session.setting(s: Session) -> prose.Setting {
     prose.Setting {
         ttl: s.config.lease_ttl_minutes, heartbeat: s.heartbeat(), capabilities: s.capabilities.clone()
