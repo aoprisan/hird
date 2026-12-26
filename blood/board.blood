@@ -1,0 +1,364 @@
+/// The commands that list: tasks, groups, tags, agents and their record.
+namespace board
+
+/// What `hird ls` and `hird graph` open with while a recess stands.
+pub fn recess_banner(r: model.Recess, now: std.time.Timestamp) -> str {
+    "in recess${r.quoted_reason()} — called ${text.age_phrase(r.at, now)}; nothing new is handed out, hird resume lifts it"
+}
+
+pub fn ls(s: session.Session, a: options.LsArgs) needs { hird.World } fails { db.Refused } {
+    if a.at is .Some(when) { return events.replay(s, when, a.all_projects)? }
+    if a.rollup { return hird.say(rollup_table(s, a.group, a.depth ?? 1)?) }
+    // A stale answer to what a task has changed is worse than none.
+    s.look()
+    let status: Option<str> = .None
+    if a.status is .Some(raw) && !raw.trim().is_empty() { status = .Some(model.parse_status(raw.trim())?) }
+    let project = s.scope(a.all_projects)
+    let kept = tasks.list(s.c, project, status)?
+    if a.group is .Some(path) {
+        let under = groups.tasks_under(s.c, s.project, path)?
+        kept = only(kept, under)
+    }
+    let wanted: Vec<str> = []
+    for raw in a.tags { wanted.push(labels.tag_pattern(raw)?) }
+    if !wanted.is_empty() {
+        let found: Vec<i64> = []
+        for task in kept { if tagged(task.tags, wanted) { found.push(task.seq) } }
+        kept = only(kept, found)
+    }
+    let now = std.sys.Clock.wall()
+    let out: str = ""
+    if project is .Some(here) && recess.current(s.c, here)? is .Some(standing) { out.push("${recess_banner(standing, now)}\n") }
+    if kept.is_empty() {
+        let named = if wanted.is_empty() { "" } else { " tagged ${std.text.join(wanted, " and ")}" }
+        out.push(if a.group is .Some(path) { "no tasks$named in group $path\n" } else { "no tasks$named\n" })
+        return hird.say(out)
+    }
+    let membership = groups.membership(s.c, project)?
+    let unmet = deps.unmet_map(s.c, project, s.config.holds_for_review)?
+    let asked = questions.unanswered_map(s.c, project)?
+    let marks = sightings.footprints(s.c, project) ?? std.Map.new()
+    let width: u64 = 1
+    for task in kept { width = std.num.max(width, "${task.seq}".len()) }
+    for task in kept {
+        out.push(ls_line(task, width, now, unmet.lookup(task.seq) ?? [], asked.contains(task.seq), marks.lookup(task.seq) ?? .Unwatched))
+        if project is .None { out.push("  (${task.project})") }
+        if membership.lookup(task.seq) is .Some(path) { out.push("  in $path") }
+        out.push("\n")
+    }
+    hird.say(out)
+}
+
+priv fn only(items: Vec<model.Summary>, seqs: Vec<i64>) -> Vec<model.Summary> {
+    let out: Vec<model.Summary> = []
+    for task in items { if seqs.contains(task.seq) { out.push(task.clone()) } }
+    out
+}
+
+/// Whether every search finds one of these tags.
+pub fn tagged(tags: Vec<str>, wanted: Vec<str>) -> bool {
+    for pattern in wanted {
+        let found = false
+        for tag in tags { if labels.tag_matches(pattern, tag) { found = true } }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn ls_line(task: model.Summary, width: u64, now: std.time.Timestamp, blocked: Vec<i64>, asked: bool, mark: model.Footprint) -> str {
+    let out = "#${text.pad("${task.seq}", width)}  ${text.pad(task.status, 11)}  ${text.truncate(task.title, 48)}"
+    if task.claimed_by is .Some(holder) {
+        out.push("  [$holder]")
+        if task.lease_expires_at is .Some(expires) { out.push(" ${text.lease_remaining(expires, now)}") }
+    }
+    if !blocked.is_empty() { out.push("  waits ${std.text.join(marked(blocked), ",")}") }
+    if asked { out.push("  awaits answer") }
+    if task.priority != 0 { out.push("  p${task.priority}") }
+    if !task.requirements.is_empty() { out.push("  requires ${std.text.join(task.requirements, ",")}") }
+    if !task.tags.is_empty() { out.push("  tags ${std.text.join(task.tags, ",")}") }
+    if mark.label(model.is_active(task.status)) is .Some(label) { out.push("  $label") }
+    out
+}
+
+/// Task numbers the way people write them: `#3`.
+pub fn marked(seqs: Vec<i64>) -> Vec<str> {
+    let out: Vec<str> = []
+    for seq in seqs { out.push("#$seq") }
+    out
+}
+
+// Groups.
+
+const NO_GROUPS: str = "no groups in this project; `hird group add v1.2` makes one\n"
+
+/// `hird ls --rollup`: a row for each group.
+priv fn rollup_table(s: session.Session, within: Option<str>, levels: u64) -> str needs { hird.World } fails { db.Refused } {
+    let base: str = ""
+    if within is .Some(raw) {
+        base = groups.normalize_path(raw)?
+        groups.require(s.c, s.project, base)?
+    }
+    let top = if base.is_empty() { 0 } else { rollup.depth(base) }
+    let rows: Vec<rollup.Rollup> = []
+    let labels: Vec<str> = []
+    let width: u64 = 0
+    for r in rollup.of_project(s.c, s.project, s.config.holds_for_review)? {
+        if !base.is_empty() && !rollup.under(r.path, base) { continue }
+        if r.depth >= top + levels { continue }
+        let label = if r.depth == top { r.path.clone() } else { "${std.text.repeat("  ", r.depth - top)}${last_level(r.path)}" }
+        width = std.num.max(width, label.char_count())
+        labels.push(label)
+        rows.push(r.clone())
+    }
+    if rows.is_empty() { return NO_GROUPS.clone() }
+    let out: str = ""
+    for i in 0..rows.len() { out.push("${rollup_line(labels[i], width, rows[i])}\n") }
+    out
+}
+
+priv fn last_level(path: str) -> str {
+    let cut = path.rsplit_once("/") catch { std.NotFound { .. } => { return path.clone() } }
+    cut.after.clone()
+}
+
+priv fn rollup_line(label: str, width: u64, r: rollup.Rollup) -> str {
+    let out = "${text.pad(label, width)}  ${text.pad(r.state.replace("_", " "), 15)}  ${r.progress()}"
+    if r.waves_to_go > 0 { out.push("  ${text.count(r.waves_to_go.to_u64(), "wave")} to go") }
+    if !r.active.is_empty() { out.push("  ${r.active.len()} active") }
+    if !r.attention.is_empty() { out.push("  ${r.attention.len()} need${if r.attention.len() == 1 { "s" } else { "" }} attention") }
+    if !r.title.is_empty() { out.push("  — ${text.truncate(r.title, 40)}") }
+    out
+}
+
+/// `hird show v1.2`: one group and everything under it.
+pub fn show_group(s: session.Session, path: str) needs { hird.World } fails { db.Refused } {
+    let all = rollup.of_project(s.c, s.project, s.config.holds_for_review)?
+    let found: Option<u64> = .None
+    for i in 0..all.len() { if all[i].path == path { found = .Some(i) } }
+    let .Some(at) = found else { fail db.Refused { msg: "no group $path in this project" } }
+    let group = all[at].clone()
+    let titles: std.Map<i64, str> = std.Map.new()
+    for task in tasks.list(s.c, .Some(s.project.clone()), .None)? { titles.insert(task.seq, text.truncate(task.title, 48)) }
+
+    let out = if group.title.is_empty() { "$path\n" } else { "$path  ${group.title}\n" }
+    out.push("state     ${group.state.replace("_", " ")}\nprogress  ${group.progress()}")
+    if group.waves_to_go > 0 { out.push(", ${text.count(group.waves_to_go.to_u64(), "wave")} to go") }
+    out.push("\n")
+    let c = group.counts
+    let counted: Vec<str> = []
+    for (n, what) in [(c.open, "open"), (c.claimed, "claimed"), (c.in_progress, "in progress"), (c.done, "done"), (c.failed, "failed"), (c.cancelled, "cancelled")] {
+        if n > 0 { counted.push("$n $what") }
+    }
+    if !counted.is_empty() { out.push("tasks     ${std.text.join(counted, " · ")}\n") }
+    if !group.body.is_empty() { out.push("done when ${group.body.trim()}\n") }
+
+    let children: Vec<rollup.Rollup> = []
+    let width: u64 = 0
+    for r in all {
+        if r.depth != group.depth + 1 || !rollup.under(r.path, path) { continue }
+        width = std.num.max(width, last_level(r.path).len())
+        children.push(r.clone())
+    }
+    if !children.is_empty() {
+        out.push("\ngroups\n")
+        for child in children { out.push("  ${rollup_line(last_level(child.path), width, child)}\n") }
+    }
+    let attention: Vec<str> = []
+    for a in group.attention { attention.push("${named(a.seq, titles)}  ${a.note}") }
+    let active: Vec<str> = []
+    for a in group.active { active.push("${named(a.seq, titles)}  [${a.note}]") }
+    out.push(section("needs attention", attention))
+    out.push(section("active", active))
+    out.push(section("ready", all_named(group.ready, titles)))
+    out.push(section("blocked", all_named(group.blocked, titles)))
+    out.push(section("waits on work outside the group", all_named(group.waits_outside, titles)))
+    out.push(if group.total == 0 {
+        "\nno tasks yet; `hird add … --group $path` files one here\n"
+    } else {
+        "\n`hird ls --group $path` lists all ${text.count(group.total.to_u64(), "task")}\n"
+    })
+    hird.say(out)
+}
+
+priv fn named(seq: i64, titles: std.Map<i64, str>) -> str { "#$seq ${titles.lookup(seq) ?? ""}" }
+
+priv fn all_named(seqs: Vec<i64>, titles: std.Map<i64, str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for seq in seqs { out.push(named(seq, titles)) }
+    out
+}
+
+priv fn section(name: str, lines: Vec<str>) -> str {
+    if lines.is_empty() { return "" }
+    let out = "\n$name\n"
+    for line in lines { out.push("  $line\n") }
+    out
+}
+
+pub fn group_command(s: session.Session, cmd: options.GroupCommand) needs { hird.World } fails { db.Refused } {
+    match cmd {
+        .Add { path, title, body, parents } => {
+            let group = groups.add(s.c, s.project, path, title, body, session.HUMAN, parents)?
+            hird.say("group ${group.path} created\n")
+        }
+        .Ls => {
+            let found = groups.list(s.c, s.project)?
+            if found.is_empty() { return hird.say(NO_GROUPS) }
+            let out: str = ""
+            for one in found {
+                out.push("${std.text.repeat("  ", rollup.depth(one.group.path))}${last_level(one.group.path)}")
+                if !one.group.title.is_empty() { out.push("  ${one.group.title}") }
+                out.push("  (${text.count(one.total.to_u64(), "task")}")
+                if one.total != one.direct { out.push(", ${one.direct} here") }
+                out.push(")\n")
+            }
+            hird.say(out)
+        }
+        .Put { path, seqs } => {
+            for placed in groups.put(s.c, s.project, path, seqs, session.HUMAN)? {
+                hird.say(if !placed.joined { "task ${placed.seq} was already in $path\n" }
+                    else if placed.from is .Some(from) { "task ${placed.seq} moved from $from to $path\n" }
+                    else { "task ${placed.seq} is now in $path\n" })
+            }
+        }
+        .Take { seqs } => {
+            let left = groups.take(s.c, seqs, session.HUMAN)?
+            for seq in seqs {
+                let said = "task $seq was in no group\n"
+                for one in left { if one.seq == seq { said = "task $seq left ${one.from}\n" } }
+                hird.say(said)
+            }
+        }
+        .Mv { from, to, parents } => {
+            let group = groups.move_to(s.c, s.project, from, to, session.HUMAN, parents)?
+            hird.say("group $from is now ${group.path}\n")
+        }
+        .Rm { path } => {
+            groups.remove(s.c, s.project, path)?
+            hird.say("group $path removed\n")
+        }
+    }
+}
+
+// Tags.
+
+pub fn tag_command(s: session.Session, a: options.TagArgs) needs { hird.World } fails { db.Refused } {
+    let .Some(seq) = a.seq else { return all_tags(s, a)? }
+    let add: Vec<str> = []
+    for word in a.add { for tag in word.split(",") { add.push(tag.clone()) } }
+    let tags = if a.clear {
+        let task = tasks.get(s.c, seq)?
+        db.tx(s.c) { labels.set_tags(s.c, task.id, [], session.HUMAN, text.now())? }?
+        []
+    } else if !add.is_empty() || !a.remove.is_empty() {
+        labels.change_tags(s.c, seq, add, a.remove, session.HUMAN)?
+    } else {
+        labels.tags(s.c, tasks.get(s.c, seq)?.id)?
+    }
+    hird.say(if tags.is_empty() { "task $seq has no tags\n" } else { "${std.text.join(tags, "\n")}\n" })
+}
+
+/// Every tag in use, counted off the listing that `ls --tag` filters.
+priv fn all_tags(s: session.Session, a: options.TagArgs) needs { hird.World } fails { db.Refused } {
+    let pattern: str = ""
+    // A bare word searches for tags that contain it.
+    if a.pattern is .Some(raw) { pattern = labels.tag_pattern(if raw.contains("*") { raw.clone() } else { "*${raw.trim()}*" })? }
+    let totals: std.Map<str, u64> = std.Map.new()
+    let unfinished: std.Map<str, u64> = std.Map.new()
+    for task in tasks.list(s.c, s.scope(a.all_projects), .None)? {
+        for tag in task.tags {
+            if !pattern.is_empty() && !labels.tag_matches(pattern, tag) { continue }
+            totals.insert(tag.clone(), (totals.lookup(tag) ?? 0) + 1)
+            if !model.is_terminal(task.status) { unfinished.insert(tag.clone(), (unfinished.lookup(tag) ?? 0) + 1) }
+        }
+    }
+    let found = text.sorted_unique(totals.keys())
+    if found.is_empty() {
+        return hird.say(if pattern.is_empty() { "no tags yet; `hird tag <seq> security` adds one\n" } else { "no tags match $pattern; `hird tag` lists them all\n" })
+    }
+    let width: u64 = 0
+    for tag in found { width = std.num.max(width, tag.len()) }
+    let out: str = ""
+    for tag in found { out.push("${text.pad(tag, width)}  ${text.count(totals.lookup(tag) ?? 0, "task")}, ${unfinished.lookup(tag) ?? 0} unfinished\n") }
+    hird.say(out)
+}
+
+// Agents.
+
+pub fn agents(s: session.Session, a: options.AgentsArgs) needs { hird.World } fails { db.Refused } {
+    let project = s.scope(a.scope.all_projects)
+    if a.record { return record(s, project, a.by == .Some(.Person))? }
+    s.look()
+    let _ = tasks.sweep_leases(s.c)?
+    let live: Vec<model.Summary> = []
+    for task in tasks.list(s.c, project, .None)? { if model.is_active(task.status) { live.push(task.clone()) } }
+    if live.is_empty() { return hird.say("no agent is working anything right now\n") }
+    let files = scopes.declared(s.c, project)?
+    let now = std.sys.Clock.wall()
+    let out: str = ""
+    for task in live {
+        out.push("${task.claimed_by ?? "unknown"}  #${task.seq} ${task.status}  ${text.truncate(task.title, 40)}")
+        if task.lease_expires_at is .Some(expires) { out.push("  ${text.lease_remaining(expires, now)}") }
+        let ours = files.lookup(task.seq) ?? []
+        out.push("\n    files  ${if ours.is_empty() { "(undeclared)" } else { std.text.join(ours, ", ") }}\n")
+        // What was said, then what happened.
+        let id = tasks.get(s.c, task.seq)?.id.clone()
+        let seen: Vec<str> = []
+        for change in (sightings.touched(s.c, id) ?? []) { seen.push(change.path.clone()) }
+        if !seen.is_empty() {
+            out.push("    moved  ${std.text.join(seen, ", ")}\n")
+        } else if (sightings.footprint(s.c, id) ?? .Unwatched) is .ReadOnly {
+            out.push("    moved  nothing yet\n")
+        }
+        for other in live {
+            if other.seq == task.seq { continue }
+            let theirs = files.lookup(other.seq) ?? []
+            for pattern in ours {
+                let met = false
+                for one in theirs { if glob.intersects(pattern, one) { met = true } }
+                if met { out.push("    !!     $pattern also claimed by ${other.claimed_by ?? "unknown"} on #${other.seq}\n") }
+            }
+        }
+        for found in (sightings.contention(s.c, id) ?? []) { out.push("    !!!    ${found.describe()}\n") }
+        for moved in (deps.shifted(s.c, id) ?? []) { out.push("    !!!    ${moved.describe()}\n") }
+    }
+    hird.say(out)
+}
+
+/// `hird agents --record`: how each harness, or each person, stands.
+priv fn record(s: session.Session, project: Option<str>, by_person: bool) needs { hird.World } fails { db.Refused } {
+    let workers: Vec<verdicts.Row> = []
+    let reviewers: Vec<verdicts.Row> = []
+    for r in verdicts.record(s.c, project, by_person)? {
+        if r.judged > 0 { workers.push(r.clone()) }
+        if r.upheld_given + r.sent_back_given > 0 { reviewers.push(r.clone()) }
+    }
+    if workers.is_empty() && reviewers.is_empty() {
+        return hird.say(if by_person {
+            "no verdicts on record name a person — set HIRD_IDENTITY on the sessions doing the work, or read the record by harness\n"
+        } else {
+            "no verdicts on record — file work with `hird add --review` and the reviews that finishing it files will deliver them\n"
+        })
+    }
+    let out: str = ""
+    if !workers.is_empty() {
+        out.push(columns(if by_person { "worker" } else { "as worker" }, ["judged", "upheld"], ["sent back", "first pass"]))
+        for r in workers {
+            out.push(columns(r.who, ["${r.judged}", "${r.upheld}"], ["${r.sent_back}", "${r.first_pass}/${r.tasks_judged}"]))
+        }
+    }
+    if !reviewers.is_empty() {
+        out.push("\n${columns(if by_person { "reviewer" } else { "as reviewer" }, ["upheld"], ["sent back"])}")
+        for r in reviewers { out.push(columns(r.who, ["${r.upheld_given}"], ["${r.sent_back_given}"])) }
+    }
+    hird.say(out)
+}
+
+/// A name, then narrow columns, then wide ones, each wider than the last.
+priv fn columns(who: str, narrow: Vec<str>, wide: Vec<str>) -> str {
+    let out = text.pad(who, 14)
+    for cell in narrow { out.push(" ${text.pad_left(cell, 7)}") }
+    for i in 0..wide.len() { out.push(" ${text.pad_left(wide[i], 10 + i)}") }
+    out.push("\n")
+    out
+}

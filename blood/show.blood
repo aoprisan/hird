@@ -1,0 +1,413 @@
+/// The commands about one task or one file.
+namespace show
+
+pub fn command(s: session.Session, a: options.ShowArgs) needs { hird.World } fails { db.Refused } {
+    let said = a.target.trim()
+    let number: Option<i64> = try std.text.parse_i64(if said.starts_with("#") { said[1..].clone() } else { said.clone() })
+    let .Some(seq) = number else { return target(s, a, said)? }
+    if a.why { return why(s, seq)? }
+    if a.recall { return recalled(s, seq, if a.limit is .Some(n) { std.num.min(n, 200) } else { s.config.recall_cap().to_u64() })? }
+    s.look()
+    if a.brief { brief(s, seq)? } else { task(s, seq)? }
+}
+
+/// A target that is no number: a group when one has that path, else a file.
+/// `./v1.2` still reaches a file of that name.
+priv fn target(s: session.Session, a: options.ShowArgs, path: str) needs { hird.World } fails { db.Refused } {
+    if a.why || a.recall || a.brief {
+        fail db.Refused { msg: "--why, --recall and --brief ask about a task; ${text.quoted(path)} is not a task number" }
+    }
+    if !path.starts_with("./") {
+        let known = try {
+            let clean = groups.normalize_path(path)?
+            groups.require(s.c, s.project, clean)?
+            clean
+        } catch { db.Refused { .. } => "" }
+        if !known.is_empty() { return board.show_group(s, known)? }
+    }
+    s.look()
+    blame(s, path)?
+}
+
+/// A task's links, one line each.
+pub fn link_lines(links: model.Links) -> str {
+    let out: str = ""
+    if links.branch is .Some(branch) { out.push("branch    $branch\n") }
+    if links.worktree is .Some(worktree) { out.push("worktree  $worktree\n") }
+    if links.pr_url is .Some(url) { out.push("pr        $url\n") }
+    out
+}
+
+/// What a task waits for, on one line.
+priv fn waits(blockers: Vec<model.Blocker>) -> str {
+    let listed: Vec<str> = []
+    for b in blockers {
+        listed.push(if b.status == "done" && b.pending_review is .Some(review) { "#${b.seq} (done, under review $review)" } else { "#${b.seq} (${b.status})" })
+    }
+    "waits for ${std.text.join(listed, ", ")}\n"
+}
+
+/// Everything known about one task.
+pub fn task(s: session.Session, seq: i64) needs { hird.World } fails { db.Refused } {
+    hird.say(describe(s, seq)?)
+}
+
+pub fn describe(s: session.Session, seq: i64) -> str needs { session.Live } fails { db.Refused } {
+    let c = s.c
+    let t = tasks.get(c, seq)?
+    let now = std.sys.Clock.wall()
+    let live = model.is_active(t.status)
+    let out = "#$seq ${t.title}\nstatus    ${t.status}\nproject   ${t.project}\n"
+    if t.priority != 0 { out.push("priority  ${t.priority}\n") }
+    if t.claimed_by is .Some(holder) {
+        out.push("held by   $holder")
+        if t.lease_expires_at is .Some(expires) { out.push(" (${text.lease_remaining(expires, now)})") }
+        out.push("\n")
+    }
+    out.push("created   ${text.age_phrase(t.created_at, now)}\n")
+    if groups.of_task(c, t.id)? is .Some(path) { out.push("group     $path\n") }
+    if links.of_task(c, t.id)? is .Some(linked) { out.push(link_lines(linked)) }
+
+    let ready = tasks.readiness(c, seq, s.config.holds_for_review)?
+    if !ready.blockers.is_empty() { out.push(waits(ready.blockers)) }
+    for q in questions.history(c, t.id)? {
+        out.push("question  ${q.question}\n")
+        out.push(if q.answer is .Some(answer) { "answer    $answer\n" } else { "awaits    hird answer $seq <ANSWER>\n" })
+    }
+    // What the finished work under this task says for itself.
+    for g in deps.ground(c, t.id)? {
+        out.push("built on  #${g.seq} ${g.standing.describe()}")
+        if g.result is .Some(result) { out.push(" — ${text.truncate(result, 60)}") }
+        out.push("\n")
+    }
+    let blocks: Vec<i64> = []
+    for b in deps.dependents(c, t.id)? { blocks.push(b.seq) }
+    if !blocks.is_empty() { out.push("blocks    ${std.text.join(board.marked(blocks), ", ")}\n") }
+    out.push(row("files     ", scopes.patterns(c, t.id)?))
+    out.push(row("requires  ", labels.requirements(c, t.id)?))
+    out.push(row("tags      ", labels.tags(c, t.id)?))
+    if t.review { out.push("review    on finishing, by another harness\n") }
+    for r in recusals.of_task(c, t.id)? { out.push("recused   ${r.describe()}\n") }
+    // What reviews said of this work, and what this one said if it is one.
+    let judged = verdicts.on_task(c, seq)?
+    if !judged.is_empty() {
+        out.push("verdict   ${judged[judged.len() - 1].describe()}")
+        if judged.len() > 1 { out.push(", verdict ${judged.len()} on this work") }
+        out.push("\n")
+    }
+    for given in verdicts.of_review(c, seq)? { out.push("verdict   ${given.verdict} on task ${given.task_seq}, delivered by this review\n") }
+    for conflict in ready.conflicts { out.push("overlap   ${conflict.describe()}\n") }
+    // `files` is what somebody said would happen, `changed` what did.
+    if (sightings.footprint(c, t.id) ?? .Unwatched).describe(live) is .Some(sentence) { out.push("changed   $sentence\n") }
+    for seen in (sightings.touched(c, t.id) ?? []) { out.push("          ${seen.describe()}\n") }
+    for found in (sightings.contention(c, t.id) ?? []) { out.push("contended ${found.describe()}\n") }
+    for held in (sightings.tenures(c, t.id) ?? []) { out.push("held      ${held.label()}\n") }
+
+    if !t.body.trim().is_empty() { out.push("\n${t.body.trim_end()}\n") }
+    if t.result is .Some(result) { out.push("\nresult: $result\n") }
+
+    let trail = audit.recent(c, t.id, 20)?
+    if !trail.is_empty() {
+        out.push("\nhistory\n")
+        for e in trail {
+            out.push("  ${text.pad_left(text.age_phrase(e.at, now), 9)}  ${text.pad(e.kind, 13)} ${e.actor}")
+            if !e.detail.is_empty() { out.push("  ${text.truncate(e.detail, 72)}") }
+            out.push("\n")
+        }
+    }
+
+    let learned = memory.on_task(c, t.id)?
+    if !learned.is_empty() {
+        let w = s.footing_of(t.project)
+        out.push("\nassertions recorded on this task\n")
+        for fact in learned {
+            out.push("  - ${text.truncate(fact.content, 88)}\n")
+            if doubt(footing.standing(c, w, t.project, fact.id)) is .Some(why) { out.push("    $why\n") }
+        }
+    }
+    let elsewhere: str = ""
+    for item in recall.bearing_on(c, t, s.config.recall_cap().to_u64())? {
+        if item.strength > 0 { elsewhere.push("  - ${text.truncate(item.assertion.content, 88)}\n    ${item.why}\n") }
+    }
+    if !elsewhere.is_empty() { out.push("\nrecalled from earlier work\n$elsewhere") }
+    out
+}
+
+priv fn row(label: str, items: Vec<str>) -> str { if items.is_empty() { "" } else { "$label${std.text.join(items, ", ")}\n" } }
+
+/// Why a fact needs checking before anybody relies on it, when it does.
+pub fn doubt(standing: Option<model.Standing>) -> Option<str> {
+    if standing is .Some(found) && found.needs_checking() { return found.describe() }
+    .None
+}
+
+/// Whether a task can be claimed now and, if not, everything in the way.
+/// The verdict comes first and the evidence after it.
+pub fn why(s: session.Session, seq: i64) needs { hird.World } fails { db.Refused } { hird.say(reasons(s, seq)?) }
+
+pub fn reasons(s: session.Session, seq: i64) -> str needs { session.Live } fails { db.Refused } {
+    let c = s.c
+    // This also returns a lapsed lease to the pool, as a claim would.
+    let ready = tasks.readiness(c, seq, s.config.holds_for_review)?
+    let t = tasks.get(c, seq)?
+    let now = std.sys.Clock.wall()
+    let out = "#$seq ${t.title}\nstatus    ${t.status}\n"
+    if model.is_active(t.status) {
+        out.push("claimable no — held by ${t.claimed_by ?? "?"}")
+        if t.lease_expires_at is .Some(expires) { out.push(", ${text.lease_remaining(expires, now)}") }
+        out.push("\n")
+        return out
+    }
+    if model.is_terminal(t.status) {
+        out.push("claimable no — ${t.status}; hird reopen $seq returns it to the pool\n")
+        return out
+    }
+    let question = questions.unanswered(c, t.id)?
+    let standing_down = recess.current(c, t.project)?
+    // A bar over work nobody has done stops nobody yet.
+    let bars: Vec<model.Recusal> = []
+    let barred: Vec<str> = []
+    for r in recusals.of_task(c, t.id)? {
+        if r.worker is .Some(worker) {
+            barred.push(identity.harness_of(worker).clone())
+            bars.push(r.clone())
+        }
+    }
+    let required = labels.requirements(c, t.id)?
+    let refuses = s.config.refuse_conflicts
+
+    // What refuses a claim outright, in the order a claim checks it.
+    let stops: Vec<str> = []
+    if standing_down is .Some(_) { stops.push("hird resume — the queue is in recess") }
+    if question is .Some(_) { stops.push("an answer") }
+    let unfinished: Vec<i64> = []
+    let reviews: Vec<i64> = []
+    for b in ready.blockers {
+        if b.status == "done" && b.pending_review is .Some(review) { reviews.push(review) } else { unfinished.push(b.seq) }
+    }
+    if !unfinished.is_empty() { stops.push(std.text.join(board.marked(unfinished), ", ")) }
+    if !reviews.is_empty() { stops.push("the verdict of review ${std.text.join(board.marked(reviews), ", ")}") }
+    if refuses && !ready.conflicts.is_empty() { stops.push("the overlap below to clear") }
+
+    // What narrows who may claim it.
+    let caveats: Vec<str> = []
+    if !barred.is_empty() { caveats.push("not by ${std.text.join(barred, " or ")}") }
+    if !required.is_empty() { caveats.push("only by a harness advertising ${std.text.join(required, ", ")}") }
+    if !refuses && !ready.conflicts.is_empty() && s.config.dispatch_avoids_conflicts {
+        caveats.push("task_next passes it over while the overlap lives; claiming it by number still works")
+    }
+    if stops.is_empty() {
+        out.push("claimable yes${if caveats.is_empty() { "" } else { " — ${std.text.join(caveats, "; ")}" }}\n")
+    } else {
+        out.push("claimable no — waiting on ${std.text.join(stops, " and ")}\n")
+        for caveat in caveats { out.push("and then   $caveat\n") }
+    }
+
+    if standing_down is .Some(r) { out.push("recess    the human stood this queue down${r.quoted_reason()}, ${text.age_phrase(r.at, now)}\n") }
+    if question is .Some(q) {
+        out.push("awaits    ${q.question}\n          asked by ${q.asked_by} ${text.age_phrase(q.asked_at, now)} — hird answer $seq <ANSWER>\n")
+    }
+    if !ready.blockers.is_empty() { out.push(waits(ready.blockers)) }
+    for r in bars { out.push("recused   ${r.describe()}\n") }
+    out.push(row("requires  ", required))
+    for conflict in ready.conflicts { out.push("overlap   ${conflict.describe()}\n") }
+    if refuses && !ready.conflicts.is_empty() {
+        out.push("          path_conflicts = \"refuse\": a claim is rejected while the overlap lives\n")
+    }
+    out
+}
+
+/// What an agent claiming the task would be told that earlier work learned.
+priv fn recalled(s: session.Session, seq: i64, limit: u64) needs { hird.World } fails { db.Refused } {
+    let found = recall.of_task(s.c, s.footing(), tasks.get(s.c, seq)?, limit)?
+    if found.is_empty() { return hird.say("nothing recorded so far touches task $seq\n") }
+    let now = std.sys.Clock.wall()
+    let out: str = ""
+    for item in found {
+        out.push("${item.assertion.content}\n    ${item.why}  (${item.assertion.actor}, ${text.age_phrase(item.assertion.created_at, now)})\n")
+        if doubt(item.standing) is .Some(why) { out.push("    $why\n") }
+        if item.corroboration is .Some(voices) { out.push("    $voices\n") }
+    }
+    hird.say(out)
+}
+
+/// The brief a claim would hand over, as a document for somebody who cannot
+/// reach the queue.
+priv fn brief(s: session.Session, seq: i64) needs { hird.World } fails { db.Refused } {
+    let c = s.c
+    let t = tasks.get(c, seq)?
+    let live = model.is_active(t.status)
+    let out = "# Task #$seq: ${t.title}\n\n<!-- hird show --brief, ${text.first_chars(text.now(), 10)}. Everything the queue would hand an agent on\nclaiming this task. Report back through any harness registered with\nhird, or hand the result to whoever can. -->\n\n"
+    let facts: Vec<str> = ["**status** ${t.status}"]
+    if t.claimed_by is .Some(holder) { facts.push("**held by** $holder") }
+    if t.priority != 0 { facts.push("**priority** ${t.priority}") }
+    if groups.of_task(c, t.id)? is .Some(path) { facts.push("**group** $path") }
+    let required = labels.requirements(c, t.id)?
+    if !required.is_empty() { facts.push("**requires** ${std.text.join(required, ", ")}") }
+    let tags = labels.tags(c, t.id)?
+    if !tags.is_empty() { facts.push("**tags** ${std.text.join(tags, ", ")}") }
+    if t.review { facts.push("**review** on finishing, by another harness") }
+    for r in recusals.of_task(c, t.id)? { facts.push("**recused** ${r.describe()}") }
+    out.push("${std.text.join(facts, "  \n")}\n\n## Instructions\n\n")
+    out.push(if t.body.trim().is_empty() { "_No body beyond the title._\n" } else { "${t.body.trim()}\n" })
+
+    let ready = tasks.readiness(c, seq, s.config.holds_for_review)?
+    if !ready.blockers.is_empty() {
+        out.push("\n## Still waiting for\n\n")
+        for b in ready.blockers {
+            out.push(if b.status == "done" && b.pending_review is .Some(review) {
+                "- #${b.seq} ${b.title} (done, under review $review)\n"
+            } else {
+                "- #${b.seq} ${b.title} (${b.status})\n"
+            })
+        }
+    }
+    let ground = deps.ground(c, t.id)?
+    if !ground.is_empty() {
+        out.push("\n## Builds on\n\n")
+        for g in ground {
+            out.push("- **#${g.seq} ${g.title}** — ${g.standing.describe()}\n")
+            let result = (g.result ?? "").trim()
+            if !result.is_empty() { out.push("  ${result.replace("\n", "\n  ")}\n") }
+        }
+    }
+    let asked = questions.history(c, t.id)?
+    if !asked.is_empty() {
+        out.push("\n## Questions\n\n")
+        for q in asked {
+            out.push("- **Q** ${q.question.trim()}\n")
+            out.push(if q.answer is .Some(answer) { "  **A** ${answer.trim()}\n" } else { "  _unanswered — `hird answer $seq <ANSWER>`_\n" })
+        }
+    }
+    let judged = verdicts.on_task(c, seq)?
+    if !judged.is_empty() { out.push("\n## Verdict\n\n${judged[judged.len() - 1].describe()}\n") }
+
+    let patterns = scopes.patterns(c, t.id)?
+    let touched = sightings.touched(c, t.id) ?? []
+    if !patterns.is_empty() || !touched.is_empty() {
+        out.push("\n## Files\n\n")
+        if !patterns.is_empty() {
+            out.push("Declared:\n")
+            for pattern in patterns { out.push("- `$pattern`\n") }
+        }
+        if !touched.is_empty() {
+            let mark = (sightings.footprint(c, t.id) ?? .Unwatched).describe(live)
+            out.push(if mark is .Some(sentence) { "\nAlready moved under this task ($sentence):\n" } else { "\nAlready moved under this task:\n" })
+            for seen in touched { out.push("- `${seen.path}` (${seen.kind})\n") }
+        }
+        for found in (sightings.contention(c, t.id) ?? []) { out.push("\n> ${found.describe()}\n") }
+    }
+
+    let known = recall.of_task(c, s.footing_of(t.project), t, s.config.recall_cap().to_u64())?
+    if !known.is_empty() {
+        out.push("\n## What earlier work learned\n\n")
+        for item in known {
+            let notes: Vec<str> = [item.why.clone()]
+            if doubt(item.standing) is .Some(why) { notes.push("re-check: $why") }
+            if item.corroboration is .Some(voices) { notes.push(voices.clone()) }
+            out.push("- ${item.assertion.content.trim()}\n  — ${std.text.join(notes, "; ")}\n")
+        }
+    }
+    out.push("\n## Reporting back\n\nThrough a harness that has hird: `task_claim $seq`, then `task_complete $seq` with a result, or `task_release $seq` with a question. Facts worth keeping go in with `mem_store`, naming the files they were read off.\n")
+    hird.say(out)
+}
+
+/// One file's history across the queue: who said they would change it, who
+/// did, and what was learned there.
+priv fn blame(s: session.Session, raw: str) needs { hird.World } fails { db.Refused } {
+    let path = raw.trim()
+    while path.starts_with("./") { path = path[2..].clone() }
+    while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    if path.is_empty() { fail db.Refused { msg: "blame wants a project-relative path, as `hird show` lists them" } }
+    let now = std.sys.Clock.wall()
+    let here: Option<str> = .Some(s.project.clone())
+    let out = "$path\n"
+
+    let files = scopes.declared(s.c, here)?
+    let declared: str = ""
+    for seq in files.keys() {
+        let via: Vec<str> = []
+        for pattern in (files.lookup(seq) ?? []) { if glob.matches(pattern, path) { via.push(pattern.clone()) } }
+        if via.is_empty() { continue }
+        let t = tasks.get(s.c, seq)?
+        declared.push("  #${text.pad("$seq", 4)} ${text.pad(t.status, 12)} ${text.truncate(t.title, 40)}${held(t.claimed_by)}   via ${std.text.join(via, ", ")}\n")
+    }
+    if !declared.is_empty() { out.push("declared by\n$declared") }
+
+    let touches = sightings.history_of(s.c, s.project, path)?
+    if !touches.is_empty() { out.push("changed under\n") }
+    for touch in touches {
+        let round = if touch.round is .Some(n) { " round $n" } else { "" }
+        out.push("  #${text.pad("${touch.seq}", 4)} ${text.pad(touch.status, 12)} ${text.truncate(touch.title, 40)}$round${held(touch.holder)}   ${touch.kind}, ${text.age_phrase(touch.last_seen, now)}\n")
+    }
+
+    let known = memory.tied_to(s.c, s.project, path)?
+    if !known.is_empty() { out.push("on record\n") }
+    for one in known {
+        let standing = if footing.standing(s.c, s.footing(), s.project, one.fact.id) is .Some(found) { found.name() } else { "unchecked" }
+        out.push("  - ${text.truncate(one.fact.content, 88)}\n    $standing; ${one.fact.actor} recorded it ${text.age_phrase(one.at, now)}\n")
+    }
+    if declared.is_empty() && touches.is_empty() && known.is_empty() {
+        out.push("  nothing on record: no task declared it, the witness never saw it move, and no assertion is anchored to it\n")
+    }
+    hird.say(out)
+}
+
+priv fn held(holder: Option<str>) -> str { if holder is .Some(who) { ", $who" } else { "" } }
+
+/// The diff of what moved under a task, or during one of its past holdings.
+pub fn diff(s: session.Session, seq: i64, only: Option<str>, round: Option<i64>) needs { hird.World } fails { db.Refused } {
+    let t = tasks.get(s.c, seq)?
+    let .Some(w) = s.witness_of(t.project) else {
+        fail db.Refused { msg: "hird is not watching ${t.project} — no git repository there, or the witness is off — so there is no diff to show" }
+    }
+    // Look at the disk first, unless the holding is already over.
+    if round is .None { let _ = try w.sweep(s.c, t.project, "", session.HUMAN) }
+    let found = exhibit.holding(s.c, t, round)?
+    let during = if round is .Some(n) { " in holding $n" } else { "" }
+    if only is .Some(path) {
+        let kept: Vec<model.Observed> = []
+        for change in found.changes { if change.path == path { kept.push(change.clone()) } }
+        if kept.is_empty() { return hird.say("the witness saw nothing move at $path under task $seq$during\n") }
+        found.changes = kept
+    }
+    let out = exhibit.render(s.c, w, found.baseline, found.changes, round is .None && model.is_active(t.status))
+    hird.say(if out.trim().is_empty() { "nothing moved under task $seq$during while the witness was watching\n" } else { out })
+}
+
+pub struct Rescue {
+    pub seq: i64
+    pub path: str
+    pub baseline: bool
+    pub round: Option<i64>
+    pub to: Option<str>
+    pub force: bool
+}
+
+/// Bring back a version of a file as it stood under a task.
+pub fn salvage(s: session.Session, r: Rescue) needs { hird.World } fails { db.Refused } {
+    let t = tasks.get(s.c, r.seq)?
+    let .Some(w) = s.witness_of(t.project) else {
+        fail db.Refused { msg: "hird is not watching ${t.project} — no git repository there, or the witness is off — so nothing was kept to salvage" }
+    }
+    if r.round is .None { let _ = try w.sweep(s.c, t.project, "", session.HUMAN) }
+    let content = exhibit.salvage(s.c, w, r.seq, r.path, exhibit.holding(s.c, t, r.round)?, r.baseline)?
+    let .Some(dest) = r.to else {
+        // Just the bytes, so they can go straight into a file or a pipe.
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(content) ?? false
+        return
+    }
+    if (std.sys.Fs.exists(dest) ?? false) && !r.force {
+        fail db.Refused { msg: "$dest already exists; --force to say you meant to overwrite it" }
+    }
+    let above = std.path.parent(dest) ?? ""
+    if !above.is_empty() {
+        std.sys.Fs.make_dir_all(above) catch { std.sys.IoError { .. } => { fail db.Refused { msg: "creating $above failed" } } }
+    }
+    let size = content.len()
+    std.sys.Fs.write(dest, content) catch { std.sys.IoError { .. } => { fail db.Refused { msg: "writing $dest failed" } } }
+    let which = if r.round is .Some(n) {
+        if r.baseline { "as it stood when holding $n began" } else { "as the witness last saw it under holding $n" }
+    } else if r.baseline { "as it stood when the task was claimed" } else { "as the witness last saw it under the task" }
+    hird.say("salvaged ${r.path} $which — $size bytes into $dest\n")
+}

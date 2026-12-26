@@ -37,7 +37,12 @@ pub fn main() -> u8 {
         // With nothing to do, say what there is to do.
         if args.is_empty() { args.push("--help") }
         try {
-            run(cli.parse<options.Hird>(args)?)?
+            let said = cli.parse<options.Hird>(args)?
+            if options.missing(said.command) is .Some(refusal) {
+                std.sys.Stdio.eprintln(refusal)
+                return 2
+            }
+            run(said)?
             0
         } catch {
             cli.Usage { message, code, .. } => {

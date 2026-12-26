@@ -1,0 +1,112 @@
+/// `hird mem`: the assertion memory from the command line.
+namespace facts
+
+pub fn command(s: session.Session, cmd: options.MemCommand) needs { hird.World } fails { db.Refused } {
+    match cmd {
+        .Add { content, tags, task, paths } => add(s, content, tags, task, paths)?
+        .Search { query, limit, all_projects, include_superseded } => {
+            search(s, memory.Query { words: query.clone(), project: s.scope(all_projects), limit: std.num.max(std.num.min(limit, 500), 1).to_i64(), superseded: include_superseded })?
+        }
+        .Standing { shaky, all_projects } => standing(s, shaky, s.scope(all_projects))?
+        .Export { path, firm } => export(s, path, firm)?
+    }
+}
+
+priv fn add(s: session.Session, content: str, tags: str, task: Option<i64>, paths: Vec<str>) needs { hird.World } fails { db.Refused } {
+    let kept = memory.record(s.c, s.project, content, tags, session.HUMAN, task)?
+    let id = kept.assertion.id
+    let task_id: Option<str> = .None
+    if task is .Some(seq) && (try tasks.get(s.c, seq)) is .Ok(found) { task_id = .Some(found.id.clone()) }
+    let anchored = footing.anchor(s.c, s.footing(), id, footing.ground(s.c, task_id, paths))?
+    let out = "$id\n"
+    if kept.affirmed { out.push("  already on record — affirmed, not duplicated${if anchored.is_empty() { "" } else { " and re-anchored" }}\n") }
+    if !anchored.is_empty() { out.push("  anchored to ${std.text.join(anchored, ", ")}\n") }
+    hird.say(out)
+}
+
+priv fn search(s: session.Session, q: memory.Query) needs { hird.World } fails { db.Refused } {
+    let hits = memory.search(s.c, q)?
+    if hits.is_empty() { return hird.say("no assertions\n") }
+    let now = std.sys.Clock.wall()
+    let out: str = ""
+    for fact in hits {
+        let found = footing.standing(s.c, s.footing(), s.project, fact.id)
+        let meta: Vec<str> = [fact.actor.clone(), text.age_phrase(fact.created_at, now)]
+        if !fact.tags.is_empty() { meta.push("#${fact.tags.replace(",", " #")}") }
+        if fact.superseded_by is .Some(_) { meta.push("superseded") }
+        if found is .Some(standing) { meta.push(standing.name()) }
+        if q.project is .None { meta.push(fact.project.clone()) }
+        out.push("${fact.content}\n    ${fact.id}  ${std.text.join(meta, "  ")}\n")
+        // Only a fact worth checking explains itself.
+        if show.doubt(found) is .Some(why) { out.push("    $why\n") }
+    }
+    hird.say(out)
+}
+
+/// What the memory still stands on. Each project is measured against its own
+/// tree, not the one the command was run from.
+priv fn standing(s: session.Session, shaky_only: bool, project: Option<str>) needs { hird.World } fails { db.Refused } {
+    if s.footing() is .None && project is .Some(_) {
+        return hird.say("no footing here: assertions are only anchored to files in a git checkout with `memory_footing` on\n")
+    }
+    let anchored = memory.anchored(s.c, project)?
+    if anchored.is_empty() { return hird.say("no anchored assertions\n") }
+    let now = std.sys.Clock.wall()
+    let trees: std.Map<str, Option<eyes.Witness>> = std.Map.new()
+    let counts: std.Map<str, i64> = std.Map.new()
+    let out: str = ""
+    for fact in anchored {
+        if !trees.contains(fact.project) { trees.insert(fact.project.clone(), s.footing_of(fact.project)) }
+        let found = footing.standing(s.c, trees.lookup(fact.project) ?? .None, fact.project, fact.id) ?? .Unanchored
+        counts.insert(found.name(), (counts.lookup(found.name()) ?? 0) + 1)
+        if shaky_only && !found.needs_checking() { continue }
+        out.push("${text.pad(found.name(), 9)} ${text.truncate(fact.content, 78)}\n")
+        out.push("    ${fact.id}  ${fact.actor}  ${text.age_phrase(fact.created_at, now)}")
+        if project is .None { out.push("  ${fact.project}") }
+        out.push("\n    ${std.text.join(found.paths(), ", ")}\n")
+        if show.doubt(.Some(found.clone())) is .Some(why) { out.push("    $why\n") }
+        if footing.corroboration(s.c, fact) is .Some(voices) { out.push("    $voices\n") }
+    }
+    if out.is_empty() { out.push("nothing shaky: every anchored assertion still checks out\n") }
+    let summary: Vec<str> = []
+    for name in text.sorted_unique(counts.keys()) { summary.push("${counts.lookup(name) ?? 0} $name") }
+    out.push("\n${anchored.len()} anchored: ${std.text.join(summary, ", ")}\n")
+    hird.say(out)
+}
+
+/// The project's facts as Markdown, oldest first so that a later export adds
+/// to an earlier one.
+priv fn export(s: session.Session, path: Option<str>, firm_only: bool) needs { hird.World } fails { db.Refused } {
+    let wanted: Option<str> = .None
+    if path is .Some(raw) {
+        let .Some(clean) = glob.normalize(raw) else {
+            fail db.Refused { msg: "--path ${text.quoted(raw)} is not a usable glob; try src/**, or a literal path" }
+        }
+        wanted = .Some(clean.clone())
+    }
+    if firm_only && s.footing() is .None {
+        fail db.Refused { msg: "--firm needs a watched tree to check anchors against; run inside the project's git checkout, or export without it" }
+    }
+    let all = memory.search(s.c, memory.Query { words: "", project: .Some(s.project.clone()), limit: 10_000, superseded: false })?
+    all.sort_by_key { fact => (fact.created_at.clone(), fact.id.clone()) }
+    let listed: str = ""
+    for fact in all {
+        let files = memory.footing_of(s.c, s.project, fact.id)?
+        if wanted is .Some(pattern) {
+            let named = false
+            for file in files { if glob.intersects(pattern, file) { named = true } }
+            if !named { continue }
+        }
+        let found = footing.standing(s.c, s.footing(), s.project, fact.id) ?? .Unanchored
+        if firm_only && found.name() != "firm" { continue }
+        listed.push("- ${fact.content.trim()}\n")
+        let notes: Vec<str> = []
+        if !files.is_empty() { notes.push("`${std.text.join(files, "`, `")}`") }
+        if found.name() == "shaky" { notes.push("re-check: the ground under this has moved since") }
+        if found.name() == "orphaned" { notes.push("re-check: the files this was read off are gone") }
+        if footing.corroboration(s.c, fact) is .Some(voices) { notes.push(voices.clone()) }
+        if !notes.is_empty() { listed.push("  — ${std.text.join(notes, "; ")}\n") }
+    }
+    if listed.is_empty() { return hird.say("nothing to export; hird mem add is how facts get here\n") }
+    hird.say("## What earlier work here learned\n\n<!-- hird mem export, ${text.first_chars(text.now(), 10)}. Facts recorded by agents working this\nproject, each anchored to the files it was read off. One marked\n\"re-check\" has had that ground rewritten since it was learned. -->\n\n$listed")
+}

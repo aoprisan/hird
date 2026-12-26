@@ -446,6 +446,22 @@ pub struct Hird {
 
 @derive(cli.Value, Copy, Eq) pub enum UsageHook { ClaudeCode, Codex, Gemini, Opencode, Copilot }
 
+priv fn wanted(usage: str, name: str) -> Option<str> {
+    .Some("error: the following required arguments were not provided:\n  $name\n\nUsage: hird $usage\n\nFor more information, try '--help'.")
+}
+
+/// The refusal for a list a command cannot do without: `std.cli` lets an
+/// empty one through.
+pub fn missing(command: Command) -> Option<str> {
+    match command {
+        .Group(.Put { seqs, .. }) => if seqs.is_empty() { wanted("group put <PATH> <SEQS>...", "<SEQS>...") } else { .None }
+        .Group(.Take { seqs }) => if seqs.is_empty() { wanted("group take <SEQS>...", "<SEQS>...") } else { .None }
+        .Dep(.Add { needs: on, .. }) => if on.is_empty() { wanted("dep add --needs <SEQ> <SEQ>", "--needs <SEQ>") } else { .None }
+        .Dep(.Rm { needs: on, .. }) => if on.is_empty() { wanted("dep rm --needs <SEQ> <SEQ>", "--needs <SEQ>") } else { .None }
+        _ => .None
+    }
+}
+
 /// The hidden commands are other spellings of ones that are listed.
 priv const ALIASES: [(str, str, str); 7] = [
     ("why", "show", "--why"), ("blame", "show", ""), ("digest", "events", "--digest"), ("handoff", "show", "--brief")
