@@ -1,0 +1,246 @@
+/// `hird-server`: the central queue, for people on several machines. It
+/// speaks MCP over HTTP, so it is a program of its own and `hird` links none
+/// of what it needs for that.
+namespace central
+
+/// What the server may reach.
+priv bundle World = { session.Live, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.os.Libc }
+
+/// Which session each open stream belongs to.
+priv struct Listening { streams: Vec<(http.ConnId, str)> = [] }
+
+/// Every request goes to the fleet, whatever its path.
+priv layer Front(crew: std.sync.Shared<std.sync.Mutex<fleet.Fleet>>, open: std.sync.Shared<std.sync.Mutex<Listening>>): http.StreamApp needs { session.Live, std.sys.Net } {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } { () }
+
+    fn check_head(req: http.Request) -> http.HeadVerdict {
+        if req.head.content_length <= streamable.MAX_BODY { return http.HeadVerdict.for_head(req.head) }
+        let ask = asked(req)
+        ask.too_long = true
+        let said = std.sync.Shared.with_mutex(crew) { mut f => f.answer(ask) }
+        let out = http.Response.text(said.status, said.body.clone())
+        for (name, value) in said.headers {
+            out = if name == "content-type" { out.with_content_type(value) } else { out.with_added_header(name, value) }
+        }
+        .Reply(out)
+    }
+
+    fn handle(id: http.ConnId, mut req: http.Request, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> http.StreamAction {
+        let ask = asked(req)
+        let said = std.sync.Shared.with_mutex(crew) { mut f => f.answer(ask) }
+        let head = http.begin_response(mut tx, said.status, date)
+        for (name, value) in said.headers { head.header(mut tx, name, value) }
+        if said.open is .Some(name) {
+            std.sync.Shared.with_mutex(open) { mut l => l.streams.push((id, name.clone())) }
+            head.header(mut tx, "connection", "close")
+            head.finish_headers(mut tx)
+            tx.push_str(said.body)
+            return .StartSse(http.SseConfig { heartbeat_ms: 15_000 })
+        }
+        if close { head.header(mut tx, "connection", "close") }
+        let body = head.begin_body_sized(mut tx, said.body.len())
+        if ask.method != "HEAD" { tx.push_str(said.body) }
+        body.finish(mut tx)
+        .Respond
+    }
+
+    fn on_stream_close(id: http.ConnId, _reason: http.StreamCloseReason) {
+        std.sync.Shared.with_mutex(open) { mut l => l.streams = [pair.clone() for pair in l.streams if pair.0 != id] }
+    }
+
+    fn on_upgrade_detach(move detached: http.DetachedConn) { detached.close() }
+}
+
+/// A request in the terms the fleet answers.
+priv fn asked(req: http.Request) -> streamable.Ask {
+    let raw = req.rx.view_of()
+    let span = req.head.headers
+    let headers: Vec<(str, str)> = []
+    for line in lossy(raw[span.off.to_u64()..(span.off + span.len).to_u64()]).split("\r\n") {
+        let name = text.before(line, ":").clone()
+        if name.len() < line.len() { headers.push((std.text.ascii_lower_str(name.clone()), line[name.len() + 1..].trim().clone())) }
+    }
+    streamable.Ask {
+        method: http.method_name(req.method()).clone(), path: lossy(req.path()), query: lossy(req.query())
+        headers, body: req.body_bytes().to_vec()
+    }
+}
+
+priv fn lossy(raw: [u8]) -> str { std.bytes.Bytes.from_vec(raw.to_vec()).into_str_lossy() }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, db.Sq, std.tasks.PoolTasks, std.os.Libc } {
+        try {
+            match central_options.parse(std.os.args())? {
+                .Show { text } => hird.say(text)
+                .Serve { serve } => run(serve)?
+                .Quickstart { start } => begin(start)?
+            }
+            0
+        } catch {
+            central_options.Usage { msg } => { std.sys.Stdio.eprintln(msg); 2 }
+            db.Refused { msg } => { std.sys.Stdio.eprintln("Error: $msg"); 1 }
+        }
+    }
+}
+
+priv fn run(o: central_options.Serve) needs { World, std.tasks.Tasks } fails { db.Refused } {
+    let who = roster.load(o.roster)?
+    let settings = settings()?
+    let db_path = o.db ?? identity.env("HIRD_DB") ?? config.default_db()
+    serve(plan(who, db_path, settings, o.bind, o.port)?, .None)?
+}
+
+priv fn settings() -> config.Config needs { std.sys.Fs, std.sys.Env } fails { db.Refused } {
+    config.load(config.default_path()) catch { config.Bad { msg } => { fail db.Refused { msg } } }
+}
+
+/// Set a factory up, or find it, say what to do with it, and serve it.
+priv fn begin(o: central_options.Quickstart) needs { World, std.tasks.Tasks } fails { db.Refused } {
+    let ready = quickstart.prepare(o)?
+    if !o.tour { hird.say("${ready.guide}\n") }
+    if o.no_serve {
+        hird.say("Not serving (--no-serve). Start it with:\n\n    hird-server --roster ${ready.roster} --db ${ready.db} --bind ${o.bind} --port ${o.port}\n\n")
+        return
+    }
+    let who = roster.load(ready.roster)?
+    // The server reads no one's working tree: the agents may be anywhere.
+    let quiet = settings()?
+    quiet.witness = false
+    if !o.tour { hird.say(SERVING) }
+    let made = plan(who, ready.db, quiet, o.bind, o.port)?
+    if !o.tour { return serve(made, .None)? }
+    let .Some(playground) = ready.playground else {
+        fail db.Refused { msg: "the tour plays the sample release, which only a playground has: drop --project, or pass a --dir of its own" }
+    }
+    // The directory as it was named, so the commands shown are ones to type.
+    let dir = if o.dir.starts_with("/") || o.dir == "." || o.dir.starts_with("./") { o.dir.clone() } else { "./${o.dir}" }
+    serve(made, .Some(tour.Tour { host: "${o.bind}:${o.port}", crew: ready.crew, dir, playground }))?
+}
+
+const SERVING: str = "Serving. Leave this running; Ctrl-C stops it.\n\n"
+
+/// Everything a server is made of, before it listens.
+priv struct Plan {
+    who: roster.Roster
+    db_path: str
+    settings: config.Config
+    fleet: fleet.Fleet
+    bind: str
+    port: u16
+}
+
+priv fn plan(who: roster.Roster, db_path: str, settings: config.Config, bind: str, port: u16) -> Plan needs { session.Live } fails { db.Refused } {
+    let c = db.connect(db_path)?
+    Plan { fleet: fleet.assemble(who, c, db_path, settings)?, who: who.clone(), db_path: db_path.clone(), settings: settings.clone(), bind: bind.clone(), port }
+}
+
+/// Listen, and answer until Ctrl-C. A tour is played while the server
+/// answers, against the same fleet the port reaches.
+priv fn serve(p: Plan, playing: Option<tour.Tour>) needs { World, std.tasks.Tasks } fails { db.Refused } {
+    let crew = std.sync.Shared.new_mutex(p.fleet.clone())
+    defer std.sync.Shared.release_mutex(move crew)
+    let is_fresh = if playing is .Some(t) { t.can_start(crew)? } else { false }
+    let listener = listen(p)?
+    defer std.sys.Net.close_quiet(move listener)
+    // The signal is watched before anything else runs, so no thread takes it.
+    let signals = std.sys.Signals.open([.Int]) catch { std.sys.IoError { kind, .. } => { fail failed(kind) } }
+    defer { let _ = try std.sys.Signals.close(move signals) }
+    // Whether there is no tour, or none any more.
+    let is_over = std.sync.Shared.new_atomic<bool>(!is_fresh)
+    defer std.sync.Shared.release_atomic(move is_over)
+    let .Some(t) = playing else { return answer(crew, listener, signals, is_over)? }
+    if !is_fresh {
+        hird.say("\nThe tour starts from a fresh sample, and #1 in ${t.dir} has moved on already. For the tour again: hird-server quickstart --tour --dir <a new directory>\n\nWhat to do with this factory is in ${t.dir}/GUIDE.md.\n\n$SERVING")
+        return answer(crew, listener, signals, is_over)?
+    }
+    let said = scope {
+        let played = fork { provide { std.sys.Env.Snapshot } { lead(t, crew, is_over) } }
+        let said = try answer(crew, listener, signals, is_over)
+        std.tasks.Task.join_ok(move played)
+        said
+    }
+    said?
+}
+
+/// Play the tour. One that cannot go on ends the server too.
+priv fn lead(t: tour.Tour, crew: std.sync.Shared<std.sync.Mutex<fleet.Fleet>>, is_over: std.sync.Shared<std.sync.Atomic<bool>>) needs { session.Live, std.sys.Stdio, std.os.Libc } {
+    t.play(crew, true) catch {
+        db.Refused { msg } => {
+            std.sys.Stdio.eprintln("Error: $msg")
+            std.os.exit(1)
+        }
+    }
+    hird.say(SERVING)
+    std.sync.Shared.with(is_over) { flag => flag.store(true, .Release) }
+}
+
+/// Answer requests until Ctrl-C. While a tour is on there is nothing to wait
+/// for: it may be waiting for Enter, and every move it made is already kept.
+priv fn answer(crew: std.sync.Shared<std.sync.Mutex<fleet.Fleet>>, listener: std.os.Fd, signals: std.sys.SignalWatcher, is_over: std.sync.Shared<std.sync.Atomic<bool>>) needs { World } fails { db.Refused } {
+    let open = std.sync.Shared.new_mutex(Listening {})
+    defer std.sync.Shared.release_mutex(move open)
+    provide { Front(crew, open) } {
+        try {
+            let router = http.compile_stream_app()?
+            let options = http.ServeOptions { config: http.Config { max_body: streamable.MAX_BODY + 1, max_chunked_wire: 2 * streamable.MAX_BODY }, tick_ms: .Some(5_000) }
+            let (cycle, reactor, transport) = http.SignalCycle.open(listener, signals, options)?
+            defer { cycle.close(mut reactor); reactor.close_sockets(transport) }
+            while !reactor.is_drained() {
+                let now = cycle.begin(mut reactor, mut transport, signals)?
+                if reactor.is_draining() && !std.sync.Shared.with(is_over, { flag => flag.load(.Acquire) }) {
+                    hird.say("\n")
+                    std.os.exit(0)
+                }
+                http.Reactor.dispatch_stream_service_sockets(mut reactor, transport, router, now)?
+                let ended = std.sync.Shared.with_mutex(crew) { mut f => f.take_ended() }
+                for id in ended {
+                    let streams = std.sync.Shared.with_mutex(open) { mut l => [pair.0 for pair in l.streams if pair.1 == id] }
+                    for stream in streams { reactor.close_stream_sockets(transport, stream) }
+                }
+                cycle.end(mut reactor, mut transport, now, .Continue)
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => { fail failed(kind) }
+            _ => { fail db.Refused { msg: "the server's routes conflict" } }
+        }
+    }
+}
+
+priv fn failed(kind: std.sys.IoKind) -> db.Refused { db.Refused { msg: roster.reason(kind) } }
+
+/// Bind the port and say what is being served there.
+priv fn listen(p: Plan) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { db.Refused } {
+    let (listener, at) = bound(p.bind, p.port)?
+    let port = std.sys.Net.local_port(listener) ?? p.port
+    let addr = at.with_port(port).text()
+    let out = "hird-server on http://$addr  (${p.who.workers.len()} in the roster)\ndatabase: ${p.db_path}\n"
+    out.push("watch:    http://$addr/watch  (read-only; asks for a roster token)\n")
+    if p.who.factory is .Some(rules) {
+        out.push("factory: on (max_attempts ${rules.max_attempts}, CI to merge ${rules.require_ci_to_merge}, CI before review ${rules.require_ci_before_review})\n")
+    }
+    if p.settings.witness {
+        out.push("note: the witness is on, and it reads this host's working tree — nobody's checkout. Set `witness = false` for a shared queue.\n")
+    }
+    hird.say(out)
+    listener
+}
+
+/// The first of the host's addresses that can be listened on.
+priv fn bound(host: str, port: u16) -> (std.os.Fd, std.sys.SocketAddr) needs { std.sys.Net, std.sys.Dns } fails { db.Refused } {
+    let last = "failed to lookup address information: Name or service not known"
+    for at in addresses(host, port) {
+        let got = try std.sys.Net.listen(at, std.sys.ListenOptions { backlog: 1024 })
+        match move got {
+            .Ok(listener) => { return (move listener, at) }
+            .Err(e) => { last = roster.reason(e.kind) }
+        }
+    }
+    fail db.Refused { msg: last }
+}
+
+priv fn addresses(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } {
+    if (try std.sys.SocketAddr.parse_ip(host, port)) is .Ok(at) { return [at] }
+    let found = std.sys.Dns.resolve(host) catch { _ => { return [] } }
+    std.sys.SocketAddr.from_dns(found, port) ?? []
+}

@@ -3,6 +3,13 @@ namespace handlers
 
 const EVENT_WINDOW: i64 = 20
 
+pub fn owns(name: str) -> bool {
+    for tool in ["task_list", "task_get", "task_claim", "task_next", "task_scope", "task_split", "task_release", "task_update",
+                 "task_complete", "task_fail", "group_list", "group_add", "group_put", "group_take", "group_move", "group_remove",
+                 "mem_store", "mem_search"] { if tool == name { return true } }
+    false
+}
+
 /// Run one tool call. A refusal is a plain sentence for the model to relay;
 /// `std.json.Bad` means the arguments themselves could not be read.
 pub fn answer(mut s: session.Session, call: mcp.Tool.Call) -> mcp.Tool.Result needs { session.Live } fails { db.Refused, std.json.Bad } {

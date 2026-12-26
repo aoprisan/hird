@@ -1,0 +1,15 @@
+/// The factory's tools, as the Rust server describes them. Written by sync.py; do not
+/// edit it by hand.
+namespace factory_catalog
+
+pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
+    [
+        mcp.Tool.new("factory_board", r##"Every work task in this project with its factory stage and builders."##, mcp.Schema.parse(r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"stage":{"description":"Only work at this stage: ready, claimed, built, in_review, approved,\nmerged, escalated or cancelled.","type":["string","null"],"default":null}},"type":"object"}"##)?),
+        mcp.Tool.new("factory_decide", r##"Humans only. Approve or reject work under review, answer an escalated
+task's question, reopen failed, approved or merged work, or cancel."##, mcp.Schema.parse(r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","required":["seq","action","text"],"type":"object","properties":{"seq":{"description":"The work task the decision is about.","type":"integer","format":"int64"},"action":{"description":"`approve`, `reject`, `answer`, `reopen` or `cancel`.","type":"string"},"text":{"description":"The reason, the findings, or the answer.","type":"string"}}}"##)?),
+        mcp.Tool.new("factory_gate", r##"CI only. Report a test run on built, in-review or approved work. A
+failure sends the work back to the pool with the output in its brief."##, mcp.Schema.parse(r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","required":["seq","outcome"],"type":"object","properties":{"seq":{"description":"The work task the report is about.","type":"integer","format":"int64"},"outcome":{"description":"`pass` or `fail`.","type":"string"},"output":{"description":"What the gate printed. Required on a failure: the next builder is\nhanded it as the reason the work came back.","type":["string","null"],"default":null},"evidence":{"description":"A link or id for the run: a CI URL, a job number.","type":["string","null"],"default":null}}}"##)?),
+        mcp.Tool.new("factory_merge", r##"CI or a human. Record that approved work is merged, with the commit SHA
+or PR URL that proves it."##, mcp.Schema.parse(r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","required":["seq","evidence"],"type":"object","properties":{"seq":{"description":"The approved work task that is now merged.","type":"integer","format":"int64"},"evidence":{"description":"The commit SHA or PR URL that proves it.","type":"string"}}}"##)?),
+    ]
+}
