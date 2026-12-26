@@ -83,6 +83,13 @@ pub fn list(c: db.Conn, project: Option<str>, status: Option<str>) -> Vec<model.
     out
 }
 
+/// Every task's number by its id.
+pub fn numbers_by_id(c: db.Conn) -> std.Map<str, i64> needs { db.Sq } fails { db.Refused } {
+    let out: std.Map<str, i64> = std.Map.new()
+    for row in db.rows(c, "SELECT id, seq FROM tasks", [])? { out.insert(row.text(0), row.int(1)) }
+    out
+}
+
 /// Insert a task. The caller holds the transaction.
 pub fn create(c: db.Conn, project: str, title: str, body: str, priority: i64, actor: str) -> model.Task needs { db.Store } fails { db.Refused } {
     let name = title.trim()

@@ -13,6 +13,8 @@ Package {
     deps: [
         Dep { name: "mcp", source: .Blood, caps: [] },
         Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] },
+        Dep { name: "terminal", source: .Blood, caps: [.Env, .Tty], allow_ffi: true },
         Dep { name: "toml", source: .Blood, caps: [] },
+        Dep { name: "ui.tokens", source: .Blood, caps: [] },
     ]
 }

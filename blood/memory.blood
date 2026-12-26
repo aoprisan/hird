@@ -47,6 +47,27 @@ pub fn record(c: db.Conn, project: str, said: str, tags: str, actor: str, task_s
     }?
 }
 
+/// Replace a fact with a truer one or, with nothing to say, retract it. The
+/// replacement is a fact like any other, so the retraction can be found too.
+pub fn supersede(c: db.Conn, id: str, said: str, actor: str) needs { db.Store } fails { db.Refused } {
+    let found = read(c, "SELECT $COLUMNS FROM assertions a WHERE a.id = ?1", [db.t(id)])?
+    if found.is_empty() { fail db.Refused { msg: "assertion $id not found" } }
+    let old = found[0]
+    if old.superseded_by is .Some(by) { fail db.Refused { msg: "assertion $id is already superseded by $by" } }
+    let content = if said.trim().is_empty() { "Retracted: ${old.content}" } else { said.trim().clone() }
+    let new_id = text.new_id()
+    db.tx(c) {
+        let _ = db.exec(c, "INSERT INTO assertions (id, project, content, tags, actor, task_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            [db.t(new_id), db.t(old.project), db.t(content), db.t(old.tags), db.t(actor), db.opt(old.task_id), db.t(text.now())])?
+        let _ = db.exec(c, "UPDATE assertions SET superseded_by = ?1 WHERE id = ?2 AND superseded_by IS NULL", [db.t(new_id), db.t(id)])?
+    }?
+}
+
+/// How many facts stand.
+pub fn count(c: db.Conn, project: Option<str>) -> i64 needs { db.Sq } fails { db.Refused } {
+    db.number(c, "SELECT COUNT(*) FROM assertions a WHERE (?1 IS NULL OR a.project = ?1) AND a.superseded_by IS NULL", [db.opt(project)])?
+}
+
 pub struct Query {
     pub words: str
     pub project: Option<str>

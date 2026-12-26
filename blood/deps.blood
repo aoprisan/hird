@@ -139,13 +139,16 @@ pub fn unmet_map(c: db.Conn, project: Option<str>, holds: bool) -> std.Map<i64, 
 @derive(Copy, Eq, Show) pub struct Edge { pub task: i64, pub on: i64 }
 
 /// Every dependency in a project, met or not.
-pub fn edges(c: db.Conn, project: str) -> Vec<Edge> needs { db.Sq } fails { db.Refused } {
+pub fn edges(c: db.Conn, project: str) -> Vec<Edge> needs { db.Sq } fails { db.Refused } { edges_in(c, .Some(project.clone()))? }
+
+/// Every dependency in a project, or in all of them.
+pub fn edges_in(c: db.Conn, project: Option<str>) -> Vec<Edge> needs { db.Sq } fails { db.Refused } {
     let out: Vec<Edge> = []
     let found = db.rows(c, r#"SELECT t.seq, dep.seq FROM task_deps d
              JOIN tasks t ON t.id = d.task_id
              JOIN tasks dep ON dep.id = d.depends_on_id
-             WHERE t.project = ?1
-             ORDER BY t.seq, dep.seq"#, [db.t(project)])?
+             WHERE (?1 IS NULL OR t.project = ?1)
+             ORDER BY t.seq, dep.seq"#, [db.opt(project)])?
     for row in found { out.push(Edge { task: row.int(0), on: row.int(1) }) }
     out
 }

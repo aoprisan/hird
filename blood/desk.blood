@@ -1,0 +1,711 @@
+/// What `hird tui` shows and what its keys do, apart from any drawing.
+namespace desk
+
+/// What the board signs its changes with.
+const ACTOR: str = "tui"
+
+const SECOND: i64 = 1_000_000_000
+
+/// How often the database is read again.
+pub const POLL: i64 = SECOND / 2
+
+/// How often the working tree is looked at. Slower than the poll: a look
+/// runs git and hashes whatever is dirty.
+const LOOK: i64 = SECOND * 2
+
+pub enum Key {
+    Char { c: std.text.Char }
+    Enter, Esc, Tab, BackTab, Backspace, Up, Down, Left, Right, Home, End
+}
+
+@derive(Copy, Eq, Show) pub enum Screen { Queue, Memory, Swarm, Graph, Groups }
+
+/// The columns of the queue board.
+pub const COLUMNS: u64 = 4
+
+pub fn column_title(column: u64) -> str {
+    if column == 0 { "Open" } else if column == 1 { "Claimed / In-progress" } else if column == 2 { "Done" } else { "Failed / Cancelled" }
+}
+
+pub fn column_of(status: str) -> u64 {
+    if status == "open" { 0 } else if model.is_active(status) { 1 } else if status == "done" { 2 } else { 3 }
+}
+
+/// A column of the graph: the finished ground, or one wave.
+pub struct Wave { pub title: str, pub seqs: Vec<i64> }
+
+/// One live agent, as the swarm screen shows it.
+pub struct Agent {
+    pub holder: str
+    pub seq: i64
+    pub title: str
+    pub status: str
+    pub lease_expires_at: Option<str>
+    /// What it said it would touch, and what moved while it held the task.
+    pub patterns: Vec<str>
+    pub changed: Vec<str>
+    pub footprint: model.Footprint
+    pub overlaps: Vec<Overlap>
+    /// Whether a file moved under it and somebody else; the sentences about
+    /// those, and about finished work under it that came undone.
+    pub contended: bool
+    pub alarms: Vec<str>
+}
+
+pub struct Overlap { pub pattern: str, pub other_seq: i64, pub other_holder: str, pub other_pattern: str }
+
+/// A task with everything around it.
+pub struct Detail {
+    pub task: model.Task
+    pub trail: Vec<audit.Entry>
+    pub learned: Vec<model.Assertion>
+    pub recalled: Vec<recall.Recalled>
+    pub waiting_for: Vec<model.Blocker>
+    pub conflicts: Vec<model.Conflict>
+    pub ground: Vec<model.Ground>
+    pub blocks: Vec<i64>
+    pub paths: Vec<str>
+    pub requirements: Vec<str>
+    pub tags: Vec<str>
+    pub recusals: Vec<model.Recusal>
+    pub verdicts: Vec<verdicts.Record>
+    pub delivered: Vec<verdicts.Record>
+    pub footprint: model.Footprint
+    pub questions: Vec<model.Question>
+}
+
+/// What the board is doing right now.
+pub enum Mode {
+    Normal
+    Help
+    /// Typing into the filter or the memory search, live.
+    Filter
+    Search
+    /// The prompts. In a new task, `on_body` says which field has the cursor.
+    Add { title: str, body: str, on_body: bool }
+    Tag { typed: str }
+    Supersede { id: str, typed: str }
+    Answer { seq: i64, question: str, typed: str }
+    /// The overlays.
+    Task { detail: Detail }
+    Fact { fact: model.Assertion, voices: Option<str> }
+}
+
+pub fn Mode.is_typing(m: Mode) -> bool {
+    match m {
+        .Filter => true
+        .Search => true
+        .Add { .. } => true
+        .Tag(_) => true
+        .Supersede { .. } => true
+        .Answer { .. } => true
+        _ => false
+    }
+}
+
+pub struct Toast { pub text: str, pub is_error: bool }
+
+/// A tag in use and how many tasks carry it.
+pub struct Used { pub tag: str, pub count: u64 }
+
+pub struct Desk {
+    pub s: session.Session
+    pub screen: Screen = .Queue
+    pub mode: Mode = .Normal
+    pub toast: Option<Toast> = .None
+    pub quit: bool = false
+    pub all_projects: bool
+
+    pub tasks: Vec<model.Summary> = []
+    pub filter: str = ""
+    pub column: u64 = 0
+    /// The cursor in each column.
+    pub at: Vec<u64> = [0, 0, 0, 0]
+    /// By task number: the unfinished tasks it waits for, the question that
+    /// parks it, the task it reviews, the review it is under, the last
+    /// verdict on it, and what it did to the tree.
+    pub unmet: std.Map<i64, Vec<i64>> = std.Map.new()
+    pub questions: std.Map<i64, model.Question> = std.Map.new()
+    pub reviews: std.Map<i64, i64> = std.Map.new()
+    pub under_review: std.Map<i64, i64> = std.Map.new()
+    pub verdicts: std.Map<i64, str> = std.Map.new()
+    pub footprints: std.Map<i64, model.Footprint> = std.Map.new()
+    pub recess: Option<model.Recess> = .None
+
+    pub agents: Vec<Agent> = []
+    pub agent_at: u64 = 0
+    /// Unfinished tasks by how many rounds of work stand before them.
+    pub waves: Vec<Vec<i64>> = []
+    pub edges: Vec<deps.Edge> = []
+    pub wave_at: u64 = 0
+    pub row_at: u64 = 0
+
+    /// Every group of this project; across projects there is no tree.
+    pub rollups: Vec<rollup.Rollup> = []
+    pub group_at: u64 = 0
+    /// What the whole board is narrowed to.
+    pub group_focus: Option<str> = .None
+    pub tag_focus: Option<str> = .None
+    /// Titles and tags of every task, whatever the focus.
+    pub titles: std.Map<i64, str> = std.Map.new()
+    pub used: Vec<Used> = []
+
+    pub facts: Vec<model.Assertion> = []
+    pub fact_at: u64 = 0
+    pub fact_total: i64 = 0
+    pub query: str = ""
+    pub superseded: bool = false
+    pub shaky_only: bool = false
+    /// By fact: how it compares with the tree now, where hird can tell.
+    pub standings: std.Map<str, model.Standing> = std.Map.new()
+    pub task_seqs: std.Map<str, i64> = std.Map.new()
+
+    pub polled: std.time.Timestamp = std.time.Timestamp { ns: 0 }
+    looked: i64 = 0
+    /// Which facts `standings` is about, and when it was read.
+    footed: Vec<str> = []
+    footed_at: i64 = 0
+}
+
+pub fn new(move s: session.Session) -> Desk { Desk { all_projects: s.config.all_projects_by_default, s } }
+
+priv fn last(items: u64) -> u64 { if items == 0 { 0 } else { items - 1 } }
+
+pub fn Desk.scope(d: Desk) -> Option<str> { d.s.scope(d.all_projects) }
+
+pub fn Desk.is_focused(d: Desk) -> bool { d.group_focus is .Some(_) || d.tag_focus is .Some(_) }
+
+/// Read everything the screens show.
+pub fn Desk.refresh(mut d: Desk) needs { session.Live } fails { db.Refused } {
+    let c = d.s.c
+    let holds = d.s.config.holds_for_review
+    // First, because each lapsed lease is reported to one sweeper only, and
+    // a board left open must not be the one that keeps it to itself.
+    d.s.sweep_announcing()
+    let scope = d.scope()
+    let all = tasks.list(c, scope, .None)?
+    if d.all_projects {
+        d.rollups = []
+        d.group_focus = .None
+    } else {
+        d.rollups = rollup.of_project(c, d.s.project, holds)?
+        // A group that was moved or removed elsewhere lets go of the board.
+        let kept = false
+        if d.group_focus is .Some(path) { for r in d.rollups { if r.path == path { kept = true } } }
+        if !kept { d.group_focus = .None }
+    }
+    d.titles = std.Map.new()
+    let tags: Vec<str> = []
+    for t in all {
+        d.titles.insert(t.seq, t.title.clone())
+        for tag in t.tags { tags.push(tag.clone()) }
+    }
+    d.used = []
+    for tag in text.sorted_unique(tags) {
+        let count: u64 = 0
+        for other in tags { if other == tag { count += 1 } }
+        d.used.push(Used { tag: tag.clone(), count })
+    }
+    let under: Option<Vec<i64>> = .None
+    if d.group_focus is .Some(path) { under = .Some(groups.tasks_under(c, d.s.project, path)?) }
+    let pattern: Option<str> = .None
+    if d.tag_focus is .Some(raw) { pattern = .Some(labels.tag_pattern(raw)?) }
+    d.tasks = []
+    let shown: std.Map<i64, bool> = std.Map.new()
+    let pending: Vec<i64> = []
+    for t in all {
+        if under is .Some(members) && !members.contains(t.seq) { continue }
+        if pattern is .Some(p) {
+            let hit = false
+            for tag in t.tags { if labels.tag_matches(p, tag) { hit = true } }
+            if !hit { continue }
+        }
+        shown.insert(t.seq, true)
+        if !model.is_terminal(t.status) { pending.push(t.seq) }
+        d.tasks.push(t.clone())
+    }
+
+    d.unmet = deps.unmet_map(c, scope, holds)?
+    d.questions = questions.unanswered_map(c, scope)?
+    d.reviews = recusals.reviews(c, scope)?
+    d.under_review = std.Map.new()
+    for review in pending {
+        if d.reviews.lookup(review) is .Some(judged) { d.under_review.insert(judged, review) }
+    }
+    d.verdicts = verdicts.standing(c, scope)?
+    d.footprints = sightings.footprints(c, scope)?
+    d.recess = .None
+    if !d.all_projects { d.recess = recess.current(c, d.s.project)? }
+    d.edges = []
+    for edge in deps.edges_in(c, scope)? {
+        if !d.is_focused() || (shown.contains(edge.task) && shown.contains(edge.on)) { d.edges.push(edge) }
+    }
+    d.waves = rollup.rounds(pending, d.edges)
+    d.look()
+    d.agents = d.live_agents()?
+
+    d.facts = memory.search(c, memory.Query { words: d.query.clone(), project: d.scope(), limit: 200, superseded: d.superseded })?
+    d.read_footing()
+    if d.shaky_only {
+        let doubtful: Vec<model.Assertion> = []
+        for fact in d.facts {
+            if d.standings.lookup(fact.id) is .Some(standing) && standing.needs_checking() { doubtful.push(fact.clone()) }
+        }
+        d.facts = doubtful
+    }
+    d.fact_total = memory.count(c, d.scope())?
+    d.task_seqs = tasks.numbers_by_id(c)?
+    d.polled = std.sys.Clock.wall()
+    d.clamp()
+}
+
+pub fn Desk.is_due(d: Desk, now: std.time.Timestamp) -> bool { now.ns - d.polled.ns >= POLL }
+
+/// Look at the working tree. Whoever watches a board is not working, so this
+/// confirms nothing on any agent's behalf.
+priv fn Desk.look(mut d: Desk) needs { session.Live } {
+    let .Some(w) = d.s.witness else { return }
+    let now = std.sys.Clock.wall().ns
+    if now - d.looked < LOOK { return }
+    let _ = try w.sweep(d.s.c, d.s.project, "", ACTOR)
+    d.looked = now
+}
+
+/// Compare the files under the listed facts with the tree, as seldom as the
+/// tree is looked at unless the list has changed.
+priv fn Desk.read_footing(mut d: Desk) needs { session.Live } {
+    let ids: Vec<str> = []
+    for fact in d.facts { ids.push(fact.id.clone()) }
+    let now = std.sys.Clock.wall().ns
+    if ids == d.footed && now - d.footed_at < LOOK { return }
+    d.standings = std.Map.new()
+    for id in ids {
+        if footing.standing(d.s.c, d.s.footing(), d.s.project, id) is .Some(standing) { d.standings.insert(id.clone(), standing.clone()) }
+    }
+    d.footed_at = now
+    d.footed = ids
+}
+
+/// Every task somebody holds, with its files checked against all the others.
+/// Patterns are intersected, so `src/**` and `src/db.rs` do overlap.
+priv fn Desk.live_agents(d: Desk) -> Vec<Agent> needs { db.Sq } fails { db.Refused } {
+    let c = d.s.c
+    let declared = scopes.declared(c, d.scope())?
+    let out: Vec<Agent> = []
+    for t in d.tasks {
+        if !model.is_active(t.status) { continue }
+        let id = tasks.get(c, t.seq)?.id
+        let changed: Vec<str> = []
+        for seen in sightings.touched(c, id)? { changed.push(seen.path.clone()) }
+        let alarms: Vec<str> = []
+        for found in (sightings.contention(c, id) ?? []) { alarms.push(found.describe()) }
+        let contended = !alarms.is_empty()
+        for moved in (deps.shifted(c, id) ?? []) { alarms.push(moved.describe()) }
+        out.push(Agent {
+            holder: t.claimed_by.clone() ?? "unknown", seq: t.seq, title: t.title.clone(), status: t.status.clone()
+            lease_expires_at: t.lease_expires_at.clone(), patterns: declared.lookup(t.seq) ?? [], changed
+            footprint: d.footprints.lookup(t.seq) ?? .Unwatched, overlaps: [], contended, alarms
+        })
+    }
+    out.sort_by_key { a => a.seq }
+    out.sort_by_key { a => a.holder.clone() }
+    for i in 0..out.len() {
+        let found: Vec<Overlap> = []
+        for j in 0..out.len() {
+            if i == j { continue }
+            for mine in out[i].patterns {
+                for theirs in out[j].patterns {
+                    if glob.intersects(mine, theirs) {
+                        found.push(Overlap { pattern: mine.clone(), other_seq: out[j].seq, other_holder: out[j].holder.clone(), other_pattern: theirs.clone() })
+                    }
+                }
+            }
+        }
+        out[i].overlaps = found
+    }
+    out
+}
+
+// What is on show.
+
+/// The tasks in a column that the filter lets through.
+pub fn Desk.column_tasks(d: Desk, column: u64) -> Vec<model.Summary> {
+    let needle = std.text.lower(d.filter.trim())
+    let out: Vec<model.Summary> = []
+    for t in d.tasks {
+        if column_of(t.status) != column { continue }
+        if needle.is_empty() || std.text.lower(t.title).contains(needle) || "${t.seq}".contains(needle)
+            || std.text.lower(t.claimed_by ?? "").contains(needle) { out.push(t.clone()) }
+    }
+    out
+}
+
+pub fn Desk.selected(d: Desk) -> Option<i64> {
+    let listed = d.column_tasks(d.column)
+    let at = d.at[d.column]
+    if at < listed.len() { .Some(listed[at].seq) } else { .None }
+}
+
+pub fn Desk.waits(d: Desk, seq: i64) -> Vec<i64> { d.unmet.lookup(seq) ?? [] }
+
+/// What an agent could be handed right now.
+pub fn Desk.workable(d: Desk) -> Vec<model.Summary> {
+    let out: Vec<model.Summary> = []
+    for t in d.tasks {
+        if t.status == "open" && d.waits(t.seq).is_empty() && !d.questions.contains(t.seq) { out.push(t.clone()) }
+    }
+    out
+}
+
+/// The finished tasks that unfinished work builds on, then a column a wave.
+/// A finished task nobody waits for is history, and the board has it.
+pub fn Desk.graph(d: Desk) -> Vec<Wave> {
+    let pending: std.Map<i64, bool> = std.Map.new()
+    for wave in d.waves { for seq in wave { pending.insert(seq, true) } }
+    let ground: Vec<i64> = []
+    for edge in d.edges {
+        if pending.contains(edge.task) && !pending.contains(edge.on) && !ground.contains(edge.on) { ground.push(edge.on) }
+    }
+    ground.sort()
+    let out: Vec<Wave> = []
+    if !ground.is_empty() { out.push(Wave { title: "done · the ground", seqs: ground }) }
+    for i in 0..d.waves.len() {
+        out.push(Wave { title: if i == 0 { "wave 1 · workable now" } else { "wave ${i + 1} · after wave $i" }, seqs: d.waves[i].clone() })
+    }
+    out
+}
+
+pub fn Desk.graph_selected(d: Desk) -> Option<i64> {
+    let waves = d.graph()
+    if d.wave_at < waves.len() && d.row_at < waves[d.wave_at].seqs.len() { .Some(waves[d.wave_at].seqs[d.row_at]) } else { .None }
+}
+
+/// What one task waits for, finished or not, and what waits for it.
+pub fn Desk.needs_of(d: Desk, seq: i64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for edge in d.edges { if edge.task == seq { out.push(edge.on) } }
+    out
+}
+
+pub fn Desk.feeds_of(d: Desk, seq: i64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for edge in d.edges { if edge.on == seq { out.push(edge.task) } }
+    out
+}
+
+/// The tags in use that some typed text finds: by pattern when it has a `*`,
+/// else every tag containing it.
+pub fn Desk.suggest(d: Desk, typed: str) -> Vec<Used> {
+    let said = typed.trim()
+    if said.is_empty() { return d.used.clone() }
+    let out: Vec<Used> = []
+    let .Ok(pattern) = try labels.tag_pattern(if said.contains("*") { said.clone() } else { "*$said*" }) else { return out }
+    for u in d.used { if labels.tag_matches(pattern, u.tag) { out.push(u.clone()) } }
+    out
+}
+
+/// Keep every cursor inside its list.
+priv fn Desk.clamp(mut d: Desk) {
+    let waves = d.graph()
+    d.wave_at = std.num.min(d.wave_at, last(waves.len()))
+    d.row_at = std.num.min(d.row_at, last(if waves.is_empty() { 0 } else { waves[d.wave_at].seqs.len() }))
+    for column in 0..COLUMNS { d.at[column] = std.num.min(d.at[column], last(d.column_tasks(column).len())) }
+    d.fact_at = std.num.min(d.fact_at, last(d.facts.len()))
+    d.group_at = std.num.min(d.group_at, last(d.rollups.len()))
+    d.agent_at = std.num.min(d.agent_at, last(d.agents.len()))
+}
+
+priv fn Desk.note(mut d: Desk, said: str) { d.toast = .Some(Toast { text: said.clone(), is_error: false }) }
+
+priv fn Desk.warn(mut d: Desk, said: str) { d.toast = .Some(Toast { text: said.clone(), is_error: true }) }
+
+// Keys.
+
+/// Act on one key.
+pub fn Desk.press(mut d: Desk, key: Key) needs { session.Live } fails { db.Refused } {
+    d.toast = .None
+    let mode = d.mode.clone()
+    match mode {
+        .Normal => d.browse(key)?
+        .Filter => d.edit_filter(key)
+        .Search => d.edit_search(key)?
+        .Add { title, body, on_body } => d.edit_task(key, title, body, on_body)?
+        .Tag(typed) => d.edit_tag(key, typed)?
+        .Supersede { id, typed } => d.edit_fact(key, id, typed)?
+        .Answer { seq, question, typed } => d.edit_answer(key, seq, question, typed)?
+        // Any key that says something closes an overlay.
+        _ => if key is .Esc || key is .Enter || key is .Char(_) { d.mode = .Normal }
+    }
+}
+
+/// The letter a key stands for, or nothing for a key that is no letter.
+priv fn letter(key: Key) -> str {
+    if key is .Char(c) {
+        let out: str = ""
+        out.push_scalar(c)
+        return out
+    }
+    ""
+}
+
+priv fn Desk.browse(mut d: Desk, key: Key) needs { session.Live } fails { db.Refused } {
+    let c = letter(key)
+    if c == "q" { d.quit = true }
+    else if c == "?" { d.mode = .Help }
+    else if key is .Tab { d.screen = next_screen(d.screen) }
+    else if key is .BackTab { d.screen = next_screen(next_screen(next_screen(next_screen(d.screen)))) }
+    else if c == "p" {
+        d.all_projects = !d.all_projects
+        d.refresh()?
+        let said = if d.all_projects { "showing every project" } else { "showing ${d.s.project}" }
+        d.note(said)
+    }
+    else if c == "/" { d.mode = if d.screen == .Memory { .Search } else { .Filter } }
+    else if c == "t" { d.mode = .Tag(d.tag_focus.clone() ?? "") }
+    else if key is .Esc && d.is_focused() {
+        d.group_focus = .None
+        d.tag_focus = .None
+        d.refresh()?
+        d.note("showing everything")
+    }
+    else {
+        match d.screen {
+            .Queue => d.queue_key(key, c)?
+            .Memory => d.memory_key(key, c)?
+            .Swarm => {
+                d.agent_at = walk(key, c, d.agent_at, d.agents.len())
+                if key is .Enter && d.agent_at < d.agents.len() { d.open(d.agents[d.agent_at].seq)? }
+            }
+            .Graph => d.graph_key(key, c)?
+            .Groups => {
+                d.group_at = walk(key, c, d.group_at, d.rollups.len())
+                if key is .Enter && d.group_at < d.rollups.len() {
+                    let path = d.rollups[d.group_at].path.clone()
+                    d.group_focus = .Some(path.clone())
+                    d.screen = .Queue
+                    d.refresh()?
+                    d.note("board focused on $path · Esc shows everything")
+                }
+            }
+        }
+    }
+}
+
+priv fn next_screen(s: Screen) -> Screen {
+    match s {
+        .Queue => .Memory
+        .Memory => .Swarm
+        .Swarm => .Graph
+        .Graph => .Groups
+        .Groups => .Queue
+    }
+}
+
+/// Where a cursor goes in a list of `count` rows.
+priv fn walk(key: Key, c: str, at: u64, count: u64) -> u64 {
+    if key is .Down || c == "j" { std.num.min(at + 1, last(count)) }
+    else if key is .Up || c == "k" { if at == 0 { 0 } else { at - 1 } }
+    else if key is .Home || c == "g" { 0 }
+    else if key is .End || c == "G" { last(count) }
+    else { at }
+}
+
+priv fn Desk.graph_key(mut d: Desk, key: Key, c: str) needs { session.Live } fails { db.Refused } {
+    let waves = d.graph()
+    if key is .Left || c == "h" { d.wave_at = if d.wave_at == 0 { 0 } else { d.wave_at - 1 } }
+    if key is .Right || c == "l" { d.wave_at = std.num.min(d.wave_at + 1, last(waves.len())) }
+    let rows: u64 = if d.wave_at < waves.len() { waves[d.wave_at].seqs.len() } else { 0 }
+    d.row_at = std.num.min(walk(key, c, d.row_at, rows), last(rows))
+    if key is .Enter && d.graph_selected() is .Some(seq) { d.open(seq)? }
+}
+
+priv fn Desk.queue_key(mut d: Desk, key: Key, c: str) needs { session.Live } fails { db.Refused } {
+    d.at[d.column] = walk(key, c, d.at[d.column], d.column_tasks(d.column).len())
+    if key is .Left || c == "h" { d.column = (d.column + COLUMNS - 1) % COLUMNS }
+    else if key is .Right || c == "l" { d.column = (d.column + 1) % COLUMNS }
+    else if c == "a" { d.mode = .Add { title: "", body: "", on_body: false } }
+    else if key is .Enter { if d.selected() is .Some(seq) { d.open(seq)? } }
+    else if c == "c" { d.act(false)? }
+    else if c == "r" { d.act(true)? }
+    else if c == "A" {
+        let .Some(seq) = d.selected() else { return d.warn("nothing selected") }
+        match d.questions.lookup(seq) {
+            .Some(asked) => { d.mode = .Answer { seq, question: asked.question.clone(), typed: "" } }
+            .None => d.warn("task $seq is not awaiting an answer")
+        }
+    }
+    else if key is .Esc && !d.filter.is_empty() {
+        d.filter = ""
+        d.clamp()
+    }
+}
+
+priv fn Desk.memory_key(mut d: Desk, key: Key, c: str) needs { session.Live } fails { db.Refused } {
+    d.fact_at = walk(key, c, d.fact_at, d.facts.len())
+    if c == "s" {
+        d.superseded = !d.superseded
+        d.refresh()?
+        let said = if d.superseded { "including superseded assertions" } else { "showing current assertions only" }
+        d.note(said)
+    }
+    else if c == "f" {
+        if d.s.footing() is .None {
+            return d.warn("no footing in this project — assertions are only anchored to files in a git checkout with `memory_footing` on")
+        }
+        d.shaky_only = !d.shaky_only
+        d.fact_at = 0
+        d.refresh()?
+        let said = if d.shaky_only { "showing only assertions whose files have moved" } else { "showing every assertion" }
+        d.note(said)
+    }
+    else if key is .Enter {
+        if d.fact_at < d.facts.len() {
+            let fact = d.facts[d.fact_at].clone()
+            let voices = footing.corroboration(d.s.c, fact)
+            d.mode = .Fact { fact, voices }
+        }
+    }
+    else if c == "d" {
+        if d.fact_at >= d.facts.len() { return d.warn("nothing selected") }
+        let fact = d.facts[d.fact_at].clone()
+        if fact.superseded_by is .Some(_) { return d.warn("that assertion is already superseded") }
+        d.mode = .Supersede { id: fact.id.clone(), typed: "" }
+    }
+    else if key is .Esc && !d.query.is_empty() {
+        d.query = ""
+        d.refresh()?
+    }
+}
+
+/// `said` after a key: a letter goes on the end, Backspace takes one off.
+priv fn typed_into(key: Key, said: str) -> str {
+    if key is .Backspace {
+        let count = said.char_count()
+        return if count == 0 { "" } else { text.first_chars(said, count - 1).clone() }
+    }
+    "$said${letter(key)}"
+}
+
+priv fn Desk.edit_filter(mut d: Desk, key: Key) {
+    if key is .Enter || key is .Esc { d.mode = .Normal }
+    d.filter = if key is .Esc { "" } else { typed_into(key, d.filter) }
+    d.clamp()
+}
+
+priv fn Desk.edit_search(mut d: Desk, key: Key) needs { session.Live } fails { db.Refused } {
+    if key is .Enter || key is .Esc { d.mode = .Normal }
+    d.query = if key is .Esc { "" } else { typed_into(key, d.query) }
+    d.fact_at = 0
+    d.refresh()?
+}
+
+priv fn Desk.edit_tag(mut d: Desk, key: Key, typed: str) needs { session.Live } fails { db.Refused } {
+    let said = typed_into(key, typed)
+    if key is .Tab {
+        let found = d.suggest(typed)
+        if !found.is_empty() { said = found[0].tag.clone() }
+    }
+    if key is .Esc { d.mode = .Normal; return }
+    if !(key is .Enter) { d.mode = .Tag(said); return }
+    if said.trim().is_empty() {
+        d.mode = .Normal
+        if d.tag_focus is .None { return }
+        d.tag_focus = .None
+        d.refresh()?
+        return d.note("showing every tag")
+    }
+    match (try labels.tag_pattern(said)) {
+        .Ok(pattern) => {
+            d.mode = .Normal
+            d.tag_focus = .Some(pattern.clone())
+            d.refresh()?
+            d.note("board focused on tag $pattern · Esc shows everything")
+        }
+        // The prompt stays open, so that a slip can be mended.
+        .Err(e) => d.warn(e.msg)
+    }
+}
+
+priv fn Desk.edit_task(mut d: Desk, key: Key, title: str, body: str, on_body: bool) needs { session.Live } fails { db.Refused } {
+    if key is .Esc { d.mode = .Normal; return }
+    if key is .Tab || key is .BackTab || key is .Up || key is .Down {
+        d.mode = .Add { title: title.clone(), body: body.clone(), on_body: !on_body }
+        return
+    }
+    if !(key is .Enter) {
+        d.mode = if on_body { .Add { title: title.clone(), body: typed_into(key, body), on_body } }
+            else { .Add { title: typed_into(key, title), body: body.clone(), on_body } }
+        return
+    }
+    if title.trim().is_empty() { return d.warn("a task needs a title") }
+    let c = d.s.c
+    let project = d.s.project.clone()
+    let made = try { db.tx(c) { tasks.create(c, project, title, body, 0, ACTOR)?.seq }? }
+    d.mode = .Normal
+    match made {
+        .Ok(seq) => {
+            d.s.announce_claimable("filed", seq)
+            d.refresh()?
+            d.column = 0
+            d.note("added task $seq")
+        }
+        .Err(e) => d.warn(e.msg)
+    }
+}
+
+priv fn Desk.edit_fact(mut d: Desk, key: Key, id: str, typed: str) needs { session.Live } fails { db.Refused } {
+    if key is .Esc { d.mode = .Normal; return }
+    if !(key is .Enter) { d.mode = .Supersede { id: id.clone(), typed: typed_into(key, typed) }; return }
+    let done = try memory.supersede(d.s.c, id, typed, ACTOR)
+    d.mode = .Normal
+    if done is .Err(e) { return d.warn(e.msg) }
+    d.refresh()?
+    d.note("assertion superseded")
+}
+
+priv fn Desk.edit_answer(mut d: Desk, key: Key, seq: i64, question: str, typed: str) needs { session.Live } fails { db.Refused } {
+    if key is .Esc { d.mode = .Normal; return }
+    if !(key is .Enter) { d.mode = .Answer { seq, question: question.clone(), typed: typed_into(key, typed) }; return }
+    if typed.trim().is_empty() { return d.warn("answer must not be empty; say what the next agent should proceed with") }
+    let done = try questions.answer(d.s.c, seq, ACTOR, typed)
+    d.mode = .Normal
+    if done is .Err(e) { return d.warn(e.msg) }
+    d.s.announce_claimable("answered", seq)
+    d.refresh()?
+    d.note("answered task $seq")
+}
+
+/// Cancel or reopen the card under the cursor.
+priv fn Desk.act(mut d: Desk, reopen: bool) needs { session.Live } fails { db.Refused } {
+    let .Some(seq) = d.selected() else { return d.warn("nothing selected") }
+    let done = if reopen { try tasks.reopen(d.s.c, seq, ACTOR, "") } else { try tasks.cancel(d.s.c, seq, ACTOR, "") }
+    match done {
+        .Ok(task) => {
+            let status = task.status.clone()
+            if reopen { d.s.announce_claimable("reopened", seq) }
+            d.refresh()?
+            d.note("task $seq is now $status")
+        }
+        .Err(e) => d.warn(e.msg)
+    }
+}
+
+/// Show one task with everything around it.
+priv fn Desk.open(mut d: Desk, seq: i64) needs { session.Live } fails { db.Refused } {
+    let c = d.s.c
+    let ready = tasks.readiness(c, seq, d.s.config.holds_for_review)?
+    let task = tasks.get(c, seq)?
+    let blocks: Vec<i64> = []
+    for b in deps.dependents(c, task.id)? { blocks.push(b.seq) }
+    // The task's own facts are listed apart.
+    let recalled: Vec<recall.Recalled> = []
+    for item in recall.bearing_on(c, task, d.s.config.recall_cap().to_u64())? { if item.strength > 0 { recalled.push(item.clone()) } }
+    d.mode = .Task(Detail {
+        trail: audit.recent(c, task.id, 40)?, learned: memory.on_task(c, task.id)?, recalled
+        waiting_for: ready.blockers.clone(), conflicts: ready.conflicts.clone()
+        ground: deps.ground(c, task.id)?, blocks, paths: scopes.patterns(c, task.id)?
+        requirements: labels.requirements(c, task.id)?, tags: labels.tags(c, task.id)?
+        recusals: recusals.of_task(c, task.id)?, verdicts: verdicts.on_task(c, seq)?, delivered: verdicts.of_review(c, seq)?
+        footprint: sightings.footprint(c, task.id) ?? .Unwatched, questions: questions.history(c, task.id)?, task
+    })
+}
