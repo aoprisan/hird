@@ -2113,4 +2113,4 @@ what comes later, and what stays out on purpose.
 
 ## Licence
 
-MIT OR Apache-2.0.
+[MIT](LICENSE-MIT) OR Apache-2.0.
