@@ -68,7 +68,7 @@ test "a task typed into the prompt is filed, and letters there are not commands"
         assert !d.quit && screen(d, 100, 20).contains("title  quick▌")
         d.press(.Enter)?
         assert screen(d, 130, 20).contains("#5 quick")
-        assert db.texts(d.s.c, "SELECT actor FROM task_events WHERE kind = 'created' ORDER BY id DESC LIMIT 1", [])? == ["tui"]
+        assert db.texts(d.s.c, "SELECT actor FROM task_events WHERE kind = 'created' ORDER BY rowid DESC LIMIT 1", [])? == ["tui"]
         typed(mut d, "q")?
         assert d.quit
     }
