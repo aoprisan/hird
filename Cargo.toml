@@ -8,6 +8,8 @@ edition = "2021"
 rust-version = "1.88"
 description = "Cross-harness agent work queue and shared assertion memory, backed by one local SQLite database"
 license = "MIT OR Apache-2.0"
+# A separate implementation, with its own copy of SQLite.
+exclude = ["/blood"]
 repository = "https://github.com/aoprisan/hird"
 readme = "README.md"
 keywords = ["mcp", "agent", "queue", "sqlite", "tui"]

@@ -1,0 +1,2 @@
+# SQLite, copied from the libsqlite3-sys crate by blood/sync.py.
+blood/vendor/** linguist-vendored -diff -whitespace

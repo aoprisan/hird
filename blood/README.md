@@ -15,15 +15,21 @@ any `hird` command, such as `hird ls`, to create or migrate it.
 ## Building
 
 ```sh
-cargo build                              # also fetches the SQLite source
-python3 blood/sync.py target/debug/hird  # vendor/ and catalog.blood
-cd blood && blood build                  # writes ./server
+cd blood && blood build  # writes ./server
 ```
 
-`sync.py` copies SQLite from the `libsqlite3-sys` crate, so both servers run
-the same version, and regenerates `catalog.blood` from the tool descriptions
-the Rust server serves. Run it again when a tool's description or arguments
-change. `prose.blood` holds the instructions and is kept by hand.
+Two things here are copies, both made by `sync.py` and committed: the SQLite
+source in `vendor/`, from the `libsqlite3-sys` crate, so both servers run the
+same version, and `catalog.blood`, from the tool descriptions the Rust server
+serves. After upgrading that crate, or changing a tool's description or
+arguments, copy them again:
+
+```sh
+cargo build
+python3 blood/sync.py target/debug/hird
+```
+
+`prose.blood` holds the instructions and is kept by hand.
 
 Register it as you would `hird`: the command is `blood/server mcp`, and it
 takes the same flags.
