@@ -60,4 +60,4 @@ browser.
 Terminate TLS in front of it: a bearer token on plain HTTP is a token given
 away.
 
-Licensed under MIT or Apache-2.0, at your option.
+Licensed under [MIT](../LICENSE-MIT).
