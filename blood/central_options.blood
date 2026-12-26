@@ -64,6 +64,7 @@ pub fn parse(args: Vec<str>) -> Said fails { Usage } {
         if arg == "-V" || arg.starts_with("-V") || arg == "--version" { return .Show("hird-server 0.3.1\n") }
         if arg == "--help" { return .Show(central_help.LONG.clone()) }
         if arg.starts_with("-h") { return .Show(central_help.SHORT.clone()) }
+        if arg == "--" && i + 1 == args.len() { break }
         if !arg.starts_with("-") || arg == "-" { fail bad("unrecognized subcommand '$arg'\n\nUsage: $TOP_USAGE") }
         i = g.take(args, i)?
     }
@@ -102,7 +103,7 @@ priv fn quickstart(args: Vec<str>) -> Said fails { Usage } {
 priv fn help_on(words: Vec<str>) -> str fails { Usage } {
     if words.is_empty() { return central_help.LONG.clone() }
     if words[0] == "help" {
-        if words.len() > 1 { fail bad("unrecognized subcommand '${words[1]}'\n\nUsage: hird-server help [COMMAND]...") }
+        if words.len() > 1 { fail Usage { msg: "error: unrecognized subcommand '${words[1]}'\n\nUsage: hird-server help [COMMAND]..." } }
         return HELP_ON_HELP.clone()
     }
     if words[0] != "quickstart" { fail bad("unrecognized subcommand '${words[0]}'\n\nUsage: $TOP_USAGE") }
@@ -116,19 +117,21 @@ priv fn Given.take(mut g: Given, args: Vec<str>, i: u64) -> u64 fails { Usage } 
     let name = if arg.starts_with("--") { text.before(arg, "=").clone() } else { arg.clone() }
     let joined: Option<str> = .None
     if name.len() < arg.len() { joined = .Some(arg[name.len() + 1..].clone()) }
-    if name == "--help" { fail bad("unexpected value '${joined ?? ""}' for '--help' found; no more were expected\n\nUsage: ${g.used("")} --help") }
+    let is_top = g.command == "hird-server"
+    if name == "--help" || name == "--version" && is_top {
+        let usage = "${g.command}${if is_top { " --roster <PATH>" } else { "" }} $name"
+        fail bad("unexpected value '${joined ?? ""}' for '$name' found; no more were expected\n\nUsage: $usage")
+    }
     let .Some(kind) = g.kind(name) else {
         let is_option = arg.starts_with("-") && arg != "-" && arg != "--"
         fail bad("unexpected argument '$name' found\n\nUsage: ${if is_option && !g.said.is_empty() { g.used("") } else { g.usage() }}")
-    }
-    if name != "--harness" && g.last(name) is .Some(_) {
-        fail bad("the argument '${spelled(name, kind)}' cannot be used multiple times\n\nUsage: ${g.usage()}")
     }
     if kind.is_empty() {
         if joined is .Some(value) {
             g.said.push((name.clone(), ""))
             fail bad("unexpected value '$value' for '$name' found; no more were expected\n\nUsage: ${g.used("")}")
         }
+        if g.last(name) is .Some(_) { fail g.twice(name, kind) }
         g.said.push((name.clone(), ""))
         return i + 1
     }
@@ -138,13 +141,32 @@ priv fn Given.take(mut g: Given, args: Vec<str>, i: u64) -> u64 fails { Usage } 
         value = .Some(args[next].clone())
         next += 1
     }
-    let .Some(found) = value else { fail bad("a value is required for '${spelled(name, kind)}' but none was supplied") }
+    let .Some(found) = value else {
+        // An option that does not exist is the first thing wrong here.
+        if next < args.len() && args[next] != "--" && !g.has(args[next]) { fail bad("unexpected argument '${text.before(args[next], "=")}' found\n\nUsage: ${if g.said.is_empty() { g.usage() } else { g.used("") }}") }
+        fail bad("a value is required for '${spelled(name, kind)}' but none was supplied")
+    }
     // A path cannot be empty; a port or a name says so for itself.
     if found.is_empty() && (kind == "PATH" || kind == "DIR") {
         fail bad("a value is required for '${spelled(name, kind)}' but none was supplied")
     }
+    if name != "--harness" && g.last(name) is .Some(_) {
+        let _ = g.port()?
+        fail g.twice(name, kind)
+    }
     g.said.push((name, found))
     next
+}
+
+priv fn Given.twice(g: Given, name: str, kind: str) -> Usage {
+    bad("the argument '${spelled(name, kind)}' cannot be used multiple times\n\nUsage: ${g.usage()}")
+}
+
+/// Whether `arg` is an option of this command, help and version included.
+priv fn Given.has(g: Given, arg: str) -> bool {
+    let is_top = g.command == "hird-server"
+    if arg == "--help" || arg.starts_with("-h") || is_top && (arg == "--version" || arg.starts_with("-V")) { return true }
+    g.kind(text.before(arg, "=")) is .Some(_)
 }
 
 priv fn Given.kind(g: Given, name: str) -> Option<str> {

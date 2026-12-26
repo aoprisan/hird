@@ -85,12 +85,6 @@ pub fn Ask.bearer(a: Ask) -> Option<str> {
     if token.is_empty() { .None } else { .Some(token) }
 }
 
-/// Whether a request belongs to no session: it names a revision without them
-/// and carries no session id. Revisions are dates, so they compare as text.
-pub fn Ask.is_stateless(a: Ask) -> bool {
-    !a.has("mcp-session-id") && (a.header("mcp-protocol-version") ?? "").trim() >= STATELESS
-}
-
 // The way in.
 
 /// Refuse a host that is not this machine's own name for itself, which is
@@ -390,7 +384,7 @@ priv fn Ask.agrees(a: Ask, m: Message) fails { Answer } {
     if m.kind != .Request { return }
     let said = a.header("mcp-protocol-version")
     let .Some(named) = m.version else {
-        if m.is_discover() || (said ?? "") >= STATELESS {
+        if (said ?? "") >= STATELESS {
             fail json(400, failure(m.id, -32602, "Invalid params: request _meta is missing or has malformed required fields: ${std.text.join(m.missing, ", ")}"))
         }
         return
@@ -435,14 +429,6 @@ priv fn decoded(raw: str) -> Option<str> {
 }
 
 priv fn asking(move headers: Vec<(str, str)>) -> Ask { Ask { method: "POST", path: "/mcp", headers } }
-
-test "a request is stateless when it names 2026-07-28 and carries no session" {
-    assert asking([("mcp-protocol-version", "2026-07-28")]).is_stateless()
-    assert asking([("mcp-protocol-version", "2027-01-01")]).is_stateless()
-    assert !asking([("mcp-protocol-version", "2025-06-18")]).is_stateless()
-    assert !asking([]).is_stateless()
-    assert !asking([("mcp-protocol-version", "2026-07-28"), ("mcp-session-id", "abc")]).is_stateless()
-}
 
 test "a token is read only from a proper bearer header" {
     assert asking([("authorization", "Bearer  abc ")]).bearer() == .Some("abc")

@@ -1,0 +1,155 @@
+/// Who a roster lets in, and which rosters are refused.
+namespace roster
+
+const A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+const C: str = "cccccccccccccccccccccccccccc"
+
+const TWO: str = r#"
+project = "/srv/acme"
+[[worker]]
+token = "aaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+identity = "ana"
+capabilities = ["browser"]
+[[worker]]
+token = "bbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+identity = "ben"
+harness = "codex"
+project = "/srv/other"
+"#
+
+const WITH_DEFAULTS: str = r#"
+project = "/srv/acme"
+
+[harness.opencode]
+capabilities = ["browser", "linux"]
+
+[harness.pi]
+capabilities = ["linux"]
+
+[[worker]]
+token = "aaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+identity = "ana"
+harness = "opencode"
+capabilities = ["macos"]
+
+[[worker]]
+token = "bbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+identity = "ana"
+harness = "pi"
+
+[[worker]]
+token = "cccccccccccccccccccccccccccc"
+identity = "ben"
+capabilities = ["gpu"]
+"#
+
+priv fn held(raw: str, token: str) -> Worker fails { db.Refused } {
+    let r = parse(raw)?
+    let .Some(i) = r.worker(token) else { fail db.Refused { msg: "nobody holds it" } }
+    r.workers[i].clone()
+}
+
+priv fn refusal(raw: str) -> str {
+    match (try parse(raw)) {
+        .Ok(_) => "accepted"
+        .Err(e) => e.msg.clone()
+    }
+}
+
+/// One worker of a factory's roster, called bo.
+priv fn bo(rest: str) -> str { "project = \"/srv/acme\"\n[[worker]]\ntoken = \"$B\"\nidentity = \"bo\"\n$rest\n" }
+
+test "a roster resolves a token to a person" {
+    assert parse(TWO)?.workers.len() == 2
+    let ana = held(TWO, A)?
+    assert ana.identity == "ana" && ana.project == "/srv/acme" && ana.capabilities == ["browser"] && ana.harness is .None
+    let ben = held(TWO, B)?
+    assert ben.project == "/srv/other" && ben.harness == .Some("codex")
+}
+
+test "nothing but a token on the roster names anybody" {
+    let r = parse(TWO)?
+    for said in ["", "nope", A[1..].clone(), "Bearer $A"] { assert r.worker(said) is .None }
+}
+
+test "tokens are long and nobody shares one" {
+    assert refusal(TWO.replace(B, A)).contains("share one token")
+    assert refusal(TWO.replace(A, "short")).contains("at least")
+}
+
+test "a worker needs a project, and a roster needs a worker" {
+    assert refusal("[[worker]]\ntoken = \"$A\"\nidentity = \"ana\"\n").contains("no project")
+    assert refusal("").contains("names no workers")
+}
+
+test "labels are cleaned, or refused, when the roster is read" {
+    assert held(TWO.replace(r#"["browser"]"#, r#"[" Browser ", "linux", "browser"]"#), A)?.capabilities == ["browser", "linux"]
+    let said = refusal(TWO.replace(r#"["browser"]"#, r#"["has space"]"#))
+    assert said.contains("\"ana\"") && said.contains("unsupported character")
+}
+
+test "a pinned worker inherits its harness's defaults and keeps its own" {
+    assert held(WITH_DEFAULTS, A)?.capabilities == ["browser", "linux", "macos"]
+    assert held(WITH_DEFAULTS, B)?.capabilities == ["linux"]
+}
+
+test "an unpinned worker inherits nothing" {
+    let ben = held(WITH_DEFAULTS, C)?
+    assert ben.harness is .None && ben.capabilities == ["gpu"]
+}
+
+test "a pin and a table match once their names are cleaned" {
+    let ana = held(WITH_DEFAULTS.replace(r#"harness = "opencode""#, r#"harness = " open:code ""#), A)?
+    assert ana.harness == .Some("opencode") && ana.capabilities == ["browser", "linux", "macos"]
+    assert refusal(TWO.replace(r#"harness = "codex""#, r#"harness = " : ""#)).contains("not a usable name")
+}
+
+test "a harness table is pinned by somebody and holds good labels" {
+    let said = refusal(WITH_DEFAULTS.replace(r#"harness = "pi""#, ""))
+    assert said.contains("[harness.pi]") && said.contains("no worker pins")
+    assert refusal(WITH_DEFAULTS.replace(r#"["linux"]"#, r#"["no,commas"]"#)).contains("[harness.pi]")
+}
+
+test "a roster without roles runs no factory" {
+    assert parse(TWO)?.factory is .None
+    assert held(TWO, A)?.roles.names().is_empty()
+}
+
+test "roles and the model come from the roster, and any role turns the factory on" {
+    let raw = bo("harness = \"claude-code\"\nroles = [\"builder\", \"reviewer\"]\nmodel = \"some-model-1\"")
+    let w = held(raw, B)?
+    assert w.roles.describe() == "builder+reviewer" && w.model == .Some("some-model-1")
+    let .Some(rules) = parse(raw)?.factory else { fail db.Refused { msg: "no factory" } }
+    assert rules.max_attempts == 3
+}
+
+test "a builder or a reviewer pins its harness" {
+    for role in ["builder", "reviewer"] { assert refusal(bo("roles = [\"$role\"]")).contains("pins no harness") }
+    assert refusal(bo("roles = [\"ci\"]")) == "accepted"
+}
+
+test "an unknown role or rule is refused" {
+    assert refusal(bo("harness = \"codex\"\nroles = [\"admin\"]")).contains("unknown role")
+    assert refusal("${bo("")}[factory]\nmax_attempt = 2\n") != "accepted"
+}
+
+test "a factory table sets the rules" {
+    let .Some(rules) = parse("${bo("")}[factory]\nmax_attempts = 5\nrequire_ci_before_review = true\n")?.factory else {
+        fail db.Refused { msg: "no factory" }
+    }
+    assert rules.max_attempts == 5 && rules.require_ci_before_review && rules.require_ci_to_merge
+}
+
+test "the shipped examples are rosters" {
+    provide { std.sys.SystemFs } {
+        let third = "REPLACE-ME-with-a-third-32-random-bytes"
+        let plain = std.sys.Fs.read_text("../examples/roster.toml")?
+        let ana = held(plain, third)?
+        assert ana.harness == .Some("opencode") && ana.capabilities == ["browser", "linux"]
+        assert parse(plain)?.factory is .None
+        let factory = std.sys.Fs.read_text("../examples/factory-roster.toml")?
+        assert held(factory, third)?.roles.describe() == "ci"
+        assert parse(factory)?.factory == .Some(factory_policy.Policy {})
+    }
+}

@@ -85,9 +85,7 @@ priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_00
 /// The sessions that have ended since this was last asked.
 pub fn Fleet.take_ended(mut f: Fleet) -> Vec<str> needs { std.sys.Clock } {
     f.expire()
-    let out = f.ended.clone()
-    f.ended.clear()
-    out
+    std.mem.take(mut f.ended)
 }
 
 /// End the sessions nobody has used for a while.
@@ -203,9 +201,28 @@ priv fn Held.reply(mut h: Held, sent: streamable.Message, body: [u8]) -> str nee
     if !serves(sent, in_session) { return streamable.failure(sent.id, -32601, sent.method) }
     if sent.method == "tools/call" && !h.offers(sent.about ?? "") { return streamable.failure(sent.id, -32602, "tool not found") }
     if sent.is_initialize() { return h.greet(sent, body) }
-    let said = h.ask(body)
-    if sent.is_discover() { said = widened(said) }
+    let said = h.ask(if sent.method == "tools/call" { without_null(body) } else { body.to_vec() })
+    if sent.is_discover() { return widened(said) }
+    // Only a discovery says who the server is, and a call always says
+    // whether it failed.
+    said = said.replace(SERVER_META, "")
+    if sent.method == "tools/call" && !said.contains("\"isError\":") { said = said.replace("\"result\":{", "\"result\":{\"isError\":false,") }
     said
+}
+
+const SERVER_META: str = r#""_meta":{"io.modelcontextprotocol/serverInfo":{"name":"hird","version":"0.3.1","title":"hird work queue & memory"}},"#
+
+/// A call whose arguments are null is one without any.
+priv fn without_null(body: [u8]) -> Vec<u8> {
+    let out = body.to_vec()
+    let at = try { std.json.Cursor.new(body).field("params")?.field("arguments")? }
+    if at is .Ok(args) && (args.kind() ?? .Object) == .Null {
+        let from = args.offset()
+        while from < out.len() && out[from] != 'n' { from += 1 }
+        let empty = std.bytes.of_str("{}  ")
+        for i in 0..empty.len() { out[from + i] = empty[i] }
+    }
+    out
 }
 
 priv fn Held.offers(h: Held, name: str) -> bool {

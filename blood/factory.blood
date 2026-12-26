@@ -146,11 +146,6 @@ priv fn rule(c: db.Conn, seq: i64, by: Hand, verdict: str, said: str) -> Moved n
     }?
 }
 
-/// The work's review still waiting to be finished, if there is one.
-pub fn review_of(c: db.Conn, seq: i64) -> Option<i64> needs { db.Sq } fails { db.Refused } {
-    factory_stages.unfinished_review(c, tasks.get(c, seq)?.id)?
-}
-
 /// One line of the board: the work, who built it, and what it waits for.
 pub struct Row {
     pub task: model.Task

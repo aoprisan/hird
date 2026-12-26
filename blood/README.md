@@ -45,6 +45,39 @@ server. `HIRD_MCP_BIN` is what points them here. One of them requires both
 servers to offer identical tools and instructions, so a change to one that
 misses the other fails.
 
+## The central queue
+
+`hird-server` is here too: the roster, the factory, `/watch`, `quickstart` and
+its tour. It is a second program in the same package, and the only one that
+links HTTP:
+
+```sh
+cd blood && blood build central.main -o hird-server
+```
+
+`sync.py` copies the watch page from `server/src/watch.html`, and, given the
+Rust server as well, the factory's tools and the help text:
+
+```sh
+python3 blood/sync.py target/debug/hird target/debug/hird-server
+```
+
+`tests/central_test.py` checks a server from the outside, whichever language
+it is written in, and compares two of them reply by reply:
+
+```sh
+python3 blood/tests/central_test.py blood/hird-server --hird target/debug/hird --against target/debug/hird-server
+```
+
+It differs from the Rust server in these ways:
+
+- A roster that is not TOML, or has a value of the wrong type, is refused in
+  different words, as is a body that is not JSON.
+- A mistyped option is refused without a suggestion of the one it resembles.
+- Ctrl-C gives open connections five seconds to finish. The Rust server waits
+  for as long as they stay open.
+- Request headers may take 8 KiB and 32 lines.
+
 ## Where it differs
 
 - A request that cannot open a connection is refused, but the server stays up
