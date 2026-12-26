@@ -13,25 +13,38 @@ pub fn opened(instructions: str, move tools: Vec<mcp.Tool>) -> mcp.Session fails
     mcp.Session.new(move setup, mcp.Catalog.new(tools: move tools)?)?
 }
 
-@derive(std.Json) priv struct Method { method: Option<str> = .None }
+@derive(std.Json) priv struct Opening { method: Option<str> = .None, params: Option<Wanted> = .None }
+@derive(std.Json) priv struct Wanted { @std.Json(rename: "protocolVersion") version: Option<str> = .None }
 
-/// `mcp` opens a session once. The Rust server answers every `initialize`,
-/// so a client that sends another gets a fresh session here too.
-priv fn is_reopening(w: mcp.Session, line: [u8]) -> bool {
-    if w.phase() is .Uninitialized { return false }
-    let said = std.json.decode_bytes<Method>(line) ?? Method {}
-    said.method == .Some("initialize")
+/// The revision an `initialize` asks for; nothing for any other message.
+priv fn greeting(line: [u8]) -> Option<str> {
+    if !(std.bytes.to_str(line) ?? "").contains("\"initialize\"") { return .None }
+    let said = std.json.decode_bytes<Opening>(line) ?? Opening {}
+    if said.method != .Some("initialize") { return .None }
+    if said.params is .Some(wanted) { .Some(wanted.version.clone() ?? "") } else { .Some("") }
+}
+
+/// Send what the session has to say; false once nobody reads it.
+priv fn answer(mut w: mcp.Session, asked: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for frame in w.take_outbound() {
+        let said = revisions.widened(frame.bytes.view_of().to_str() ?? "")
+        if revisions.is_old(asked) { said = revisions.lowered(said, asked) }
+        said.push("\n")
+        if !std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(said))? { return false }
+    }
+    true
 }
 
 /// Answer messages until the client hangs up. Calls run one at a time, in
 /// the order they came, as each finishes before the next line is read.
-priv fn serve(mut s: session.Session) needs { session.Live, std.sys.Stdio } fails { mcp.Error, mcp.stdio.Error, std.sys.IoError } {
+priv fn serve(mut s: session.Session) needs { session.Live, std.sys.Stdio } fails { mcp.Error, std.sys.IoError } {
     let w = wire(s)?
     let framer = mcp.LineFramer.new(w.max_message_bytes())?
-    let out = mcp.stdio.Runner.new()
     let chunk = std.bytes.Bytes.new()
     let line = std.bytes.Bytes.new()
     let client: str = ""
+    // The revision asked for, while an `initialize` is being answered.
+    let asked: str = ""
     loop {
         chunk.clear()
         let got = std.sys.Stdio.read_in(mut chunk)?
@@ -58,10 +71,21 @@ priv fn serve(mut s: session.Session) needs { session.Live, std.sys.Stdio } fail
                 }
             }
             if ready {
-                if is_reopening(w, line.view_of()) { w = wire(s)? }
+                if greeting(line.view_of()) is .Some(version) {
+                    // `mcp` opens a session once. The Rust server answers every
+                    // `initialize`, so another one gets a fresh session here.
+                    if w.phase() is .Uninitialized { } else { w = wire(s)? }
+                    asked = version
+                    if revisions.is_old(asked) {
+                        let raised = revisions.raised(line.view_of().to_str() ?? "", asked)
+                        line.clear()
+                        line.push_str(raised)
+                    }
+                }
                 if w.feed(line.view_of()) is .Some(event) { react(mut s, mut w, mut client, event) }
             }
-            if !out.flush(mut w)? || got == 0 { return }
+            if !answer(mut w, asked)? || got == 0 { return }
+            asked = ""
         }
     }
 }
@@ -93,6 +117,11 @@ pub fn run(db_path: str, said: options.McpArgs) needs { session.Live, std.sys.St
     serve(mut s) catch {
         mcp.Error { message, .. } => { fail db.Refused { msg: message.clone() } }
         std.sys.IoError { kind, .. } => { fail db.Refused { msg: "cannot read stdin: ${kind.message()}" } }
-        mcp.stdio.Error { message, .. } => { fail db.Refused { msg: message.clone() } }
     }
+}
+
+test "an opening gives the revision it asks for" {
+    assert greeting(std.bytes.of_str(r#"{"method":"initialize","id":1,"params":{"protocolVersion":"2024-11-05","capabilities":{}}}"#)) == .Some("2024-11-05")
+    assert greeting(std.bytes.of_str(r#"{"method":"initialize"}"#)) == .Some("")
+    assert greeting(std.bytes.of_str(r#"{"method":"tools/call","params":{"name":"\"initialize\""}}"#)) is .None
 }
