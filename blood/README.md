@@ -1,61 +1,89 @@
-# `hird mcp` in Blood
+# hird in Blood
 
-A second implementation of the MCP server, written in
-[Blood](https://github.com/anomalyco/blood) 0.0.23. The Rust `hird` is still
-the one to install; this one is an experiment, on a pre-alpha compiler.
+A second implementation of hird, written in
+[Blood](https://github.com/anomalyco/blood) 0.0.23: the whole `hird` command,
+with its MCP server, terminal board, web board, hooks and installer, and
+`hird-server`. The Rust programs are still the ones to install. This is an
+experiment on a pre-alpha compiler, whose TLS and cryptography nobody has
+audited; nothing here uses either.
 
-It serves the same eighteen tools over stdio, reads the same `config.toml` and
-environment, and works the same database, so agents on either server can share
-a queue. It does nothing else: the CLI, the TUI and the web board are Rust.
-
-The database belongs to the Rust binary. This server never creates or migrates
-one, and will not open a schema other than the version it was written for. Run
-any `hird` command, such as `hird ls`, to create or migrate it.
+It reads the same `config.toml` and environment and works the same database, so
+agents on either one can share a queue. Either one creates the database, and
+either one migrates it.
 
 ## Building
 
 ```sh
-cd blood && blood build  # writes ./server
+cd blood
+blood build                               # writes ./hird
+blood build central.main -o hird-server   # writes ./hird-server
 ```
 
-Some things here are copies, all made by `sync.py` and committed: the SQLite
-source in `vendor/`, from the `libsqlite3-sys` crate, so both servers run the
-same version, `catalog.blood`, from the tool descriptions the Rust server
-serves, `schema.blood`, from the migrations, `assets.blood`, the skill and
-the OpenCode plugin that installing writes out, and `page.blood`, the page in
-`src/web/index.html`. After upgrading that crate, or
-changing any of those, copy them again:
+They are two programs in one package, and only `hird-server` links HTTP.
+
+Some files are copies, made by `sync.py` and committed:
+
+| File | Copied from |
+|---|---|
+| `vendor/` | the SQLite source in the `libsqlite3-sys` crate, so all run the same version |
+| `schema.blood` | the migrations in `src/db.rs` |
+| `assets.blood` | the skill and the OpenCode plugin that installing writes out |
+| `page.blood`, `watch_page.blood` | `src/web/index.html` and `server/src/watch.html` |
+| `catalog.blood`, `factory_catalog.blood` | the tool descriptions the Rust servers serve |
+| `central_help.blood` | what the Rust `hird-server --help` prints |
+
+After changing any of those, copy them again:
 
 ```sh
-cargo build
-python3 blood/sync.py target/debug/hird
+cargo build --workspace
+python3 blood/sync.py target/debug/hird target/debug/hird-server
 ```
 
-`prose.blood` holds the instructions and is kept by hand.
-
-Register it as you would `hird`: the command is `blood/server mcp`, and it
-takes the same flags.
+`prose.blood` holds the server's instructions and is kept by hand.
 
 ## Testing
 
 ```sh
 just test-blood
+just test-blood-server
 ```
 
-This runs Blood's own checks, then the Rust suite's MCP tests against this
-server. `HIRD_MCP_BIN` is what points them here. One of them requires both
-servers to offer identical tools and instructions, so a change to one that
+The first runs Blood's own checks, then every Rust integration test against
+`blood/hird`; `HIRD_BIN` is what points them here. One of those tests requires
+both programs to offer identical tools and instructions, so a change to one that
 misses the other fails.
+
+The second runs `tests/central_test.py`, which checks a server from the outside
+whichever language it is written in, then sends the same requests, options and
+directories to the Rust and the Blood server and compares what comes back.
+
+The example scripts take `HIRD_BIN` too:
+
+```sh
+HIRD_BIN=$PWD/blood/hird ./examples/review.sh
+```
 
 ## Where it differs
 
-- A request that cannot open a connection is refused, but the server stays up
-  for the client's next try. The Rust server exits.
-- It speaks MCP 2025-06-18, 2025-11-25 and 2026-07-28. The Rust server also
-  speaks the older revisions.
-- Arguments of the wrong type are refused in different words.
+What the commands do, print and store is the same, and so are exit codes.
+These are not:
+
+- **Words for mistakes.** A mistyped option or number is refused in Blood's
+  words, not clap's, and mostly without suggesting the option it resembles. So
+  are tool arguments of the wrong type, and a request body that is not JSON.
+- **Broken TOML.** When a Codex config or a roster has two mistakes, each may
+  name a different one. A line break right beside the `=` inside an inline
+  table is refused here. Either way the file is left alone.
+- **`hird mcp`** stays up when a request cannot open a connection. The Rust
+  server exits.
+- **`hird tui`** does not blink what is overdue or clashing; it only colours
+  it.
+- **`hird web`** drops a request over 64 KiB.
+- **`hird-server`** takes at most 8 KiB and 32 lines of request headers, and on
+  Ctrl-C gives open connections five seconds to finish. The Rust server waits
+  for as long as they stay open.
 
 ## Adding a migration
 
-Port whatever the new schema changes, then raise `KNOWN_SCHEMA` in
-`server.blood`. Until then this server refuses the migrated database.
+Run `sync.py`, which copies the new one into `schema.blood`, then port whatever
+reads or writes what changed.

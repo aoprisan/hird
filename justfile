@@ -38,7 +38,8 @@ test-factory:
 # Build the Blood `hird` and put it through the same integration tests.
 # Needs the Blood 0.0.23 toolchain; `check` does not run this.
 test-blood: build
-    python3 blood/sync.py target/debug/hird
+    cargo build -p hird-server
+    python3 blood/sync.py target/debug/hird target/debug/hird-server
     cd blood && blood check --all-errors && blood test && blood build
     HIRD_BIN="$PWD/blood/hird" cargo test --tests
 
