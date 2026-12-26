@@ -275,7 +275,7 @@ impl Session {
         };
         let agent = agent.running(std::env::var(identity::MODEL_ENV).unwrap_or_default());
         let project = match &attributes.project {
-            Some(project) => identity::resolve_project(Path::new(project)),
+            Some(project) => identity::project_of(Path::new(project)),
             None => {
                 let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
                 identity::resolve_project(&cwd)

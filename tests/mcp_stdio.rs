@@ -2075,3 +2075,23 @@ fn putting_tasks_in_a_group_says_where_each_came_from() {
     assert_eq!(again["placed"][0]["placement"], "already");
     session.shutdown();
 }
+
+/// `--project` beats `HIRD_PROJECT`, so a registration that pins a project
+/// cannot be moved off it by the environment. It names a directory in the
+/// project, and a relative one counts from where the server started.
+#[test]
+fn the_project_flag_wins_over_the_environment() {
+    let sandbox = Sandbox::new();
+    let other = sandbox.dir.path().join("other");
+    std::fs::create_dir_all(other.join(".git")).unwrap();
+    std::fs::create_dir_all(other.join("src")).unwrap();
+    let expected = std::fs::canonicalize(&other).unwrap();
+
+    // The sandbox sets HIRD_PROJECT to its own project.
+    for named in [other.to_str().unwrap(), "../other", "../other/src"] {
+        let mut session = McpSession::start_with_flags(&sandbox, &["--project", named]);
+        let listed = session.call("task_list", json!({})).unwrap();
+        assert_eq!(listed["project"], expected.to_str().unwrap(), "{named}");
+        session.shutdown();
+    }
+}

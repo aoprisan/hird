@@ -43,8 +43,6 @@ misses the other fails.
 
 - A request that cannot open a connection is refused, but the server stays up
   for the client's next try. The Rust server exits.
-- `--project` wins over `HIRD_PROJECT`, as `hird mcp --help` says. In the Rust
-  server the variable wins.
 - It speaks MCP 2025-06-18, 2025-11-25 and 2026-07-28. The Rust server also
   speaks the older revisions.
 - Arguments of the wrong type are refused in different words.
