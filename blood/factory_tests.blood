@@ -558,7 +558,9 @@ test "task_next routes around work waiting on an unmerged dependency" {
 }
 
 test "merged work reopened and rebuilt is not merged until merged again" {
-    provide { Bench } {
+    // On a stopped clock every step shares one instant, so only the order of
+    // the log can tell the old approval from the new build.
+    provide { db.Sq, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemProcess } {
         let w = world(factory_policy.Policy {})?
         let dep = work_at(w, .Merged)?
         let next = dependent(w, [dep])?

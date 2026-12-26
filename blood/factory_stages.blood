@@ -90,13 +90,16 @@ pub fn unfinished_review(c: db.Conn, work_id: str) -> Option<i64> needs { db.Sq 
     .None
 }
 
-/// Whether the latest verdict upheld the work and came after its latest
-/// completion: a verdict on an earlier round says nothing about this one.
+/// Whether the work was upheld after its latest completion: a verdict on an
+/// earlier round says nothing about this one. Order is the log's and not the
+/// clock's, as for merges: two steps can share a millisecond.
 priv fn is_upheld(c: db.Conn, work_id: str) -> bool needs { db.Sq } fails { db.Refused } {
-    let .Some(latest) = db.one(c, r#"SELECT verdict, at FROM task_verdicts WHERE task_id = ?1
-             ORDER BY at DESC, rowid DESC LIMIT 1"#, [db.t(work_id)])? else { return false }
-    let completed = db.texts(c, "SELECT MAX(at) FROM task_events WHERE task_id = ?1 AND kind = 'completed'", [db.t(work_id)])?
-    latest.text(0) == "upheld" && !(latest.text(1) < completed[0])
+    db.number(c, r#"SELECT COALESCE(
+           (SELECT MAX(rowid) FROM task_events
+            WHERE task_id = ?1 AND kind = 'reviewed' AND detail LIKE 'upheld by review %')
+             > COALESCE((SELECT MAX(rowid) FROM task_events
+                         WHERE task_id = ?1 AND kind = 'completed'), 0),
+           0)"#, [db.t(work_id)])? != 0
 }
 
 /// The dependencies of a task that are not merged, by number: in a factory,
