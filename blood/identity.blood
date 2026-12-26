@@ -80,9 +80,18 @@ pub fn env(name: str) -> Option<str> needs { std.sys.Env } {
     if value.is_empty() { .None } else { .Some(value) }
 }
 
+/// A folder the environment names, exactly as it is written there.
+priv fn folder(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(name) else { return .None }
+    if raw.trim().is_empty() { .None } else { .Some(raw) }
+}
+
+/// The home directory, or the current one when the environment will not say.
+pub fn home() -> str needs { std.sys.Env } { folder("HOME") ?? "." }
+
 /// `$XDG_…` when it is set, else the usual place under the home directory.
 pub fn base_dir(xdg: str, under_home: str) -> str needs { std.sys.Env } {
-    env(xdg) ?? std.path.join(env("HOME") ?? ".", under_home)
+    folder(xdg) ?? std.path.join(home(), under_home)
 }
 
 test "actors carry their harness and person" {

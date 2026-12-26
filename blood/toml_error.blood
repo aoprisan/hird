@@ -1,0 +1,576 @@
+/// Why a TOML document would not parse, in the words and the frame of Rust's
+/// `toml` crate. Blood's parser finds the spot; this names what is wrong there.
+namespace toml_error
+
+/// What to draw: `width` carets from the byte `at`, and `what` under them.
+priv struct Finding { at: u64, width: u64, what: str }
+
+priv const EMPTY_KEY: str = "unquoted keys cannot be empty, expected letters, numbers, `-`, `_`"
+priv const BAD_KEY: str = "invalid unquoted key, expected letters, numbers, `-`, `_`"
+priv const UNQUOTED: str = "string values must be quoted, expected literal string"
+priv const DUPLICATE: str = "duplicate key"
+
+pub fn explain(raw: str, e: toml.Error) -> str {
+    let found = finding(raw, std.num.min(e.offset, raw.len()), e.msg)
+    drawn(raw, found)
+}
+
+/// The line, a gutter, the carets and the reason, ending in a newline.
+priv fn drawn(raw: str, f: Finding) -> str {
+    let last = if raw.is_empty() { 0 } else { raw.len() - 1 }
+    let safe = std.num.min(f.at, last)
+    let start = line_start(raw, safe)
+    let line: u64 = 1
+    for i in 0..start { if raw.byte(i) == '\n' { line += 1 } }
+    let column = f.at - safe
+    for i in start..safe { if !inside(raw, i + 1) { column += 1 } }
+    let end = std.text.find_from(raw, "\n", start) ?? raw.len()
+    let room = if end - start > column { end - start - column } else { 0 }
+    let margin = repeated(" ", "$line".len() + 1)
+    let carets = repeated("^", std.num.max(1, std.num.min(f.width, room)))
+    "TOML parse error at line $line, column ${column + 1}\n$margin|\n$line | ${raw[start..end]}\n$margin|${repeated(" ", column + 1)}$carets\n${f.what}\n"
+}
+
+/// Whether the byte at `i` continues a character begun before it.
+priv fn inside(raw: str, i: u64) -> bool { i < raw.len() && (raw.byte(i) & 0xc0) == 0x80 }
+
+priv fn repeated(s: str, n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+priv fn line_start(raw: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && raw.byte(i - 1) != '\n' { i -= 1 }
+    i
+}
+
+/// The byte at `i`, or a newline past the end.
+priv fn peek(raw: str, i: u64) -> u8 { if i < raw.len() { raw.byte(i) } else { '\n' } }
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' }
+
+priv fn is_bare(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+}
+
+/// Whether `b` ends a word: everything TOML gives a meaning of its own.
+priv fn is_stop(b: u8) -> bool {
+    is_space(b) || b == '\n' || b == '\r' || b == '.' || b == '=' || b == ',' || b == '[' || b == ']' || b == '{' || b == '}' || b == '#'
+}
+
+priv fn word_end(raw: str, at: u64) -> u64 {
+    let i = at
+    while i < raw.len() && !is_stop(raw.byte(i)) { i += 1 }
+    i
+}
+
+priv fn skip_space(raw: str, at: u64) -> u64 {
+    let i = at
+    while i < raw.len() && is_space(raw.byte(i)) { i += 1 }
+    i
+}
+
+/// `at` moved back over spaces.
+priv fn back(raw: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && is_space(raw.byte(i - 1)) { i -= 1 }
+    i
+}
+
+/// `at` moved back over spaces, blank lines and lines that are only a comment.
+priv fn back_over_lines(raw: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 {
+        let b = raw.byte(i - 1)
+        if is_space(b) || b == '\n' || b == '\r' {
+            i -= 1
+            continue
+        }
+        let start = line_start(raw, i)
+        let first = skip_space(raw, start)
+        if first < i && raw.byte(first) == '#' { i = start } else { break }
+    }
+    i
+}
+
+priv fn point(at: u64, what: str) -> Finding { Finding { at, width: 1, what: what.clone() } }
+
+/// Whether `at` is past an `=` on its line, and so within a value.
+priv fn in_value(raw: str, at: u64) -> bool { raw[line_start(raw, at)..at].contains("=") }
+
+priv fn finding(raw: str, at: u64, msg: str) -> Finding {
+    if msg == "expected '=' after a key" { return after_key(raw, at) }
+    if msg == "invalid character at the start of a key" || msg == "expected a key" { return at_key(raw, at) }
+    if msg.starts_with("expected ']") { return in_header(raw, at, msg.contains("]]")) }
+    if msg == "expected a value" { return at_value(raw, at) }
+    if msg == "expected a newline after the statement" { return after_statement(raw, at) }
+    if msg == "expected ',' or ']' in an array" { return in_array(raw, at) }
+    if msg == "expected ',' or '}' in an inline table" { return in_table(raw, at) }
+    if msg == "unterminated array" { return point(back_over_lines(raw, at), "unclosed array, expected `]`") }
+    if msg == "unterminated inline table" { return point(back_over_lines(raw, at), "unclosed inline table, expected `}`") }
+    if msg == "control character in a comment" {
+        if peek(raw, at) == '\r' { return point(at + 1, "carriage return must be followed by newline, expected newline") }
+        return point(at, "invalid comment character, expected printable characters")
+    }
+    if msg == "control character in a string" || msg == "unterminated string" { return in_string(raw, at) }
+    if msg == "invalid escape in a string" || msg == "unterminated escape" { return in_escape(raw, at) }
+    if redefines(msg) { return repeated_key(raw, at, msg) }
+    if !in_value(raw, at) { return point(at, msg) }
+    let start = scalar_start(raw, at)
+    if stray(raw, start) is .Some(found) { return found }
+    if scalar(raw, start) is .Some(found) { return found }
+    if whole_scalar(msg) is .Some(what) { return Finding { at: start, width: scalar_end(raw, start) - start, what } }
+    point(at, msg)
+}
+
+/// Whether the value at `start` is the whole right side of a line, and is
+/// followed by something that is no end to it: noticed before the value itself.
+priv fn stray(raw: str, start: u64) -> Option<Finding> {
+    let before = back(raw, start)
+    if before == 0 || raw.byte(before - 1) != '=' || raw[line_start(raw, start)..start].contains("{") { return .None }
+    let next = skip_space(raw, scalar_end(raw, start))
+    let b = peek(raw, next)
+    if b == '\n' || b == '\r' || b == '#' { return .None }
+    .Some(point(next, "unexpected key or value, expected newline, `#`"))
+}
+
+/// The unquoted value that runs up to `at` and on past it, if it is a wrong one.
+priv fn runs_on(raw: str, at: u64) -> Option<Finding> {
+    let start = scalar_start(raw, at)
+    let before = back(raw, start)
+    let quoted = before > 0 && !(raw.byte(before - 1) == '=' || raw.byte(before - 1) == ',' || raw.byte(before - 1) == '[' || raw.byte(before - 1) == '\n')
+    if quoted || start >= at || scalar_end(raw, start) <= at { return .None }
+    if stray(raw, start) is .Some(found) { return .Some(found) }
+    scalar(raw, start)
+}
+
+priv fn after_key(raw: str, at: u64) -> Finding {
+    let b = peek(raw, at)
+    if at > 0 && !is_stop(b) && is_bare(raw.byte(at - 1)) { return bad_key(raw, at) }
+    if !in_value(raw, at) { return point(at, "key with no value, expected `=`") }
+    if b == '}' { return point(at, "invalid literal string, expected `'`") }
+    if b == ',' { return point(at, "extra comma in inline table, expected `=`") }
+    if b == ']' { return point(at, "invalid inline table element, expected `=`") }
+    if at >= raw.len() { return point(back_over_lines(raw, at), "unclosed inline table, expected `}`") }
+    point(at, "missing assignment between key-value pairs, expected `=`")
+}
+
+/// The first run of characters from `at` that a bare key cannot hold.
+priv fn bad_key(raw: str, at: u64) -> Finding {
+    let end = at
+    while end < raw.len() && !is_stop(raw.byte(end)) && !is_bare(raw.byte(end)) { end += 1 }
+    Finding { at, width: end - at, what: BAD_KEY }
+}
+
+priv fn at_key(raw: str, at: u64) -> Finding {
+    let b = peek(raw, at)
+    if !is_stop(b) { return bad_key(raw, at) }
+    if in_value(raw, at) {
+        if b == ',' { return point(at, "extra comma in inline table, expected key") }
+        if b == '{' || b == '[' { return point(at, "missing key for inline table element, expected key") }
+        if b == ']' { return point(at, "invalid inline table element, expected key") }
+        return point(at, EMPTY_KEY)
+    }
+    if at == skip_space(raw, line_start(raw, at)) {
+        if b == ',' || b == '{' || b == '}' { return point(at, "invalid key-value pair, expected key") }
+        if b == ']' { return point(at, "missing table open, expected `[`") }
+    }
+    point(at, EMPTY_KEY)
+}
+
+priv fn in_header(raw: str, at: u64, listed: bool) -> Finding {
+    let b = peek(raw, at)
+    if !is_stop(b) && at > 0 && is_bare(raw.byte(at - 1)) { return bad_key(raw, at) }
+    if !listed { return point(back(raw, at), "unclosed table, expected `]`") }
+    if b == ']' { return point(at + 1, "unclosed array table, expected `]`") }
+    if at > 0 && raw.byte(at - 1) == ']' { return point(at, "unclosed array table, expected `]`") }
+    point(back(raw, at), "unclosed array table, expected `]]`")
+}
+
+priv fn at_value(raw: str, at: u64) -> Finding {
+    let b = peek(raw, at)
+    let before = back_over_lines(raw, at)
+    let previous = if before > 0 { raw.byte(before - 1) } else { '\n' }
+    if b == '=' { return point(at, if previous == '=' { "extra `=`, expected nothing" } else { "unexpected `=` in array, expected value, `]`" }) }
+    if b == ',' && previous != '=' { return point(at, "extra comma in array, expected value") }
+    if b == ']' { return point(at, "missing array opening, expected `[`") }
+    if b == '}' {
+        let opened = raw[line_start(raw, at)..at].contains("{")
+        return point(at, if opened { "invalid literal string, expected `'`" } else { "missing inline table opening, expected `{`" })
+    }
+    if at >= raw.len() && (previous == '[' || previous == ',') { return point(before, "unclosed array, expected `]`") }
+    if stray(raw, at) is .Some(found) { return found }
+    scalar(raw, at) ?? point(at, UNQUOTED)
+}
+
+priv fn after_statement(raw: str, at: u64) -> Finding {
+    if peek(raw, at) == '\r' { return point(at + 1, "carriage return must be followed by newline, expected newline") }
+    if in_value(raw, at) { if runs_on(raw, at) is .Some(found) { return found } }
+    point(at, "unexpected key or value, expected newline, `#`")
+}
+
+priv fn in_array(raw: str, at: u64) -> Finding {
+    let b = peek(raw, at)
+    if b == '=' { return point(at, "unexpected `=` in array, expected value, `]`") }
+    if runs_on(raw, at) is .Some(found) { return found }
+    point(at, "missing comma between array elements, expected `,`")
+}
+
+priv fn in_table(raw: str, at: u64) -> Finding {
+    let b = peek(raw, at)
+    if b == '=' { return point(at, "extra assignment between key-value pairs, expected `,`") }
+    if b == '{' || b == '[' { return point(at, "missing key for inline table element, expected `,`") }
+    if b == ']' { return point(at, "invalid inline table element, expected `,`") }
+    // `1 c` is read as one number, so the trouble shows first at the next `=`.
+    if runs_on(raw, at) is .Some(found) {
+        let next = skip_space(raw, scalar_end(raw, at))
+        return if peek(raw, next) == '=' { point(next, "extra assignment between key-value pairs, expected `,`") } else { found }
+    }
+    point(at, "missing comma between key-value pairs, expected `,`")
+}
+
+/// The opening quotes of the string around `at`, and where they stand.
+priv fn opening(raw: str, at: u64) -> (u64, str) {
+    let i: u64 = 0
+    while i < at {
+        let b = raw.byte(i)
+        if b == '#' {
+            while i < at && raw.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if b != '"' && b != '\'' {
+            i += 1
+            continue
+        }
+        let one: str = raw[i..i + 1].clone()
+        let three = repeated(one, 3)
+        let quotes = if raw[i..].starts_with(three) { three } else { one }
+        let j = i + quotes.len()
+        while j < at && !raw[j..].starts_with(quotes) {
+            j += if b == '"' && raw.byte(j) == '\\' { 2 } else { 1 }
+            while inside(raw, j) { j += 1 }
+        }
+        if j >= at { return (i, quotes) }
+        i = j + quotes.len()
+    }
+    (at, "\"")
+}
+
+priv fn in_string(raw: str, at: u64) -> Finding {
+    let (_, quotes) = opening(raw, at)
+    let block = quotes.len() == 3
+    let kind = "${if block { "multi-line " } else { "" }}${if quotes.starts_with("\"") { "basic" } else { "literal" }} string"
+    let b = peek(raw, at)
+    if at >= raw.len() || (b == '\n' && !block) { return point(at, "invalid $kind, expected `${quotes[0..1]}`") }
+    if b == '\r' && block { return point(at + 1, "carriage return must be followed by newline, expected newline") }
+    let wanted = match kind {
+        "basic string" => "non-double-quote visible characters, `\\`"
+        "literal string" => "non-single-quote visible characters"
+        "multi-line basic string" => "`\\`, characters"
+        _ => "non-single-quote characters"
+    }
+    point(at, "invalid $kind, expected $wanted")
+}
+
+priv fn in_escape(raw: str, at: u64) -> Finding {
+    let spot = if peek(raw, at) == '\\' { at + 1 } else { at }
+    point(spot, "missing escaped value, expected `b`, `e`, `f`, `n`, `r`, `\\`, `\"`, `x`, `u`, `U`")
+}
+
+priv fn redefines(msg: str) -> bool {
+    msg == DUPLICATE || msg == "table is defined more than once" || msg.starts_with("cannot ")
+}
+
+/// The key at `at`: twice in one table when it is the last of its path, else
+/// one that already holds something a table cannot be opened under.
+priv fn repeated_key(raw: str, at: u64, msg: str) -> Finding {
+    let end = key_end(raw, at)
+    let last = peek(raw, skip_space(raw, end)) != '.'
+    let what: str = if last { DUPLICATE } else {
+        "cannot extend value of type ${held(raw, at, end) ?? "table"} with a dotted key"
+    }
+    if msg == "cannot extend an already-defined table with a dotted key" { what = DUPLICATE }
+    Finding { at, width: end - at, what }
+}
+
+priv fn key_end(raw: str, at: u64) -> u64 {
+    let b = peek(raw, at)
+    if b != '"' && b != '\'' { return word_end(raw, at) }
+    let i = at + 1
+    while i < raw.len() && raw.byte(i) != b { i += if b == '"' && raw.byte(i) == '\\' { 2 } else { 1 } }
+    std.num.min(i + 1, raw.len())
+}
+
+/// The kind of value the key ending at `end` holds in the document so far.
+priv fn held(raw: str, at: u64, end: u64) -> Option<str> {
+    let start = line_start(raw, at)
+    let sofar: str = raw[0..start].clone()
+    let doc: Option<toml.Value> = try toml.parse(sofar)
+    let line: str = raw[skip_space(raw, start)..end].clone()
+    let path: str = line.replace("[", "")
+    if !line.starts_with("[") {
+        if header_above(sofar) is .Some(header) { path = "$header.$path" }
+    }
+    let asked: Option<toml.Value> = try toml.parse("[$path]\n")
+    let here = doc?
+    let want = asked?
+    while true {
+        let .Table(steps) = want else { break }
+        if steps.is_empty() { break }
+        let step = steps[0].clone()
+        here = child(here, step.key)?
+        want = step.value
+    }
+    .Some(kind_of(here))
+}
+
+/// The path of the last section opened in a document that parses.
+priv fn header_above(doc: str) -> Option<str> {
+    let found: Option<str> = .None
+    for line in doc.lines() {
+        let l = line.trim()
+        if l.starts_with("[") && !l.starts_with("[[") {
+            if (try l.find("]")) is .Ok(close) { found = .Some(l[1..close].clone()) }
+        }
+    }
+    found
+}
+
+priv fn child(v: toml.Value, key: str) -> Option<toml.Value> {
+    match v {
+        .Table(entries) => {
+            for e in entries { if e.key == key { return .Some(e.value.clone()) } }
+            .None
+        }
+        .Array(items) => if items.is_empty() { .None } else { child(items[items.len() - 1], key) }
+        _ => .None
+    }
+}
+
+priv fn kind_of(v: toml.Value) -> str {
+    match v {
+        .Str(_) => "string"
+        .Int(_) => "integer"
+        .Float(_) => "float"
+        .Bool(_) => "boolean"
+        .DateTime { .. } => "datetime"
+        .Array(_) => "array"
+        .Table(_) => "inline table"
+    }
+}
+
+/// Where the unquoted value around `at` begins.
+priv fn scalar_start(raw: str, at: u64) -> u64 {
+    let i = std.num.min(at, raw.len())
+    while i > 0 {
+        let b = raw.byte(i - 1)
+        if b == '\n' || b == '=' || b == ',' || b == '[' || b == '{' || b == '"' || b == '\'' || b == ']' || b == '}' { break }
+        i -= 1
+    }
+    skip_space(raw, i)
+}
+
+/// Where it ends: words, dots, and a word after a space.
+priv fn scalar_end(raw: str, start: u64) -> u64 {
+    let i = start
+    while i < raw.len() {
+        let next = skip_space(raw, i)
+        let b = peek(raw, next)
+        if next > i && (is_stop(b) || b == '"' || b == '\'') { break }
+        if next >= raw.len() { break }
+        if b == '.' { i = next + 1 }
+        else if is_stop(b) || ((b == '"' || b == '\'') && next == start) { break }
+        else { i = word_end(raw, next) }
+    }
+    i
+}
+
+/// Reasons that are about a whole date or number, however far in they show.
+priv fn whole_scalar(msg: str) -> Option<str> {
+    match msg {
+        "hour must be in 00..23" => .Some("invalid time, expected hour between 00 and 23")
+        "minute must be in 00..59" => .Some("invalid time, expected minute between 00 and 59")
+        "second must be in 00..60" => .Some("invalid time, expected second between 00 and 60")
+        _ => .None
+    }
+}
+
+/// What is wrong with the unquoted value at `start`, when it is a word or a
+/// number that is not one.
+priv fn scalar(raw: str, start: u64) -> Option<Finding> {
+    let end = scalar_end(raw, start)
+    let s: str = raw[start..end].clone()
+    if s.is_empty() { return .Some(point(start, UNQUOTED)) }
+    let whole = invalid(start, s)
+    let first = s.byte(0)
+    if s.contains(" ") && !(first >= '0' && first <= '9') { return .Some(whole) }
+    let word = symbol(first)
+    if !word.is_empty() {
+        if s == word { return .None }
+        let kind = if word == "inf" || word == "nan" { "float" } else { "boolean" }
+        return .Some(Finding { at: start, width: s.len(), what: "invalid $kind, expected `$word`" })
+    }
+    let signed = first == '+' || first == '-'
+    let digits: str = if signed { s[1..].clone() } else { s.clone() }
+    let from = if signed { start + 1 } else { start }
+    if digits.is_empty() { return .Some(whole) }
+    let b = digits.byte(0)
+    if b == '+' || b == '-' { return .Some(point(from, "redundant numeric sign, expected nothing")) }
+    if signed && !symbol(b).is_empty() {
+        if digits == symbol(b) { return .None }
+        if b == 'i' || b == 'I' || b == 'n' || b == 'N' {
+            return .Some(Finding { at: from, width: digits.len(), what: "invalid float, expected `${symbol(b)}`" })
+        }
+        return .Some(whole)
+    }
+    if !((b >= '0' && b <= '9') || b == '_' || b == '.') { return .Some(whole) }
+    if b == '0' && digits.len() > 1 { if radix(digits.byte(1)) is .Some(_) { return radixed(start, from, digits, signed, whole) } }
+    number(start, from, digits, whole)
+}
+
+/// The word a value beginning with `b` is taken to be.
+priv fn symbol(b: u8) -> str {
+    if b == 't' || b == 'T' { "true" } else if b == 'f' || b == 'F' { "false" }
+    else if b == 'i' || b == 'I' { "inf" } else if b == 'n' || b == 'N' { "nan" } else { "" }
+}
+
+/// Text that is no kind of value: a string missing one quote or both.
+priv fn invalid(start: u64, s: str) -> Finding {
+    for quotes in ["'''", "\"\"\"", "'", "\""] {
+        if s.ends_with(quotes) { return point(start, "missing opening quote, expected `$quotes`") }
+    }
+    Finding { at: start, width: s.len(), what: UNQUOTED }
+}
+
+/// The name and base of a `0x`, `0o` or `0b` number.
+priv fn radix(b: u8) -> Option<(str, u8)> {
+    if b == 'x' || b == 'X' { return .Some(("hexadecimal", 16)) }
+    if b == 'o' || b == 'O' { return .Some(("octal", 8)) }
+    if b == 'b' || b == 'B' { return .Some(("binary", 2)) }
+    .None
+}
+
+priv fn radixed(start: u64, from: u64, s: str, signed: bool, whole: Finding) -> Option<Finding> {
+    let (name, base) = radix(s.byte(1))?
+    if s.contains(" ") { return .Some(whole.clone()) }
+    if signed { return .Some(point(start, "integers with a radix cannot be signed, expected nothing")) }
+    let mark = s.byte(1)
+    if mark < 'a' {
+        let right = match base { 16 => "0x", 8 => "0o", _ => "0b" }
+        return .Some(Finding { at: from, width: 2, what: "radix must be lowercase, expected `$right`" })
+    }
+    for i in 2..s.len() {
+        let b = s.byte(i)
+        if i == 2 && (b == '+' || b == '-') { return .Some(point(from + i, "unexpected sign, expected nothing")) }
+        if b != '_' && !digit_in(b, base) { return .Some(point(from + i, "invalid $name number")) }
+    }
+    underscores(from, s, 2, false)
+}
+
+priv fn digit_in(b: u8, base: u8) -> bool {
+    if b >= '0' && b <= '9' { return b - '0' < base }
+    base == 16 && ((b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F'))
+}
+
+priv fn number(start: u64, from: u64, s: str, whole: Finding) -> Option<Finding> {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    let rest = s[i..]
+    if rest.starts_with("-") {
+        let what = not_date(s)?
+        return .Some(Finding { at: start, width: from - start + s.len(), what: "invalid $what" })
+    }
+    if rest.starts_with(":") { return .None }
+    if rest.contains(" ") { return .Some(whole.clone()) }
+    let real = rest.contains(".") || rest.contains("e") || rest.contains("E")
+    if real { if not_float(from, s) is .Some(found) { return .Some(found) } }
+    else if !rest.is_empty() && !rest.starts_with("_") { return .Some(whole.clone()) }
+    else if s.len() > 1 && s.starts_with("0") { return .Some(point(from, "unexpected leading zero, expected nothing")) }
+    if underscores(from, s, 0, real) is .Some(found) { return .Some(found) }
+    if real { return .None }
+    let plain: str = s.replace("_", "")
+    for b in std.bytes.of_str(plain) { if b < '0' || b > '9' { return .None } }
+    .Some(Finding { at: start, width: from - start + s.len(), what: "invalid type: integer `$plain` as i128, expected any valid TOML value" })
+}
+
+/// What a date beginning `s` lacks.
+priv fn not_date(s: str) -> Option<str> {
+    let i: u64 = 0
+    let years = digits_at(s, mut i)
+    i += 1
+    let month_at = i
+    let months = digits_at(s, mut i)
+    if months == 0 { return .Some("date, expected month") }
+    if i >= s.len() || s.byte(i) != '-' { return .Some("date, expected `-` (MM-DD)") }
+    i += 1
+    let days = digits_at(s, mut i)
+    if days == 0 { return .Some("date, expected day") }
+    if years != 4 { return .Some("date, expected a four-digit year (YYYY)") }
+    if months != 2 { return .Some("date, expected a two-digit month (MM)") }
+    if days != 2 { return .Some("date, expected a two-digit day (DD)") }
+    let month = std.num.parse_i64(s[month_at..month_at + 2]) ?? 0
+    if month < 1 || month > 12 { return .Some("date, expected month between 01 and 12") }
+    if i < s.len() && !(s.byte(i) == ' ' || s.byte(i) == 'T' || s.byte(i) == 't') { return .Some("date-time, expected `T` between date and time") }
+    .None
+}
+
+/// Reads mantissa, fraction and exponent, and stops at the first without digits.
+priv fn not_float(from: u64, s: str) -> Option<Finding> {
+    let i: u64 = 0
+    let mantissa = digits_at(s, mut i)
+    if mantissa == 0 { return .Some(point(from, "invalid mantissa, expected digits")) }
+    if mantissa > 1 && s.starts_with("0") { return .Some(point(from, "unexpected leading zero, expected nothing")) }
+    if i < s.len() && s.byte(i) == '.' {
+        i += 1
+        let at = i
+        if digits_at(s, mut i) == 0 { return .Some(point(from + at, "invalid fraction, expected digits")) }
+    }
+    if i < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        if i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+        let at = i
+        if digits_at(s, mut i) == 0 { return .Some(point(from + at, "invalid exponent, expected digits")) }
+    }
+    if i < s.len() { return .Some(Finding { at: from + i, width: s.len() - i, what: "invalid float, expected nothing" }) }
+    .None
+}
+
+/// How many digits stand at `i`, which moves past them and any underscores.
+priv fn digits_at(s: str, mut i: u64) -> u64 {
+    let n: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' { n += 1 } else if b != '_' { break }
+        i += 1
+    }
+    n
+}
+
+/// The first underscore that is not between two digits.
+priv fn underscores(from: u64, s: str, first: u64, real: bool) -> Option<Finding> {
+    let base: u8 = if real { 10 } else { 16 }
+    for i in first..s.len() {
+        if s.byte(i) != '_' { continue }
+        let between = i > first && i + 1 < s.len() && digit_in(s.byte(i - 1), base) && digit_in(s.byte(i + 1), base)
+        if !between { return .Some(point(from + i, "`_` may only go between digits, expected nothing")) }
+    }
+    .None
+}
+
+test "reasons are framed and worded as Rust's toml crate has them" {
+    let cases: Vec<(str, str)> = [
+        ("a = 1\na = 2\n", "line 2, column 1\n  |\n2 | a = 2\n  | ^\nduplicate key\n")
+        ("mcp = 3\n[mcp.hird]\n", "line 2, column 2\n  |\n2 | [mcp.hird]\n  |  ^^^\ncannot extend value of type integer with a dotted key\n")
+        ("a = 1 2\n", "line 1, column 5\n  |\n1 | a = 1 2\n  |     ^^^\nstring values must be quoted, expected literal string\n")
+        ("a = [1\n", "line 1, column 7\n  |\n1 | a = [1\n  |       ^\nunclosed array, expected `]`\n")
+        ("a = tru\n", "line 1, column 5\n  |\n1 | a = tru\n  |     ^^^\ninvalid boolean, expected `true`\n")
+        ("a = = 1\n", "line 1, column 5\n  |\n1 | a = = 1\n  |     ^\nextra `=`, expected nothing\n")
+        ("a = \"\"\"x\n", "line 1, column 10\n  |\n1 | a = \"\"\"x\n  |          ^\ninvalid multi-line basic string, expected `\"`\n")
+    ]
+    for (raw, want) in cases {
+        let toml.Error { line, col, offset, msg } = (try toml.parse(raw)).err() ?? { return }
+        assert explain(raw, toml.Error { line, col, offset, msg }) == "TOML parse error at $want"
+    }
+}

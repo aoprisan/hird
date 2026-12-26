@@ -1,3 +1,270 @@
+/// `hird register`: write this binary's MCP registration into a harness's
+/// config file. It always names the absolute path of the binary doing the
+/// writing, and each harness has one file it is written to.
 namespace register
 
-pub fn run(args: options.RegisterArgs, db_flag: Option<str>) needs { hird.World } fails { db.Refused } { fail db.Refused { msg: "not yet" } }
+@derive(Copy) priv enum Outcome { Created, Added, Replaced, Unchanged }
+
+/// One MCP server entry, before it takes a harness's shape. `env` is sorted.
+pub struct Registration {
+    pub name: str
+    pub command: str
+    pub args: Vec<str>
+    pub env: Vec<(str, str)>
+}
+
+pub fn run(args: options.RegisterArgs, db_flag: Option<str>) needs { hird.World } fails { db.Refused } {
+    let harness = args.harness
+    let env: Vec<(str, str)> = []
+    let capabilities = tokens.normalize_all(args.capabilities, "capability")?
+    if !capabilities.is_empty() { env.push(("HIRD_CAPABILITIES", std.text.join(capabilities, ","))) }
+    if db_flag is .Some(path) { env.push(("HIRD_DB", path.clone())) }
+    env.push(("HIRD_HARNESS", harness_name(harness)))
+    if identity.clamp(args.identity ?? "", 32) is .Some(who) { env.push(("HIRD_IDENTITY", who)) }
+    let reg = Registration { name: args.name.clone(), command: files.this_binary(), args: ["mcp"], env }
+    let path = config_path(harness, std.sys.Fs.resolve(".") ?? ".")
+
+    if args.print {
+        hird.say("# ${label(harness)} — $path\n${reg.render(harness)}")
+        return
+    }
+    let outcome = match container(harness) {
+        .Some(key) => write_json(path, key, reg, harness, args.force)?
+        .None => write_toml(path, reg, args.force)?
+    }
+    let shown: Vec<str> = []
+    for (key, value) in reg.env { shown.push("$key=$value") }
+    hird.say("${describe(outcome, reg.name, path)}\n  command  ${reg.command} ${std.text.join(reg.args, " ")}\n  env      ${std.text.join(shown, "  ")}\nnext: ${next_step(harness)}\n")
+}
+
+/// What the board calls this harness's sessions. Both Copilots are one: one
+/// person's editor and terminal are the same reviewer.
+priv fn harness_name(h: options.Harness) -> str {
+    match h {
+        .ClaudeCode => "claude-code"
+        .Codex => "codex"
+        .Copilot => "copilot"
+        .CopilotCli => "copilot"
+        .Gemini => "gemini"
+        .Opencode => "opencode"
+    }
+}
+
+/// What the command line calls it.
+priv fn flag_name(h: options.Harness) -> str { if h is .CopilotCli { "copilot-cli" } else { harness_name(h) } }
+
+priv fn label(h: options.Harness) -> str {
+    match h {
+        .ClaudeCode => "Claude Code"
+        .Codex => "the Codex CLI"
+        .Copilot => "Copilot in VS Code"
+        .CopilotCli => "the Copilot CLI"
+        .Gemini => "the Gemini CLI"
+        .Opencode => "OpenCode"
+    }
+}
+
+/// The one file this harness reads, inside the checkout for those that have a
+/// documented project scope.
+priv fn config_path(h: options.Harness, cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    match h {
+        .ClaudeCode => std.path.join(cwd, ".mcp.json")
+        .Codex => std.path.join(identity.home(), ".codex/config.toml")
+        .Copilot => std.path.join(cwd, ".vscode/mcp.json")
+        .CopilotCli => std.path.join(identity.home(), ".copilot/mcp-config.json")
+        .Gemini => std.path.join(cwd, ".gemini/settings.json")
+        .Opencode => {
+            let plain = std.path.join(identity.base_dir("XDG_CONFIG_HOME", ".config"), "opencode/opencode.json")
+            if !files.there(plain) && files.there("${plain}c") { "${plain}c" } else { plain }
+        }
+    }
+}
+
+/// The top-level key the servers are under; none for the one that reads TOML.
+priv fn container(h: options.Harness) -> Option<str> {
+    match h {
+        .Codex => .None
+        .Copilot => .Some("servers")
+        .Opencode => .Some("mcp")
+        _ => .Some("mcpServers")
+    }
+}
+
+/// The step this command cannot take for the human.
+priv fn next_step(h: options.Harness) -> str {
+    match h {
+        .ClaudeCode => "start a session in this directory; `claude mcp list` confirms it"
+        .Codex => "restart the Codex CLI; `codex mcp list` confirms it"
+        .Copilot => "in VS Code: MCP: List Servers → hird → Start Server, then tick hird in the agent-mode tools picker"
+        .CopilotCli => "restart the Copilot CLI; `/mcp` confirms it"
+        .Gemini => "restart the Gemini CLI; `gemini mcp list` confirms it"
+        .Opencode => "restart OpenCode; `opencode mcp list` confirms it"
+    }
+}
+
+priv fn describe(outcome: Outcome, name: str, path: str) -> str {
+    match outcome {
+        .Created => "registered $name in $path"
+        .Added => "added $name to $path"
+        .Replaced => "replaced $name in $path"
+        .Unchanged => "$name was already registered in $path"
+    }
+}
+
+/// The entry in the JSON dialect the harness expects.
+priv fn Registration.as_json(reg: Registration, h: options.Harness) -> json.Value {
+    let env: Vec<json.Member> = []
+    for (key, value) in reg.env { env.push(json.member(key, json.text(value))) }
+    if h is .Opencode {
+        let command: Vec<str> = [reg.command.clone()]
+        for arg in reg.args { command.push(arg.clone()) }
+        return json.object([
+            json.member("type", json.text("local"))
+            json.member("command", json.texts(command))
+            json.member("environment", json.object(env))
+        ])
+    }
+    let entry: Vec<json.Member> = []
+    // VS Code and the Copilot CLI disagree about what to call a subprocess
+    // speaking stdio, and the others know no `type` at all.
+    if h is .Copilot { entry.push(json.member("type", json.text("stdio"))) }
+    if h is .CopilotCli { entry.push(json.member("type", json.text("local"))) }
+    entry.push(json.member("command", json.text(reg.command)))
+    entry.push(json.member("args", json.texts(reg.args)))
+    entry.push(json.member("env", json.object(env)))
+    // Without this the CLI registers the server and exposes none of it.
+    if h is .CopilotCli { entry.push(json.member("tools", json.texts(["*"]))) }
+    json.object(entry)
+}
+
+/// The entry as TOML, with `env` inline: a header of its own at the end of
+/// somebody's file would swallow the next key they add.
+priv fn Registration.as_toml(reg: Registration) -> str {
+    let env: Vec<str> = []
+    for (key, value) in reg.env { env.push("$key = ${toml_text.string(value)}") }
+    let args: Vec<str> = []
+    for arg in reg.args { args.push(toml_text.string(arg)) }
+    "[mcp_servers.${reg.name}]\ncommand = ${toml_text.string(reg.command)}\nargs = [${std.text.join(args, ", ")}]\nenv = { ${std.text.join(env, ", ")} }\n"
+}
+
+/// The same entry as it reads back, for comparing with what is there.
+priv fn Registration.as_toml_value(reg: Registration) -> toml.Value {
+    let env: Vec<toml.Entry> = []
+    for (key, value) in reg.env { env.push(toml.Entry { key: key.clone(), value: .Str(value.clone()) }) }
+    let args: Vec<toml.Value> = []
+    for arg in reg.args { args.push(.Str(arg.clone())) }
+    .Table([
+        toml.Entry { key: "command", value: .Str(reg.command.clone()) }
+        toml.Entry { key: "args", value: .Array(args) }
+        toml.Entry { key: "env", value: .Table(env) }
+    ])
+}
+
+/// What would be written, for `--print`.
+priv fn Registration.render(reg: Registration, h: options.Harness) -> str {
+    let .Some(key) = container(h) else { return reg.as_toml() }
+    let servers = json.object([json.member(reg.name, reg.as_json(h))])
+    "${json.object([json.member(key, servers)]).pretty()}\n"
+}
+
+/// An entry that differs is refused rather than overwritten: most likely
+/// somebody tuned it by hand, and this command knows nothing about why.
+priv fn write_json(path: str, key: str, reg: Registration, h: options.Harness, force: bool) -> Outcome needs { std.sys.Fs } fails { db.Refused } {
+    let entry = reg.as_json(h)
+    let found = files.read(path)?
+    let raw = found ?? ""
+    let doc = if files.blank(raw) { json.object([]) } else {
+        json.parse(raw) catch {
+            json.Bad { msg } => { fail db.Refused { msg: "$path is not JSON this can edit ($msg). Comments and trailing commas are legal in some of these files and not in any JSON parser — add the block by hand, or see `hird register ${flag_name(h)} --print`" } }
+        }
+    }
+    if !(doc is .Object(_)) { fail db.Refused { msg: "$path is JSON, but not an object" } }
+    let servers = json.object([])
+    if doc.get(key) is .Some(there) { servers = there.to_owned() }
+    if !(servers is .Object(_)) { fail db.Refused { msg: "$path has a `$key` that is not an object; leaving it alone" } }
+    let outcome: Outcome = if found is .Some(_) { .Added } else { .Created }
+    if servers.get(reg.name) is .Some(current) {
+        if current.same(entry) { return .Unchanged }
+        if !force { fail differs(path, reg.name, "${current.pretty()}\n") }
+        outcome = .Replaced
+    }
+    files.write(path, "${doc.with(key, servers.with(reg.name, entry)).pretty()}\n")?
+    outcome
+}
+
+priv fn differs(path: str, name: str, shown: str) -> db.Refused {
+    db.Refused { msg: "$path already registers ${text.quoted(name)}, differently:\n\n$shown\nre-run with --force to replace it" }
+}
+
+/// Read for the comparison and spliced as text for the write, so that every
+/// comment in somebody's config survives.
+priv fn write_toml(path: str, reg: Registration, force: bool) -> Outcome needs { std.sys.Fs } fails { db.Refused } {
+    let found = files.read(path)?
+    let raw: str = found.clone() ?? ""
+    let doc = match try toml_text.parse(raw) {
+        .Ok(doc) => doc
+        .Err(e) => { fail db.Refused { msg: "$path is not valid TOML; leaving it alone: ${toml_error.explain(toml_text.unmarked(raw), e)}" } }
+    }
+    let outcome: Outcome = if found is .Some(_) { .Added } else { .Created }
+    if (doc.get("mcp_servers") ?? .Table([])).get(reg.name) is .Some(current) {
+        let shown = toml_text.document(current)
+        if shown == toml_text.document(reg.as_toml_value()) { return .Unchanged }
+        if !force { fail differs(path, reg.name, shown) }
+        outcome = .Replaced
+    }
+    files.write(path, spliced(raw, reg.name, reg.as_toml()))?
+    outcome
+}
+
+/// `raw` with the block for `name` replaced, or added at the end.
+priv fn spliced(raw: str, name: str, block: str) -> str {
+    if span_of(raw, name) is .Some((from, to)) { return "${raw[0..from]}$block${raw[to..]}" }
+    if raw.is_empty() { return block.clone() }
+    let gap = if raw.ends_with("\n") { "\n" } else { "\n\n" }
+    "$raw$gap$block"
+}
+
+/// Where `[mcp_servers.<name>]` starts, and where the next header does.
+priv fn span_of(raw: str, name: str) -> Option<(u64, u64)> {
+    let start: Option<u64> = .None
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = (raw.find_from("\n", at) ?? (raw.len() - 1)) + 1
+        let line = raw[at..end].trim()
+        match start {
+            .None => { if line == "[mcp_servers.$name]" || line == "[mcp_servers.\"$name\"]" { start = .Some(at) } }
+            .Some(from) => { if line.starts_with("[") { return .Some((from, at)) } }
+        }
+        at = end
+    }
+    match start {
+        .Some(from) => .Some((from, raw.len()))
+        .None => .None
+    }
+}
+
+priv fn sample() -> Registration {
+    Registration { name: "hird", command: "/opt/bin/hird", args: ["mcp"], env: [("HIRD_HARNESS", "codex")] }
+}
+
+test "each JSON harness gets its own dialect" {
+    assert sample().as_json(.Copilot).get_str("type") == .Some("stdio") && sample().as_json(.Copilot).get("tools") is .None
+    assert sample().as_json(.CopilotCli).compact() == r#"{"type":"local","command":"/opt/bin/hird","args":["mcp"],"env":{"HIRD_HARNESS":"codex"},"tools":["*"]}"#
+    assert sample().as_json(.ClaudeCode).compact() == r#"{"command":"/opt/bin/hird","args":["mcp"],"env":{"HIRD_HARNESS":"codex"}}"#
+    assert sample().as_json(.Opencode).compact() == r#"{"type":"local","command":["/opt/bin/hird","mcp"],"environment":{"HIRD_HARNESS":"codex"}}"#
+}
+
+test "the TOML block keeps env inline and reads back as what it is compared with" {
+    let block = sample().as_toml()
+    assert block == "[mcp_servers.hird]\ncommand = \"/opt/bin/hird\"\nargs = [\"mcp\"]\nenv = { HIRD_HARNESS = \"codex\" }\n"
+    let back = (toml.parse(block)?.get("mcp_servers") ?? .Table([])).get("hird") ?? .Table([])
+    assert toml_text.document(back) == toml_text.document(sample().as_toml_value())
+}
+
+test "only the block itself is replaced" {
+    let raw = "# mine\n[mcp_servers.hird]\ncommand = \"x\"\n\n[mcp_servers.other]\ncommand = \"y\"\n"
+    assert spliced(raw, "hird", "NEW\n") == "# mine\nNEW\n[mcp_servers.other]\ncommand = \"y\"\n"
+    assert spliced("a = 1", "hird", "NEW\n") == "a = 1\n\nNEW\n"
+    assert spliced("[mcp_servers.\"hird\"]", "hird", "NEW\n") == "NEW\n"
+    assert spliced("", "hird", "NEW\n") == "NEW\n"
+}

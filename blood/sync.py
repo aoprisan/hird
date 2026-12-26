@@ -5,7 +5,8 @@
 
 Copies SQLite's source out of the libsqlite3-sys crate the Rust build already
 uses, so both run the same SQLite; schema.blood from the migrations in
-src/db.rs; and catalog.blood from the tool descriptions the given Rust binary
+src/db.rs; assets.blood from the skill and the OpenCode plugin the Rust binary
+embeds; and catalog.blood from the tool descriptions the given Rust binary
 serves. Without a binary the catalog is left alone.
 """
 import json
@@ -54,6 +55,21 @@ def write_schema():
     print(f"schema.blood: {len(steps)} migrations")
 
 
+def write_assets():
+    out = [
+        "/// The files the installer writes out, copied whole by sync.py from the ones the",
+        "/// Rust binary embeds; do not edit them here.",
+        "namespace assets",
+        "",
+    ]
+    for name, path in (("SKILL", "skills/hird/SKILL.md"), ("OPENCODE_PLUGIN", "src/usage_hook/opencode.js")):
+        text = (HERE.parent / path).read_text()
+        assert '"##' not in text and "\r" not in text
+        out += [f"/// `{path}`", f'pub const {name}: str = r##"{text}"##', ""]
+    (HERE / "assets.blood").write_text("\n".join(out))
+    print("assets.blood: the skill and the OpenCode plugin")
+
+
 def tools(binary):
     with tempfile.TemporaryDirectory() as scratch:
         env = dict(os.environ, HIRD_DB=f"{scratch}/hird.db", XDG_CONFIG_HOME=scratch, HIRD_PROJECT=scratch)
@@ -96,5 +112,6 @@ def write_catalog(binary):
 
 vendor_sqlite()
 write_schema()
+write_assets()
 if len(sys.argv) > 1:
     write_catalog(os.path.abspath(sys.argv[1]))

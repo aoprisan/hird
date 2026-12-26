@@ -160,7 +160,7 @@ namespace options
 
 @derive(cli.Command) pub struct RegisterArgs {
     @cli.Command(positional: true, help: "Which harness to register with. Each has one config file, and this writes to that one")
-    pub harness: str
+    pub harness: Harness
     @cli.Command(value_name: "NAME", help: "Name the server something other than `hird` — for a second registration alongside the first, usually with its own `--db`")
     pub name: str = "hird"
     @cli.Command(help: "Print what would be written and write nothing")
@@ -445,6 +445,9 @@ pub struct Hird {
 }
 
 @derive(cli.Value, Copy, Eq) pub enum UsageHook { ClaudeCode, Codex, Gemini, Opencode, Copilot }
+
+/// The harnesses `hird register` knows.
+@derive(cli.Value, Copy, Eq) pub enum Harness { ClaudeCode, Codex, Copilot, CopilotCli, Gemini, Opencode }
 
 /// The hidden commands are other spellings of ones that are listed.
 priv const ALIASES: [(str, str, str); 7] = [

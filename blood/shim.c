@@ -77,3 +77,18 @@ int32_t hs_script(int64_t db, const uint8_t *sql, size_t n) {
 
 void hs_finalize(int64_t st) { sqlite3_finalize(ST(st)); }
 int64_t hs_changes(int64_t db) { return sqlite3_changes64(DB(db)); }
+
+/* The path of the running program, unresolved; its length, or 0. */
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+int64_t hs_this_binary(uint8_t *out, size_t cap) {
+  uint32_t n = (uint32_t)cap;
+  return _NSGetExecutablePath((char *)out, &n) == 0 ? (int64_t)strlen((char *)out) : 0;
+}
+#else
+#include <unistd.h>
+int64_t hs_this_binary(uint8_t *out, size_t cap) {
+  ssize_t n = readlink("/proc/self/exe", (char *)out, cap);
+  return n > 0 && (size_t)n < cap ? (int64_t)n : 0;
+}
+#endif
