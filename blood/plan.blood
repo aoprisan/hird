@@ -343,7 +343,7 @@ pub fn Plan.preview(p: Plan) -> Preview {
         }
     }
     let waves: Vec<Vec<str>> = []
-    for round in rollup.rounds(numbers, edges) {
+    for round in deps.dispatch_waves(numbers, edges) {
         let names: Vec<str> = []
         for i in round { names.push(p.tasks[i.to_u64()].name.clone()) }
         waves.push(names)

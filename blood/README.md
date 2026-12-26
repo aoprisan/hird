@@ -21,8 +21,9 @@ cd blood && blood build  # writes ./server
 Some things here are copies, all made by `sync.py` and committed: the SQLite
 source in `vendor/`, from the `libsqlite3-sys` crate, so both servers run the
 same version, `catalog.blood`, from the tool descriptions the Rust server
-serves, `schema.blood`, from the migrations, and `assets.blood`, the skill and
-the OpenCode plugin that installing writes out. After upgrading that crate, or
+serves, `schema.blood`, from the migrations, `assets.blood`, the skill and
+the OpenCode plugin that installing writes out, and `page.blood`, the page in
+`src/web/index.html`. After upgrading that crate, or
 changing any of those, copy them again:
 
 ```sh

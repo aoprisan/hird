@@ -240,7 +240,7 @@ pub fn Desk.refresh(mut d: Desk) needs { session.Live } fails { db.Refused } {
     for edge in deps.edges_in(c, scope)? {
         if !d.is_focused() || (shown.contains(edge.task) && shown.contains(edge.on)) { d.edges.push(edge) }
     }
-    d.waves = rollup.rounds(pending, d.edges)
+    d.waves = deps.dispatch_waves(pending, d.edges)
     d.look()
     d.agents = d.live_agents()?
 

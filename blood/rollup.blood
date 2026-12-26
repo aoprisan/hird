@@ -95,34 +95,7 @@ pub fn depth(path: str) -> u64 { path.split("/").len() - 1 }
 
 pub fn under(path: str, base: str) -> bool { path == base || path.starts_with("$base/") }
 
-/// The unfinished tasks in rounds: each one comes right after the last thing
-/// it waits for, so the number of rounds is the longest chain.
-pub fn rounds(pending: Vec<i64>, edges: Vec<deps.Edge>) -> Vec<Vec<i64>> {
-    let level: std.Map<i64, u64> = std.Map.new()
-    let ordered = pending.clone()
-    ordered.sort()
-    for seq in ordered { level.insert(seq, 0) }
-    for _ in 0..=ordered.len() {
-        let changed = false
-        for edge in edges {
-            let .Some(behind) = level.lookup(edge.on) else { continue }
-            let .Some(mine) = level.lookup(edge.task) else { continue }
-            if mine > behind { continue }
-            level.insert(edge.task, behind + 1)
-            changed = true
-        }
-        if !changed { break }
-    }
-    let out: Vec<Vec<i64>> = []
-    for seq in ordered {
-        let at = level.lookup(seq) ?? 0
-        while out.len() <= at { out.push([]) }
-        out[at].push(seq)
-    }
-    out
-}
-
-priv fn waves(pending: Vec<i64>, edges: Vec<deps.Edge>) -> i64 { rounds(pending, edges).len().to_i64() }
+priv fn waves(pending: Vec<i64>, edges: Vec<deps.Edge>) -> i64 { deps.dispatch_waves(pending, edges).len().to_i64() }
 
 /// Every group in a project, parents before what is under them.
 pub fn of_project(c: db.Conn, project: str, holds: bool) -> Vec<Rollup> needs { db.Store } fails { db.Refused } {
@@ -189,7 +162,6 @@ test "waves follow the longest chain" {
     assert waves([], []) == 0
     assert waves([1, 2, 3], []) == 1
     assert waves([1, 2, 3], [deps.Edge { task: 3, on: 2 }, deps.Edge { task: 2, on: 1 }]) == 3
-    assert rounds([3, 1, 2], [deps.Edge { task: 2, on: 3 }]) == [[1, 3], [2]]
     assert waves([2], [deps.Edge { task: 2, on: 1 }]) == 1
     assert under("a/b", "a") && !under("ab", "a") && depth("a/b") == 1
 }

@@ -1,3 +1,442 @@
+/// `hird web`: the board in a browser. A viewer and nothing more: it listens
+/// on loopback, dies with the terminal, and has no route that writes.
+///
+/// One thread serves everyone. It waits on every socket at once, and twice a
+/// second does what any reader of the board does: returns lapsed leases,
+/// looks at the tree now and then, and tells the open feeds what landed.
 namespace web
 
-pub fn run(db_path: str, args: options.WebArgs) needs { hird.World } fails { db.Refused } { fail db.Refused { msg: "not yet" } }
+/// What serving takes besides what a command does.
+pub bundle Wire = { std.sys.Net, std.sys.Poll, std.sys.Dns }
+
+priv const TICK_NS: u64 = 500_000_000
+/// How long a client may leave a request unfinished or an answer unread.
+priv const PATIENCE_NS: u64 = 10_000_000_000
+/// How often a quiet feed says it is still there.
+priv const KEEPALIVE_NS: u64 = 15_000_000_000
+priv const MAX_REQUEST: u64 = 65_536
+priv const LISTENER: u64 = 0
+
+/// Somebody following the trail.
+priv struct Feed {
+    project: Option<str>
+    cursor: i64
+    last_word: u64
+}
+
+/// One connection: what it has said, and what it has yet to be sent.
+priv linear struct Visitor {
+    fd: std.os.Fd
+    token: u64
+    heard: std.bytes.Bytes
+    owed: std.bytes.Bytes
+    sent: u64
+    /// When a byte last went either way.
+    moved: u64
+    feed: Option<Feed>
+    answered: bool
+    hung_up: bool
+    gone: bool
+    /// Whether the poller is asked to say when it can be written to.
+    writing: bool
+}
+
+pub fn run(db_path: str, args: options.WebArgs) needs { hird.World, Wire } fails { db.Refused } {
+    let s = session.open(db_path, options.McpArgs {})?
+    let listener = listen(args.bind, args.port)?
+    let served = try {
+        let port = std.sys.Net.local_port(listener.fd)?
+        let everyone = s.scope(args.scope.all_projects) is .None
+        hird.say("hird web: http://${listener.at.with_port(port).text()}/\n")
+        hird.say("  board     ${if everyone { "every project" } else { s.project.clone() }}\n  database  $db_path\n  read-only; Ctrl-C stops it\n")
+        std.sys.Net.set_nonblocking(listener.fd, true)?
+        serve(s, listener.fd, everyone)?
+    }
+    listener.close()
+    let ended = match served { .Ok(e) | .Err(e) => e.kind.message() }
+    fail db.Refused { msg: "hird web stopped: $ended" }
+}
+
+priv linear struct Listener { fd: std.os.Fd, at: std.sys.SocketAddr }
+
+priv fn Listener.close(move l: Listener) needs { std.sys.Net } {
+    let Listener { fd, .. } = l
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Listen on the first address `host` names that will have us.
+priv fn listen(host: str, port: u16) -> Listener needs { Wire } fails { db.Refused } {
+    let why = "failed to lookup address information: Name or service not known"
+    for at in addresses(host, port) {
+        let tried = try std.sys.Net.listen(at, std.sys.ListenOptions {})
+        match move tried {
+            .Ok(fd) => { return Listener { fd, at } }
+            .Err(e) => { why = system_message(e.kind) }
+        }
+    }
+    fail db.Refused { msg: "cannot listen on $host:$port: $why" }
+}
+
+/// What the system said, numbered the way Rust numbers it.
+priv fn system_message(kind: std.sys.IoKind) -> str {
+    match kind {
+        .Other(code) => "${kind.message()} (os error $code)"
+        .Denied => "${kind.message()} (os error 13)"
+        _ => kind.message()
+    }
+}
+
+priv fn addresses(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } {
+    if (try std.sys.IpAddr.parse(host)).ok() is .Some(ip) { return [std.sys.SocketAddr.from_ip(ip, port)] }
+    std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(host) ?? [], port) ?? []
+}
+
+/// Serve until the process is stopped, or answer with what stopped it.
+priv fn serve(s: session.Session, listener: std.os.Fd, everyone: bool) -> std.sys.IoError needs { hird.World, Wire } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    let visitors: Vec<Visitor> = Vec.new_linear<Visitor>()
+    defer { dismiss(move visitors) }
+    let ready: Vec<std.sys.PollEvent> = []
+    let next: u64 = LISTENER + 1
+    let tick = std.sys.Clock.now() + TICK_NS
+    let looked = std.sys.Clock.now()
+    loop {
+        let started = std.sys.Clock.now()
+        std.sys.Poll.wait(mut poller, mut ready, .Some(if tick > started { tick - started } else { 0 })) catch { e => { return e } }
+        let now = std.sys.Clock.now()
+        for event in ready {
+            if event.token.raw == LISTENER { welcome(mut poller, listener, mut visitors, mut next, now) }
+        }
+        let ticking = now >= tick
+        if ticking {
+            tick = now + TICK_NS
+            s.announce_expired(tasks.sweep_leases(s.c) ?? [])
+            if now - looked >= events.LOOK_NS {
+                looked = now
+                if s.witness is .Some(w) { let _ = try w.sweep(s.c, s.project, "", ACTOR) }
+            }
+        }
+        let staying: Vec<Visitor> = Vec.new_linear<Visitor>()
+        while !visitors.is_empty_linear() {
+            let v = visitors.pop_linear() ?? { break }
+            for event in ready {
+                if event.token.raw != v.token { continue }
+                if event.readable || event.hangup || event.error { v.listen(now) }
+            }
+            if v.feed is .None && !v.answered && (v.hung_up || is_complete(v.heard)) { v.answer(s, everyone, now) }
+            if ticking { v.follow(s, now) }
+            v.speak(now)
+            if !v.gone { v.arm(mut poller) }
+            if v.gone { v.leave(mut poller) } else { staying.push_linear(move v) }
+        }
+        dismiss(move visitors)
+        visitors = move staying
+    }
+}
+
+/// What the look at the tree signs with.
+priv const ACTOR: str = "web"
+
+priv fn dismiss(move visitors: Vec<Visitor>) needs { std.sys.Net } {
+    std.Vec.drain_with(move visitors, { move v => v.close() })
+}
+
+/// Take in everybody at the door.
+priv fn welcome(mut poller: std.sys.Poller, listener: std.os.Fd, mut visitors: Vec<Visitor>, mut next: u64, now: u64) needs { Wire } {
+    loop {
+        let fd = std.sys.Net.accept_nonblocking(listener) ?? { return }
+        let token = next
+        next += 1
+        let known = try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))
+        if known.is_err() {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        visitors.push_linear(Visitor {
+            fd, token, heard: std.bytes.Bytes.new(), owed: std.bytes.Bytes.new(), sent: 0, moved: now
+            feed: .None, answered: false, hung_up: false, gone: false, writing: false
+        })
+    }
+}
+
+priv fn Visitor.close(move v: Visitor) needs { std.sys.Net } {
+    let Visitor { fd, .. } = v
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn Visitor.leave(move v: Visitor, mut poller: std.sys.Poller) needs { Wire } {
+    let _ = try std.sys.Poll.deregister_fd(mut poller, v.fd.borrow())
+    v.close()
+}
+
+/// Ask to hear about writability only while something is owed, and stop
+/// listening to somebody who has been answered.
+priv fn Visitor.arm(mut v: Visitor, mut poller: std.sys.Poller) needs { Wire } {
+    let writing = v.owed.len() > 0
+    if writing == v.writing { return }
+    let want = std.sys.Interest.of(if writing { .Writable } else { .Readable })
+    if (try std.sys.Poll.modify_fd(mut poller, v.fd.borrow(), std.sys.Token { raw: v.token }, want)).is_err() { v.gone = true }
+    v.writing = writing
+}
+
+/// Read what has arrived. Nobody following the feed has more to say, but
+/// reading is how their leaving is noticed.
+priv fn Visitor.listen(mut v: Visitor, now: u64) needs { Wire } {
+    if v.answered { return }
+    loop {
+        let got = std.sys.Net.recv_upto(v.fd, mut v.heard, 16_384) catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) { v.gone = true }
+                return
+            }
+        }
+        if got == 0 {
+            v.hung_up = true
+            if v.feed is .Some(_) { v.gone = true }
+            return
+        }
+        v.moved = now
+        if v.feed is .Some(_) { v.heard.clear() }
+        if v.heard.len() > MAX_REQUEST {
+            v.gone = true
+            return
+        }
+    }
+}
+
+/// Send what is owed, as far as the socket takes it, and let go of whoever
+/// has had their answer or stopped moving.
+priv fn Visitor.speak(mut v: Visitor, now: u64) needs { Wire } {
+    while !v.gone && v.sent < v.owed.len() {
+        let went = std.sys.Net.send_from(v.fd, v.owed, v.sent) catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) { v.gone = true }
+                break
+            }
+        }
+        v.sent += went
+        v.moved = now
+    }
+    if v.sent == v.owed.len() {
+        v.owed.clear()
+        v.sent = 0
+        if v.answered { v.gone = true }
+    }
+    let waiting = v.feed is .None || v.owed.len() > 0
+    if waiting && now - v.moved > PATIENCE_NS { v.gone = true }
+}
+
+/// Tell a follower what has landed since the last time.
+priv fn Visitor.follow(mut v: Visitor, s: session.Session, now: u64) needs { db.Sq } {
+    let .Some(feed) = v.feed else { return }
+    // Somebody who has not read the last of it is not sent more.
+    if v.owed.len() > 0 { return }
+    let after = feed.clone()
+    let .Ok(fresh) = try events.since(s.c, after.project, events.Filter {}, after.cursor) else { return }
+    for event in fresh {
+        after.cursor = event.cursor
+        after.last_word = now
+        v.owed.push_str("data: ${event.json()}\n\n")
+    }
+    if now - after.last_word >= KEEPALIVE_NS {
+        after.last_word = now
+        v.owed.push_str(": still here\n\n")
+    }
+    if v.owed.len() > 0 { v.moved = now }
+    v.feed = .Some(after)
+}
+
+// ----------------------------------------------------------------- requests
+
+/// Whether the blank line that ends a request's headers has arrived.
+priv fn is_complete(heard: std.bytes.Bytes) -> bool {
+    let raw = heard.view_of()
+    let start: u64 = 0
+    let lines: u64 = 0
+    for i in 0..raw.len() {
+        if raw[i] != '\n' { continue }
+        let blank = i == start || (i == start + 1 && raw[start] == '\r')
+        if blank && lines > 0 { return true }
+        lines += 1
+        start = i + 1
+    }
+    false
+}
+
+priv struct Asked { method: str, path: str, params: Vec<(str, str)> }
+
+/// The request line. The headers are ignored: nothing here negotiates.
+priv fn asked(raw: str) -> Asked {
+    let words = text.before(raw, "\n").split_whitespace()
+    let target = if words.len() > 1 { words[1].clone() } else { "/" }
+    let path = text.before(target, "?").clone()
+    let query = if path.len() < target.len() { target[path.len() + 1..].clone() } else { "" }
+    Asked { method: if words.is_empty() { "" } else { words[0].clone() }, path, params: parse_query(query) }
+}
+
+/// `a=1&b=two%20words` as pairs, decoded, in order.
+priv fn parse_query(query: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for pair in query.split("&") {
+        if pair.is_empty() { continue }
+        let key = text.before(pair, "=")
+        let value = if key.len() < pair.len() { pair[key.len() + 1..].clone() } else { "" }
+        out.push((decoded(key), decoded(value)))
+    }
+    out
+}
+
+priv fn decoded(raw: str) -> str {
+    let out: str = ""
+    std.enc.push_percent_decode_form_lossy(mut out, raw)
+    out
+}
+
+priv fn Asked.reads(a: Asked) -> bool { a.method == "GET" || a.method == "HEAD" }
+
+priv fn Asked.param(a: Asked, name: str) -> Option<str> {
+    for (key, value) in a.params { if key == name { return .Some(value.clone()) } }
+    .None
+}
+
+/// A parameter that was given and says something.
+priv fn Asked.said(a: Asked, name: str) -> Option<str> {
+    let value = a.param(name) ?? ""
+    if value.is_empty() { .None } else { .Some(value) }
+}
+
+priv fn Visitor.answer(mut v: Visitor, s: session.Session, everyone: bool, now: u64) needs { hird.World } {
+    let raw = (try v.heard.view_of().to_str()).ok() ?? {
+        v.gone = true
+        return
+    }
+    let request = asked(raw)
+    v.heard.clear()
+    v.moved = now
+    let wide = request.param("all") ?? ""
+    let project = s.scope(everyone || wide == "1" || wide == "true")
+    if request.reads() && request.path == "/api/feed" {
+        let cursor = whole(request.param("after")) ?? ((events.bounds(s.c, project) ?? events.Bounds { first: .None, cursor: 0 }).cursor)
+        v.owed.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")
+        v.owed.push_str("retry: 1000\nevent: hello\ndata: {\"cursor\":$cursor}\n\n")
+        v.feed = .Some(Feed { project, cursor, last_word: now })
+        return
+    }
+    v.owed.push_str(reply_to(s, request, project).text())
+    v.answered = true
+}
+
+priv fn whole(raw: Option<str>) -> Option<i64> {
+    let .Some(digits) = raw else { return .None }
+    (try std.num.parse_i64(digits)).ok()
+}
+
+priv struct Reply { status: u64, kind: str, body: str }
+
+priv fn plain(status: u64, body: str) -> Reply { Reply { status, kind: "text/plain; charset=utf-8", body: body.clone() } }
+
+priv fn json(status: u64, body: str) -> Reply { Reply { status, kind: "application/json", body: body.clone() } }
+
+priv fn json_error(status: u64, message: str) -> Reply {
+    let o = reply.new()
+    o.put("error", message)
+    json(status, o.done())
+}
+
+priv fn Reply.text(r: Reply) -> str {
+    let reason = match r.status {
+        200 => "OK"
+        400 => "Bad Request"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        _ => "Internal Server Error"
+    }
+    "HTTP/1.1 ${r.status} $reason\r\nContent-Type: ${r.kind}\r\nContent-Length: ${r.body.len()}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n${r.body}"
+}
+
+priv fn reply_to(s: session.Session, request: Asked, project: Option<str>) -> Reply needs { hird.World } {
+    if !request.reads() { return plain(405, "hird web is read-only\n") }
+    match request.path {
+        "/" | "/index.html" => Reply { status: 200, kind: "text/html; charset=utf-8", body: page.HTML.clone() }
+        "/api/graph" => board(s, request, project)
+        "/api/events" => recent(s, request, project)
+        _ => {
+            if !request.path.starts_with("/api/task/") { return plain(404, "not found\n") }
+            match whole(.Some(request.path["/api/task/".len()..].clone())) {
+                .Some(seq) => one_task(s, seq)
+                .None => plain(404, "not found\n")
+            }
+        }
+    }
+}
+
+priv fn board(s: session.Session, request: Asked, project: Option<str>) -> Reply needs { hird.World } {
+    let lens = graph.Lens { plan: request.said("plan"), group: request.said("group"), tag: request.said("tag"), holds: s.config.holds_for_review }
+    // Only a narrowing can be the request's mistake; the rest is ours.
+    let blame: u64 = if lens.group is .None && lens.tag is .None { 500 } else { 400 }
+    let when = request.said("at")
+    let cutoff: str = ""
+    if when is .Some(raw) {
+        cutoff = events.parse_when(raw, std.sys.Clock.wall()) catch { db.Refused { msg } => { return json_error(400, msg) } }
+    }
+    let drawn = try { if when is .None { graph.live(s.c, project, lens)? } else { graph.at(s.c, project, cutoff, lens)? } }
+    match drawn {
+        .Ok(body) => json(200, body)
+        .Err(e) => json_error(blame, e.msg)
+    }
+}
+
+priv fn recent(s: session.Session, request: Asked, project: Option<str>) -> Reply needs { db.Sq } {
+    let limit = (try std.num.parse_u64(request.param("limit") ?? "")).ok() ?? 60
+    match try events.tail(s.c, project, events.Filter {}, std.num.clamp(limit, 1, 1_000)) {
+        .Ok(list) => {
+            let items: Vec<str> = []
+            for event in list { items.push(event.json()) }
+            json(200, "[${std.text.join(items, ",")}]")
+        }
+        .Err(e) => json_error(500, e.msg)
+    }
+}
+
+/// What `hird show` and `hird show --why` print about a task.
+priv fn one_task(s: session.Session, seq: i64) -> Reply needs { hird.World } {
+    let said = try { (show.describe(s, seq)?, show.reasons(s, seq)?) }
+    match said {
+        .Ok(both) => {
+            let o = reply.new()
+            o.int("seq", seq)
+            o.put("show", both.0)
+            o.put("why", both.1)
+            json(200, o.done())
+        }
+        .Err(e) => json_error(404, e.msg)
+    }
+}
+
+test "query strings are split and decoded" {
+    let a = asked("GET /api/graph?plan=serde%2Dmigration&at=2026-08-14T10%3A00&all=1&flag&x=a+b HTTP/1.1\r\n")
+    assert a.method == "GET" && a.path == "/api/graph"
+    assert a.said("plan") == .Some("serde-migration") && a.said("at") == .Some("2026-08-14T10:00")
+    assert a.param("flag") == .Some("") && a.said("flag") is .None && a.said("x") == .Some("a b")
+    assert parse_query("").is_empty() && asked("").path == "/"
+}
+
+test "bad escapes stay as they were" {
+    assert decoded("100%") == "100%" && decoded("%zz") == "%zz" && decoded("%2") == "%2"
+}
+
+test "a request ends at its blank line" {
+    let heard = std.bytes.Bytes.new()
+    heard.push_str("GET / HTTP/1.1\r\nHost: x\r\n")
+    assert !is_complete(heard)
+    heard.push_str("\r\n")
+    assert is_complete(heard)
+}
+
+test "a reply says how long it is" {
+    let said = json_error(400, "no \"x\"").text()
+    assert said.starts_with("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 20\r\n")
+    assert said.ends_with("Connection: close\r\n\r\n{\"error\":\"no \\\"x\\\"\"}")
+}
