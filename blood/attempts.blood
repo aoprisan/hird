@@ -1,0 +1,27 @@
+/// The rounds of a task that did not stand, and why.
+namespace attempts
+
+pub fn of_task(c: db.Conn, task_id: str) -> Vec<model.Attempt> needs { db.Sq } fails { db.Refused } {
+    let out: Vec<model.Attempt> = []
+    let found = db.rows(c, "SELECT n, holder, model, outcome, source, actor, output, at FROM task_attempts WHERE task_id = ?1 ORDER BY n", [db.t(task_id)])?
+    for row in found {
+        out.push(model.Attempt {
+            n: row.int(0), holder: row.text(1), model: row.text(2), outcome: row.text(3)
+            source: row.text(4), actor: row.text(5), output: row.text(6), at: row.text(7)
+        })
+    }
+    out
+}
+
+/// Record a round that failed, and ask the human about the task each time
+/// `escalate_after` of them have piled up (0 never asks).
+pub fn record(c: db.Conn, task_id: str, holder: str, outcome: str, source: str, actor: str, output: str, escalate_after: i64) needs { db.Store } fails { db.Refused } {
+    let n = db.number(c, "SELECT COALESCE(MAX(n), 0) + 1 FROM task_attempts WHERE task_id = ?1", [db.t(task_id)])?
+    let now = text.now()
+    let _ = db.exec(c, r#"INSERT INTO task_attempts (id, task_id, n, holder, model, outcome, source, actor, output, at)
+         VALUES (?1, ?2, ?3, ?4, COALESCE((SELECT model FROM agent_sessions WHERE actor = ?4), ''), ?5, ?6, ?7, ?8, ?9)"#,
+        [db.t(text.new_id()), db.t(task_id), db.n(n), db.t(holder), db.t(outcome), db.t(source), db.t(actor), db.t(output.trim()), db.t(now)])?
+    if escalate_after > 0 && n % escalate_after == 0 && questions.unanswered(c, task_id)? is .None {
+        let _ = questions.ask(c, task_id, "hird", "This work has been rejected $n times (most recently: $outcome by $source). Should it be tried again as it is, rescoped, or dropped?", now)?
+    }
+}

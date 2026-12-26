@@ -1,0 +1,48 @@
+/// The tokens agents say a task cost them.
+namespace usage
+
+const REPORT_MAX: u64 = 1_000_000_000_000
+
+pub struct Holder {
+    pub holder: str
+    pub model: str
+    pub input_tokens: i64
+    pub output_tokens: i64
+}
+
+pub struct Totals {
+    pub input_tokens: i64
+    pub output_tokens: i64
+    pub reports: i64
+    pub by_holder: Vec<Holder>
+}
+
+pub fn check(name: str, value: u64) fails { db.Refused } {
+    if value > REPORT_MAX {
+        fail db.Refused { msg: "$name $value is more than one report may claim ($REPORT_MAX)" }
+    }
+}
+
+/// Add to what a task has cost. The caller has checked the figures.
+pub fn report(c: db.Conn, seq: i64, actor: str, model_name: str, input: i64, output: i64) needs { db.Store } fails { db.Refused } {
+    db.tx(c) {
+        let task = tasks.require_holder(c, seq, actor)?
+        if input > 0 || output > 0 {
+            let _ = db.exec(c, "INSERT INTO task_usage (id, task_id, holder, model, input_tokens, output_tokens, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                [db.t(text.new_id()), db.t(task.id), db.t(actor), db.t(model_name), db.n(input), db.n(output), db.t(text.now())])?
+        }
+    }?
+}
+
+pub fn of_task(c: db.Conn, task_id: str) -> Totals needs { db.Sq } fails { db.Refused } {
+    let out = Totals { input_tokens: 0, output_tokens: 0, reports: 0, by_holder: [] }
+    let found = db.rows(c, r#"SELECT holder, model, SUM(input_tokens), SUM(output_tokens), COUNT(*)
+           FROM task_usage WHERE task_id = ?1 GROUP BY holder, model ORDER BY MIN(id)"#, [db.t(task_id)])?
+    for row in found {
+        out.input_tokens += row.int(2)
+        out.output_tokens += row.int(3)
+        out.reports += row.int(4)
+        out.by_holder.push(Holder { holder: row.text(0), model: row.text(1), input_tokens: row.int(2), output_tokens: row.int(3) })
+    }
+    out
+}

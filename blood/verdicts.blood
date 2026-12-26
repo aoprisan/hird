@@ -1,0 +1,125 @@
+/// What reviews decided.
+namespace verdicts
+
+/// The verdict a word names, in hird's own spelling.
+pub fn parse(raw: str) -> str fails { db.Refused } {
+    let word = raw.trim()
+    let upheld: Vec<str> = ["upheld", "uphold", "approve", "approved"]
+    let back: Vec<str> = ["sent_back", "sent-back", "send_back", "send-back", "needs_work", "needs-work"]
+    if upheld.contains(word) { return "upheld" }
+    if back.contains(word) { return "sent_back" }
+    fail db.Refused { msg: "unknown verdict ${text.quoted(word)}: say \"upheld\" if the work stands, or \"sent_back\" to return it to the pool carrying your findings" }
+}
+
+@derive(Copy) pub struct Delivered {
+    pub seq: i64
+    pub upheld: bool
+    pub reopened: bool
+}
+
+pub fn Delivered.describe(d: Delivered) -> str {
+    if d.upheld { return "task ${d.seq} upheld — the work stands" }
+    if d.reopened { return "task ${d.seq} sent back — open again with your findings appended to its brief" }
+    "task ${d.seq} sent back, but it had already been moved; the verdict is on record"
+}
+
+pub struct Record {
+    pub review_seq: i64
+    pub task_seq: i64
+    pub verdict: str
+    pub worker: str
+    pub reviewer: str
+    pub at: str
+}
+
+/// One sentence, the way the board says it.
+pub fn Record.describe(r: Record) -> str {
+    let what = if r.verdict == "upheld" { "upheld" } else { "sent back" }
+    "$what by ${identity.harness_of(r.reviewer)} (review ${r.review_seq})"
+}
+
+/// Every verdict passed on a task, oldest first.
+pub fn on_task(c: db.Conn, seq: i64) -> Vec<Record> needs { db.Sq } fails { db.Refused } {
+    records(c, "t.seq", seq)?
+}
+
+/// Every verdict a review delivered.
+pub fn of_review(c: db.Conn, seq: i64) -> Vec<Record> needs { db.Sq } fails { db.Refused } { records(c, "r.seq", seq)? }
+
+priv fn records(c: db.Conn, by: str, seq: i64) -> Vec<Record> needs { db.Sq } fails { db.Refused } {
+    let out: Vec<Record> = []
+    let found = db.rows(c, "SELECT r.seq, t.seq, v.verdict, v.worker, v.reviewer, v.at
+             FROM task_verdicts v
+             JOIN tasks r ON r.id = v.review_id
+             JOIN tasks t ON t.id = v.task_id
+             WHERE $by = ?1 ORDER BY v.at ASC, v.id ASC", [db.n(seq)])?
+    for row in found {
+        out.push(Record { review_seq: row.int(0), task_seq: row.int(1), verdict: row.text(2), worker: row.text(3), reviewer: row.text(4), at: row.text(5) })
+    }
+    out
+}
+
+/// The latest verdict on each task that has one.
+pub fn standing(c: db.Conn, project: Option<str>) -> std.Map<i64, str> needs { db.Sq } fails { db.Refused } {
+    let out: std.Map<i64, str> = std.Map.new()
+    let found = db.rows(c, r#"SELECT t.seq, v.verdict FROM task_verdicts v
+             JOIN tasks t ON t.id = v.task_id
+             WHERE (?1 IS NULL OR t.project = ?1) ORDER BY v.at ASC, v.id ASC"#, [db.opt(project)])?
+    for row in found { out.insert(row.int(0), row.text(1)) }
+    out
+}
+
+/// Carry a finished review's verdict to the work it judged. A review needs
+/// one and nothing else may have one.
+pub fn deliver(c: db.Conn, review: model.Task, verdict: Option<str>, actor: str, result: str, escalate_after: i64) -> Vec<Delivered> needs { db.Store } fails { db.Refused } {
+    let judged = db.rows(c, r#"SELECT t.seq, t.id, t.status FROM task_recusals r
+         JOIN tasks t ON t.id = r.from_task_id
+         WHERE r.task_id = ?1 ORDER BY t.seq"#, [db.t(review.id)])?
+    let .Some(ruling) = verdict else {
+        if judged.is_empty() { return [] }
+        let seqs: Vec<i64> = []
+        for row in judged { seqs.push(row.int(0)) }
+        fail db.Refused { msg: "task ${review.seq} is a review of task ${text.numbers(seqs)}: complete it with a verdict — \"upheld\" if the work stands, or \"sent_back\" to return it to the pool carrying your findings" }
+    }
+    if judged.is_empty() {
+        fail db.Refused { msg: "task ${review.seq} is not a review of anything; complete it without a verdict" }
+    }
+    let now = text.now()
+    let out: Vec<Delivered> = []
+    for row in judged {
+        let work_seq = row.int(0)
+        let work_id = row.text(1)
+        let status = row.text(2)
+        let worker = recusals.worker_of(c, work_id)? ?? ""
+        let _ = db.exec(c, "INSERT INTO task_verdicts (id, review_id, task_id, verdict, worker, reviewer, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            [db.t(text.new_id()), db.t(review.id), db.t(work_id), db.t(ruling), db.t(worker), db.t(actor), db.t(now)])?
+        audit.event(c, review.id, now, actor, "reviewed", "verdict on task $work_seq: $ruling")?
+        let upheld = ruling == "upheld"
+        let reopened = !upheld && status == "done"
+        if upheld {
+            audit.event(c, work_id, now, actor, "reviewed", "upheld by review ${review.seq}")?
+        } else if reopened {
+            let findings = "\n\n---\n\nSent back by review ${review.seq} (${identity.harness_of(actor)}):\n\n${result.trim()}\n"
+            let _ = db.exec(c, r#"UPDATE tasks
+                     SET status = 'open', claimed_by = NULL, lease_expires_at = NULL,
+                         result = NULL, body = body || ?2, updated_at = ?3
+                     WHERE id = ?1"#, [db.t(work_id), db.t(findings), db.t(now)])?
+            audit.append(c, audit.Entry {
+                task_id: work_id.clone(), at: now.clone(), actor: actor.clone(), kind: "reopened"
+                detail: "sent back by review ${review.seq}: ${text.truncate(result.trim(), 120)}", from: "done", to: "open"
+            })?
+            let live = db.texts(c, r#"SELECT t.id FROM task_deps d
+             JOIN tasks t ON t.id = d.task_id
+             WHERE d.depends_on_id = ?1 AND t.status IN ('claimed','in_progress')
+             ORDER BY t.seq"#, [db.t(work_id)])?
+            for dependent in live {
+                audit.event(c, dependent, now, actor, "ground_shifted", "task $work_seq, which this task builds on, was sent back by review ${review.seq} and reopened")?
+            }
+            attempts.record(c, work_id, worker, "sent_back", "review ${review.seq}", actor, result, escalate_after)?
+        } else {
+            audit.event(c, work_id, now, actor, "reviewed", "sent back by review ${review.seq}, but the work is $status; left as it is")?
+        }
+        out.push(Delivered { seq: work_seq, upheld, reopened })
+    }
+    out
+}

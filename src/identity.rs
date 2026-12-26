@@ -300,9 +300,19 @@ pub fn resolve_project(cwd: &Path) -> String {
             return canonical(Path::new(explicit));
         }
     }
-    match git_toplevel(cwd) {
+    project_of(cwd)
+}
+
+/// The project `dir` belongs to, whatever `HIRD_PROJECT` says: for a directory
+/// somebody named outright, as `hird mcp --project` does.
+///
+/// `dir` is canonicalized before the walk, so a relative path such as `.`
+/// still finds the checkout above it.
+pub fn project_of(dir: &Path) -> String {
+    let dir = PathBuf::from(canonical(dir));
+    match git_toplevel(&dir) {
         Some(root) => canonical(&root),
-        None => canonical(cwd),
+        None => canonical(&dir),
     }
 }
 

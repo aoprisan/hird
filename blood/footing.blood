@@ -1,0 +1,95 @@
+/// Tying a fact to the files it was read off, so a later reader can tell
+/// whether the code has moved since.
+namespace footing
+
+/// The files a fact stands on; `named` when the agent said which.
+pub struct Ground {
+    pub paths: Vec<str>
+    pub named: bool
+}
+
+/// The files the agent named, else the ones its task declared or changed.
+pub fn ground(c: db.Conn, task_id: Option<str>, named: Vec<str>) -> Ground needs { db.Sq } {
+    let usable: Vec<str> = []
+    for raw in named {
+        if glob.normalize(raw) is .Some(path) && glob.is_literal(path) && !usable.contains(path) { usable.push(path.clone()) }
+    }
+    if !usable.is_empty() { return Ground { paths: usable, named: true } }
+    match task_id {
+        .Some(id) => Ground { paths: files_of(c, id) ?? [], named: false }
+        .None => Ground { paths: [], named: false }
+    }
+}
+
+priv fn files_of(c: db.Conn, task_id: str) -> Vec<str> needs { db.Sq } fails { db.Refused } {
+    let out: Vec<str> = []
+    for pattern in scopes.patterns(c, task_id)? {
+        if glob.is_literal(pattern) && !out.contains(pattern) { out.push(pattern.clone()) }
+    }
+    for seen in sightings.touched(c, task_id)? {
+        if !out.contains(seen.path) { out.push(seen.path.clone()) }
+    }
+    out
+}
+
+/// Record what each file says now. A footing somebody named is never
+/// replaced by one hird worked out.
+pub fn anchor(c: db.Conn, w: Option<eyes.Witness>, assertion_id: str, on: Ground) -> Vec<str> needs { std.sys.Fs, db.Store } fails { db.Refused } {
+    let .Some(witness) = w else { return [] }
+    if on.paths.is_empty() { return [] }
+    if !on.named && db.number(c, "SELECT MAX(named) FROM assertion_footing WHERE assertion_id = ?1", [db.t(assertion_id)])? == 1 { return [] }
+    let hashes: Vec<str> = []
+    for path in on.paths { hashes.push(witness.fingerprint(path)) }
+    let now = text.now()
+    db.tx(c) {
+        let _ = db.exec(c, "DELETE FROM assertion_footing WHERE assertion_id = ?1", [db.t(assertion_id)])?
+        for i in 0..hashes.len() {
+            let _ = db.exec(c, "INSERT INTO assertion_footing (assertion_id, path, hash, named, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                [db.t(assertion_id), db.t(on.paths[i]), db.t(hashes[i]), db.n(if on.named { 1 } else { 0 }), db.t(now)])?
+        }
+    }?
+    on.paths.clone()
+}
+
+/// As a task ends, anchor what was learned on it to the files as they are.
+pub fn settle(c: db.Conn, w: Option<eyes.Witness>, task_id: str) needs { std.sys.Fs, db.Store } fails { db.Refused } {
+    if w is .None { return }
+    let learned = memory.learned_on(c, task_id)?
+    if learned.is_empty() { return }
+    let on = ground(c, .Some(task_id.clone()), [])
+    for fact in learned { let _ = anchor(c, w, fact.id, on)? }
+}
+
+/// Where a fact stands now, or nothing when hird cannot see the tree or the
+/// fact belongs to another project.
+pub fn standing(c: db.Conn, w: Option<eyes.Witness>, project: str, assertion_id: str) -> Option<model.Standing> needs { std.sys.Fs, db.Sq } {
+    let .Some(witness) = w else { return .None }
+    let anchors = db.rows(c, r#"SELECT f.path, f.hash FROM assertion_footing f JOIN assertions a ON a.id = f.assertion_id
+                 WHERE f.assertion_id = ?1 AND a.project = ?2 ORDER BY f.path"#, [db.t(assertion_id), db.t(project)]) ?? []
+    if anchors.is_empty() { return .None }
+    let moved: Vec<model.Shift> = []
+    let firm: Vec<str> = []
+    let all_gone = true
+    let gone: Vec<str> = []
+    for row in anchors {
+        let now = witness.fingerprint(row.text(0))
+        if now == row.text(1) {
+            firm.push(row.text(0))
+            continue
+        }
+        moved.push(model.Shift { path: row.text(0), gone: now.is_empty() })
+        if now.is_empty() { gone.push(row.text(0)) } else { all_gone = false }
+    }
+    if moved.is_empty() { return .Some(.Firm(firm)) }
+    if firm.is_empty() && all_gone { return .Some(.Orphaned(gone)) }
+    .Some(.Shaky { moved, firm })
+}
+
+/// Who else has stated a fact, when anybody has.
+pub fn corroboration(c: db.Conn, fact: model.Assertion) -> Option<str> needs { db.Sq } {
+    let actors: Vec<str> = [fact.actor.clone()]
+    for actor in (db.texts(c, "SELECT actor FROM assertion_affirmations WHERE assertion_id = ?1 ORDER BY at, actor", [db.t(fact.id)]) ?? []) {
+        if !actors.contains(actor) { actors.push(actor.clone()) }
+    }
+    model.describe_voices(actors)
+}

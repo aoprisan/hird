@@ -1,0 +1,45 @@
+/// The hooks: a shell command of the human's, run on its own when work
+/// becomes claimable or an agent stops for a question.
+namespace herald
+
+/// Work that has just become claimable, and why.
+pub struct Announcement {
+    pub cause: str
+    pub about: deps.Claimable
+}
+
+pub fn announce(hook: str, db_path: str, list: Vec<Announcement>) needs { std.sys.Process } {
+    if hook.trim().is_empty() { return }
+    for a in list {
+        run(hook, [
+            "HIRD_EVENT=${a.cause}", "HIRD_TASK=${a.about.seq}", "HIRD_TITLE=${a.about.title}"
+            "HIRD_PROJECT=${a.about.project}", "HIRD_RECUSED=${std.text.join(a.about.recused, ",")}"
+            "HIRD_REQUIRES=${std.text.join(a.about.requirements, ",")}", "HIRD_DB=$db_path"
+        ])
+    }
+}
+
+pub fn ask(hook: str, db_path: str, task: model.Task, asked: model.Question) needs { std.sys.Process } {
+    if hook.trim().is_empty() { return }
+    run(hook, [
+        "HIRD_EVENT=asked", "HIRD_TASK=${task.seq}", "HIRD_TITLE=${task.title}", "HIRD_PROJECT=${task.project}"
+        "HIRD_QUESTION=${asked.question}", "HIRD_ASKED_BY=${asked.asked_by}", "HIRD_DB=$db_path"
+    ])
+}
+
+/// Start the hook through a shell that puts it in the background and ends at
+/// once, so nothing waits for it and it leaves no zombie behind.
+priv fn run(hook: str, vars: Vec<str>) needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    cmd.args.push("-c")
+    cmd.args.push(r#""$@" &"#)
+    cmd.args.push("hird")
+    cmd.args.push("env")
+    for pair in vars { cmd.args.push(pair.clone()) }
+    cmd.args.push("sh")
+    cmd.args.push("-c")
+    cmd.args.push(hook.trim())
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let _ = try std.sys.run_bytes(cmd, 1)
+}

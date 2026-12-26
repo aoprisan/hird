@@ -1,0 +1,445 @@
+/// The task lifecycle: every change of status goes through here.
+namespace tasks
+
+const COLUMNS: str = "id, seq, project, title, body, status, priority, claimed_by, lease_expires_at, result, review, created_at, updated_at"
+
+priv fn task(row: db.Row) -> model.Task {
+    model.Task {
+        id: row.text(0), seq: row.int(1), project: row.text(2), title: row.text(3), body: row.text(4)
+        status: row.text(5), priority: row.int(6), claimed_by: row.maybe(7), lease_expires_at: row.maybe(8)
+        result: row.maybe(9), review: row.flag(10), created_at: row.text(11), updated_at: row.text(12)
+    }
+}
+
+/// The task with this number, or the refusal that says there is none.
+pub fn get(c: db.Conn, seq: i64) -> model.Task needs { db.Sq } fails { db.Refused } {
+    match db.one(c, "SELECT $COLUMNS FROM tasks WHERE seq = ?1", [db.n(seq)])? {
+        .Some(row) => task(row)
+        .None => { fail db.Refused { msg: "task $seq not found" } }
+    }
+}
+
+pub fn require_holder(c: db.Conn, seq: i64, actor: str) -> model.Task needs { db.Sq } fails { db.Refused } {
+    let found = get(c, seq)?
+    let holder = found.claimed_by.clone() ?? ""
+    if model.is_active(found.status) && holder == actor { return found }
+    if found.claimed_by is .Some(_) {
+        fail db.Refused { msg: "task $seq is held by $holder, not $actor; only the lease holder can update it" }
+    }
+    fail db.Refused { msg: "task $seq is ${found.status} and unclaimed; $actor must claim it first" }
+}
+
+/// Return every lapsed lease to the pool, and say which tasks that freed.
+pub fn sweep_leases(c: db.Conn) -> Vec<i64> needs { db.Store } fails { db.Refused } {
+    let now = text.now()
+    let due = db.rows(c, r#"SELECT id, seq, claimed_by, status FROM tasks
+                 WHERE status IN ('claimed','in_progress') AND lease_expires_at < ?1"#, [db.t(now)])?
+    if due.is_empty() { return [] }
+    let expired: Vec<i64> = []
+    db.tx(c) {
+        for row in due {
+            let changed = db.exec(c, r#"UPDATE tasks
+                 SET status = 'open', claimed_by = NULL, lease_expires_at = NULL, updated_at = ?1
+                 WHERE id = ?2 AND status IN ('claimed','in_progress') AND lease_expires_at < ?1"#, [db.t(now), db.t(row.text(0))])?
+            if changed == 0 { continue }
+            audit.append(c, audit.Entry {
+                task_id: row.text(0), at: now.clone(), actor: "hird", kind: "lease_expired"
+                detail: "lease held by ${row.maybe(2) ?? "unknown"} expired; task returned to open"
+                from: row.text(3), to: "open"
+            })?
+            expired.push(row.int(1))
+        }
+    }?
+    expired.sort()
+    expired
+}
+
+/// Tasks in the order an agent should read them: live, open, then finished.
+pub fn list(c: db.Conn, project: Option<str>, status: Option<str>) -> Vec<model.Summary> needs { db.Store } fails { db.Refused } {
+    let _ = sweep_leases(c)?
+    let found = db.rows(c, r#"SELECT seq, project, title, status, priority, claimed_by, lease_expires_at, updated_at,
+                    COALESCE((SELECT group_concat(capability, ',') FROM
+                        (SELECT capability FROM task_requirements r
+                         WHERE r.task_id = tasks.id ORDER BY capability)), ''),
+                    COALESCE((SELECT group_concat(tag, ',') FROM
+                        (SELECT tag FROM task_tags g
+                         WHERE g.task_id = tasks.id ORDER BY tag)), '')
+             FROM tasks WHERE (?1 IS NULL OR project = ?1) AND (?2 IS NULL OR status = ?2)
+             ORDER BY CASE status
+                         WHEN 'in_progress' THEN 0
+                         WHEN 'claimed' THEN 1
+                         WHEN 'open' THEN 2
+                         ELSE 3
+                       END,
+                       priority DESC, updated_at DESC, seq DESC"#, [db.opt(project), db.opt(status)])?
+    let out: Vec<model.Summary> = []
+    for row in found {
+        out.push(model.Summary {
+            seq: row.int(0), project: row.text(1), title: row.text(2), status: row.text(3), priority: row.int(4)
+            claimed_by: row.maybe(5), lease_expires_at: row.maybe(6), updated_at: row.text(7)
+            requirements: text.pieces(row.text(8)), tags: text.pieces(row.text(9))
+        })
+    }
+    out
+}
+
+/// Insert a task. The caller holds the transaction.
+pub fn create(c: db.Conn, project: str, title: str, body: str, priority: i64, actor: str) -> model.Task needs { db.Store } fails { db.Refused } {
+    let name = title.trim()
+    if name.is_empty() { fail db.Refused { msg: "task title must not be empty" } }
+    let stored = db.number(c, "SELECT value FROM meta WHERE key = 'next_seq'", [])?
+    let seq = if stored == 0 { 1 } else { stored }
+    let _ = db.exec(c, r#"INSERT INTO meta(key, value) VALUES ('next_seq', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value"#, [db.t("${seq + 1}")])?
+    let id = text.new_id()
+    let now = text.now()
+    let _ = db.exec(c, r#"INSERT INTO tasks (id, seq, project, title, body, status, priority, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6, ?7, ?7)"#,
+        [db.t(id), db.n(seq), db.t(project), db.t(name), db.t(body), db.n(priority), db.t(now)])?
+    audit.append(c, audit.Entry {
+        task_id: id, at: now, actor: actor.clone(), kind: "created"
+        detail: "${text.quoted(name)} in $project", to: "open"
+    })?
+    get(c, seq)?
+}
+
+pub struct Subtask {
+    pub title: str
+    pub body: str
+    pub priority: Option<i64>
+    pub paths: Vec<str>
+    pub requirements: Vec<str>
+}
+
+pub struct Split {
+    pub parent: model.Task
+    pub children: Vec<model.Task>
+}
+
+/// Replace a held task with smaller ones it then waits for.
+pub fn split(c: db.Conn, seq: i64, actor: str, pieces: Vec<Subtask>, sequential: bool) -> Split needs { db.Store } fails { db.Refused } {
+    if pieces.is_empty() {
+        fail db.Refused { msg: "a split needs at least one subtask; describe the pieces the work breaks into" }
+    }
+    let paths: Vec<Vec<str>> = []
+    for piece in pieces { paths.push(scopes.normalize_all(piece.paths)?) }
+    let wanted: Vec<Vec<str>> = []
+    for piece in pieces { wanted.push(tokens.normalize_all(piece.requirements, "capability")?) }
+    let _ = sweep_leases(c)?
+    let now = text.now()
+    db.tx(c) {
+        let parent = require_holder(c, seq, actor)?
+        let tags = labels.tags(c, parent.id)?
+        let children: Vec<model.Task> = []
+        let numbers: Vec<i64> = []
+        for i in 0..pieces.len() {
+            let piece = pieces.get_cloned(i) ?? { continue }
+            let child = create(c, parent.project, piece.title, piece.body, piece.priority ?? parent.priority, actor)?
+            labels.set_requirements(c, child.id, wanted[i], actor, text.now())?
+            labels.set_tags(c, child.id, tags, actor, text.now())?
+            let _ = scopes.declare(c, child.id, child.seq, paths[i], actor, false)?
+            audit.event(c, child.id, now, actor, "created", "split out of task $seq")?
+            groups.inherit(c, parent.id, seq, child.id, actor, now)?
+            deps.insert(c, parent.id, child.id, actor, now)?
+            audit.event(c, parent.id, now, actor, "dep_added", "now waits for task ${child.seq} (${child.title})")?
+            if sequential && i > 0 {
+                deps.insert(c, child.id, children[i - 1].id, actor, now)?
+                audit.event(c, child.id, now, actor, "dep_added", "now waits for task ${children[i - 1].seq}")?
+            }
+            numbers.push(child.seq)
+            children.push(move child)
+        }
+        let left = give_back(c, parent, actor, now, "split into task${text.plural(numbers.len())} ${text.numbers(numbers)}")?
+        Split { parent: left, children }
+    }?
+}
+
+priv fn give_back(c: db.Conn, held: model.Task, actor: str, now: str, detail: str) -> model.Task needs { db.Store } fails { db.Refused } {
+    let _ = db.exec(c, "UPDATE tasks SET status = 'open', claimed_by = NULL, lease_expires_at = NULL, updated_at = ?1 WHERE id = ?2",
+        [db.t(now), db.t(held.id)])?
+    audit.append(c, audit.Entry {
+        task_id: held.id.clone(), at: now.clone(), actor: actor.clone(), kind: "released"
+        detail: detail.clone(), from: held.status.clone(), to: "open"
+    })?
+    get(c, held.seq)?
+}
+
+pub struct Released {
+    pub task: model.Task
+    pub asked: Option<model.Question>
+}
+
+/// Hand a held task back, with the question it now waits on if there is one.
+pub fn release(c: db.Conn, seq: i64, actor: str, reason: str, question: Option<str>) -> Released needs { db.Store } fails { db.Refused } {
+    let why = reason.trim()
+    if why.is_empty() {
+        fail db.Refused { msg: if question is .Some(_) {
+            "reason must not be empty; say what you finished before asking"
+        } else {
+            "reason must not be empty; say why you are handing the task back"
+        } }
+    }
+    if question is .Some(words) && words.trim().is_empty() {
+        fail db.Refused { msg: "question must not be empty; say what answer the task needs" }
+    }
+    let _ = sweep_leases(c)?
+    let now = text.now()
+    db.tx(c) {
+        let held = require_holder(c, seq, actor)?
+        let asked: Option<model.Question> = match question {
+            .Some(words) => .Some(questions.ask(c, held.id, actor, words, now)?)
+            .None => .None
+        }
+        Released { task: give_back(c, held, actor, now, why)?, asked }
+    }?
+}
+
+/// How this session may claim: who it is, for how long, with what, and the
+/// queue rules the human set.
+pub struct Terms {
+    pub actor: str
+    pub lease_minutes: i64
+    pub capabilities: Vec<str>
+    pub holds: bool
+    pub refuse: bool
+    pub avoid_conflicts: bool
+}
+
+pub struct Claim {
+    pub task: model.Task
+    pub requirements: Vec<str>
+    pub paths: Vec<str>
+    pub conflicts: Vec<model.Conflict>
+    pub ground: Vec<model.Ground>
+    pub questions: Vec<model.Question>
+    pub attempts: Vec<model.Attempt>
+    pub group: Option<str>
+    pub tags: Vec<str>
+}
+
+pub fn claim(c: db.Conn, seq: i64, by: Terms, paths: Vec<str>) -> Claim needs { db.Store } fails { db.Refused } {
+    let _ = sweep_leases(c)?
+    let wanted = scopes.normalize_all(paths)?
+    db.tx(c) { take(c, seq, by, wanted, by.refuse)? }?
+}
+
+/// Claim one task inside the caller's transaction, or say what stands in
+/// the way. The guarded UPDATE is what makes a claim exclusive.
+priv fn take(c: db.Conn, seq: i64, by: Terms, paths: Vec<str>, refuse: bool) -> Claim needs { db.Store } fails { db.Refused } {
+    let before = get(c, seq)?
+    let id = before.id.clone()
+    if before.status == "open" {
+        if recess.current(c, before.project)? is .Some(standing) {
+            fail db.Refused { msg: "task $seq is in recess: ${standing.describe()}" }
+        }
+        if questions.unanswered(c, id)? is .Some(open) {
+            fail db.Refused { msg: "task $seq is awaiting an answer: ${text.truncate(open.question, 120)}; use `hird answer $seq <ANSWER>` before an agent claims it" }
+        }
+    }
+    let blockers = deps.unmet(c, id, by.holds)?
+    if !blockers.is_empty() { fail db.Refused { msg: model.blocked_message(seq, blockers) } }
+    if recusals.bars(c, id, by.actor)? is .Some(recusal) { fail db.Refused { msg: recusal.refusal(seq, by.actor) } }
+    let required = labels.requirements(c, id)?
+    let missing = tokens.missing(required, by.capabilities)
+    if !missing.is_empty() {
+        let has = if by.capabilities.is_empty() { "none" } else { std.text.join(by.capabilities, ", ") }
+        fail db.Refused { msg: "task $seq requires ${std.text.join(missing, ", ")}, but this session advertises $has; start a capable harness or update HIRD_CAPABILITIES" }
+    }
+    let now = text.now()
+    let expires = text.minutes_from_now(by.lease_minutes)
+    let changed = db.exec(c, r#"UPDATE tasks
+         SET status = 'claimed', claimed_by = ?1, lease_expires_at = ?2, updated_at = ?3
+         WHERE seq = ?4 AND status = 'open'"#, [db.t(by.actor), db.t(expires), db.t(now), db.n(seq)])?
+    if changed == 0 { fail db.Refused { msg: taken_message(get(c, seq)?) } }
+    audit.append(c, audit.Entry {
+        task_id: id.clone(), at: now, actor: by.actor.clone(), kind: "claimed"
+        detail: "lease until $expires", from: "open", to: "claimed"
+    })?
+    let overlaps = scopes.declare(c, id, seq, paths, by.actor, refuse)?
+    let declared = scopes.patterns(c, id)?
+    if paths.is_empty() { overlaps = scopes.conflicts(c, id, declared)? }
+    Claim {
+        task: get(c, seq)?
+        requirements: required
+        paths: declared
+        conflicts: overlaps
+        ground: deps.ground(c, id)?
+        questions: questions.history(c, id)?
+        attempts: attempts.of_task(c, id)?
+        group: groups.of_task(c, id)?
+        tags: labels.tags(c, id)?
+    }
+}
+
+priv fn taken_message(t: model.Task) -> str {
+    match t.claimed_by {
+        .Some(holder) => match t.lease_expires_at {
+            .Some(until) => "task ${t.seq} is ${t.status} by $holder until $until"
+            .None => "task ${t.seq} is ${t.status} by $holder"
+        }
+        .None => "task ${t.seq} is ${t.status}, not open, so it cannot be claimed"
+    }
+}
+
+pub struct Deferred { pub seq: i64, pub conflicts: Vec<model.Conflict> }
+pub struct Recused { pub seq: i64, pub recusal: model.Recusal }
+pub struct Incompatible { pub seq: i64, pub missing: Vec<str> }
+@derive(Copy) pub struct Held { pub seq: i64, pub review: i64 }
+pub struct Awaiting { pub seq: i64, pub question: model.Question }
+
+/// The best task to work, and why each better one was passed over.
+pub struct Dispatch {
+    pub claim: Option<Claim>
+    pub deferred: Vec<Deferred>
+    pub blocked: Vec<i64>
+    pub recused: Vec<Recused>
+    pub incompatible: Vec<Incompatible>
+    pub held: Vec<Held>
+    pub recess: Option<model.Recess>
+    pub in_recess: Vec<i64>
+    pub awaiting: Vec<Awaiting>
+}
+
+pub fn claim_next(c: db.Conn, by: Terms, project: Option<str>) -> Dispatch needs { db.Store } fails { db.Refused } {
+    let _ = sweep_leases(c)?
+    db.tx(c) { pick(c, by, project)? }?
+}
+
+priv fn pick(c: db.Conn, by: Terms, project: Option<str>) -> Dispatch needs { db.Store } fails { db.Refused } {
+    let out = Dispatch { claim: .None, deferred: [], blocked: [], recused: [], incompatible: [], held: [], recess: .None, in_recess: [], awaiting: [] }
+    if project is .Some(only) {
+        out.recess = recess.current(c, only)?
+        if out.recess is .Some(_) { return out }
+    }
+    let candidates = db.rows(c, r#"SELECT seq, id, project FROM tasks
+                 WHERE (?1 IS NULL OR project = ?1) AND status = 'open'
+                 ORDER BY priority DESC, seq ASC"#, [db.opt(project)])?
+    for row in candidates {
+        let seq = row.int(0)
+        let id = row.text(1)
+        if project is .None && recess.current(c, row.text(2))? is .Some(_) {
+            out.in_recess.push(seq)
+            continue
+        }
+        let waiting = false
+        if questions.unanswered(c, id)? is .Some(question) {
+            out.awaiting.push(Awaiting { seq, question: question.clone() })
+            waiting = true
+        }
+        let unmet = deps.unmet(c, id, by.holds)?
+        if !unmet.is_empty() {
+            match only_reviews(unmet) {
+                .Some(review) => out.held.push(Held { seq, review })
+                .None => out.blocked.push(seq)
+            }
+            continue
+        }
+        if waiting { continue }
+        if recusals.bars(c, id, by.actor)? is .Some(recusal) {
+            out.recused.push(Recused { seq, recusal: recusal.clone() })
+            continue
+        }
+        let missing = tokens.missing(labels.requirements(c, id)?, by.capabilities)
+        if !missing.is_empty() {
+            out.incompatible.push(Incompatible { seq, missing })
+            continue
+        }
+        if by.avoid_conflicts {
+            let overlaps = scopes.conflicts(c, id, scopes.patterns(c, id)?)?
+            if !overlaps.is_empty() {
+                out.deferred.push(Deferred { seq, conflicts: overlaps })
+                continue
+            }
+        }
+        out.claim = .Some(take(c, seq, by, [], false)?)
+        break
+    }
+    out
+}
+
+/// The first review being waited for, when verdicts are all that is missing.
+priv fn only_reviews(unmet: Vec<model.Blocker>) -> Option<i64> {
+    let first: Option<i64> = .None
+    for b in unmet {
+        if b.status != "done" { return .None }
+        if first is .None { first = b.pending_review }
+    }
+    first
+}
+
+pub struct Updated {
+    pub task: model.Task
+    pub links: Option<model.Links>
+}
+
+/// Note progress on a held task, renewing its lease.
+pub fn update(c: db.Conn, seq: i64, actor: str, start: bool, said: str, lease_minutes: i64, change: links.Change) -> Updated needs { db.Store } fails { db.Refused } {
+    let wanted = change.normalized()?
+    let note = said.trim()
+    if note.is_empty() { fail db.Refused { msg: "note must not be empty; say what you did or what you found" } }
+    let _ = sweep_leases(c)?
+    let now = text.now()
+    let expires = text.minutes_from_now(lease_minutes)
+    db.tx(c) {
+        let held = require_holder(c, seq, actor)?
+        let next = if start { "in_progress" } else { held.status.clone() }
+        let _ = db.exec(c, "UPDATE tasks SET status = ?1, lease_expires_at = ?2, updated_at = ?3 WHERE id = ?4",
+            [db.t(next), db.t(expires), db.t(now), db.t(held.id)])?
+        if next != held.status {
+            audit.append(c, audit.Entry {
+                task_id: held.id.clone(), at: now.clone(), actor: actor.clone(), kind: "status"
+                detail: "${held.status} -> $next", from: held.status.clone(), to: next
+            })?
+        }
+        audit.event(c, held.id, now, actor, "note", note)?
+        audit.event(c, held.id, now, actor, "lease_renewed", "lease until $expires")?
+        let linked = if wanted.is_empty() { links.of_task(c, held.id)? } else { links.set(c, held.id, actor, wanted, now)? }
+        Updated { task: get(c, seq)?, links: linked }
+    }?
+}
+
+pub struct Finished {
+    pub task: model.Task
+    pub review: Option<i64>
+    pub verdicts: Vec<verdicts.Delivered>
+}
+
+/// Finish a held task with what was done.
+pub fn complete(c: db.Conn, seq: i64, actor: str, result: str, verdict: Option<str>, exhibit: str, escalate_after: i64) -> Finished needs { db.Store } fails { db.Refused } {
+    let said = result.trim()
+    if said.is_empty() { fail db.Refused { msg: "result must not be empty; summarise what you did" } }
+    let _ = sweep_leases(c)?
+    db.tx(c) {
+        let held = close(c, seq, actor, "done", "completed", said)?
+        let delivered = verdicts.deliver(c, held, verdict, actor, said, escalate_after)?
+        let review = recusals.file_review(c, held, actor, said, exhibit)?
+        Finished { task: get(c, seq)?, review, verdicts: delivered }
+    }?
+}
+
+/// Finish a held task by saying why it could not be done.
+pub fn give_up(c: db.Conn, seq: i64, actor: str, reason: str) -> Finished needs { db.Store } fails { db.Refused } {
+    let said = reason.trim()
+    if said.is_empty() { fail db.Refused { msg: "reason must not be empty; say why the task failed" } }
+    let _ = sweep_leases(c)?
+    db.tx(c) {
+        let held = close(c, seq, actor, "failed", "failed", said)?
+        attempts.record(c, held.id, actor, "failed", "holder", actor, said, 0)?
+        Finished { task: get(c, seq)?, review: .None, verdicts: [] }
+    }?
+}
+
+/// Move a held task to its end, answering with the task as it was.
+priv fn close(c: db.Conn, seq: i64, actor: str, status: str, kind: str, said: str) -> model.Task needs { db.Store } fails { db.Refused } {
+    let now = text.now()
+    let held = require_holder(c, seq, actor)?
+    let _ = db.exec(c, r#"UPDATE tasks
+             SET status = ?1, claimed_by = NULL, lease_expires_at = NULL,
+                 result = ?2, updated_at = ?3
+             WHERE id = ?4"#, [db.t(status), db.t(said), db.t(now), db.t(held.id)])?
+    audit.append(c, audit.Entry {
+        task_id: held.id.clone(), at: now, actor: actor.clone(), kind: kind.clone()
+        detail: said.clone(), from: held.status.clone(), to: status.clone()
+    })?
+    held
+}

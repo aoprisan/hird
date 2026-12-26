@@ -1,0 +1,137 @@
+/// Facts agents recorded, and finding them again.
+namespace memory
+
+const COLUMNS: str = "a.id, a.project, a.content, a.tags, a.actor, a.task_id, a.superseded_by, a.created_at"
+
+priv fn assertion(row: db.Row) -> model.Assertion {
+    model.Assertion {
+        id: row.text(0), project: row.text(1), content: row.text(2), tags: row.text(3), actor: row.text(4)
+        task_id: row.maybe(5), superseded_by: row.maybe(6), created_at: row.text(7)
+    }
+}
+
+priv fn read(c: db.Conn, sql: str, params: [db.Val]) -> Vec<model.Assertion> needs { db.Sq } fails { db.Refused } {
+    let out: Vec<model.Assertion> = []
+    for row in db.rows(c, sql, params)? { out.push(assertion(row)) }
+    out
+}
+
+pub struct Recorded {
+    pub assertion: model.Assertion
+    pub affirmed: bool
+}
+
+/// Record a fact, or add a voice to it when somebody already has.
+pub fn record(c: db.Conn, project: str, said: str, tags: str, actor: str, task_seq: Option<i64>) -> Recorded needs { db.Store } fails { db.Refused } {
+    let content = said.trim()
+    if content.is_empty() { fail db.Refused { msg: "assertion content must not be empty" } }
+    let same = read(c, "SELECT $COLUMNS FROM assertions a WHERE a.project = ?1 AND a.content = ?2 AND a.superseded_by IS NULL ORDER BY a.created_at ASC, a.rowid ASC LIMIT 1",
+        [db.t(project), db.t(content)])?
+    if same.get_cloned(0) is .Some(existing) {
+        let _ = db.exec(c, r#"INSERT INTO assertion_affirmations (assertion_id, actor, at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(assertion_id, actor) DO UPDATE SET at = excluded.at"#, [db.t(existing.id), db.t(actor), db.t(text.now())])?
+        return Recorded { assertion: existing.clone(), affirmed: true }
+    }
+    db.tx(c) {
+        let task_id: Option<str> = match task_seq {
+            .Some(seq) => .Some(tasks.get(c, seq)?.id.clone())
+            .None => .None
+        }
+        let new = model.Assertion {
+            id: text.new_id(), project: project.clone(), content: content.clone(), tags: std.text.join(text.pieces(tags), ",")
+            actor: actor.clone(), task_id, superseded_by: .None, created_at: text.now()
+        }
+        let _ = db.exec(c, "INSERT INTO assertions (id, project, content, tags, actor, task_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            [db.t(new.id), db.t(new.project), db.t(new.content), db.t(new.tags), db.t(new.actor), db.opt(new.task_id), db.t(new.created_at)])?
+        Recorded { assertion: new, affirmed: false }
+    }?
+}
+
+pub struct Query {
+    pub words: str
+    pub project: Option<str>
+    pub limit: i64
+    pub superseded: bool
+}
+
+/// Full-text search; words FTS5 cannot parse are looked for as they stand,
+/// and no words at all means the latest facts.
+pub fn search(c: db.Conn, q: Query) -> Vec<model.Assertion> needs { db.Sq } fails { db.Refused } {
+    let words = q.words.trim()
+    let kept = if q.superseded { "" } else { "AND a.superseded_by IS NULL" }
+    if words.is_empty() { return recent(c, q, kept)? }
+    let ranked = try read(c, "SELECT $COLUMNS FROM assertions_fts JOIN assertions a ON a.rowid = assertions_fts.rowid WHERE assertions_fts MATCH ?1 AND (?2 IS NULL OR a.project = ?2) $kept ORDER BY assertions_fts.rank, a.created_at DESC, a.rowid DESC LIMIT ?3",
+        [db.t(words), db.opt(q.project), db.n(q.limit)])
+    if ranked is .Ok(hits) { return hits.clone() }
+    let terms = terms_of(words)
+    if terms.is_empty() { return recent(c, q, kept)? }
+    let clauses: Vec<str> = []
+    let params: Vec<db.Val> = [db.opt(q.project), db.n(q.limit)]
+    for term in terms {
+        let hole = params.len() + 1
+        clauses.push("(a.content LIKE ?$hole ESCAPE '\\' OR a.tags LIKE ?$hole ESCAPE '\\')")
+        params.push(db.t("%${term.replace("_", "\\_")}%"))
+    }
+    read(c, "SELECT $COLUMNS FROM assertions a WHERE ${std.text.join(clauses, " AND ")} AND (?1 IS NULL OR a.project = ?1) $kept ORDER BY a.created_at DESC, a.rowid DESC LIMIT ?2", params)?
+}
+
+priv fn recent(c: db.Conn, q: Query, kept: str) -> Vec<model.Assertion> needs { db.Sq } fails { db.Refused } {
+    read(c, "SELECT $COLUMNS FROM assertions a WHERE (?1 IS NULL OR a.project = ?1) $kept ORDER BY a.created_at DESC, a.rowid DESC LIMIT ?2",
+        [db.opt(q.project), db.n(q.limit)])?
+}
+
+/// The words in a phrase: runs of letters, digits and underscores.
+pub fn terms_of(phrase: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word: str = ""
+    for c in phrase.chars() {
+        if std.text.is_alphanumeric(c) || c == '_' {
+            word.push_scalar(c)
+        } else if !word.is_empty() {
+            out.push(word.clone())
+            word = ""
+        }
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+/// The facts still standing that were learned on a task.
+pub fn learned_on(c: db.Conn, task_id: str) -> Vec<model.Assertion> needs { db.Sq } fails { db.Refused } {
+    read(c, "SELECT $COLUMNS FROM assertions a WHERE a.task_id = ?1 AND a.superseded_by IS NULL ORDER BY a.created_at ASC", [db.t(task_id)])?
+}
+
+/// A fact learned on another task that touched files like these.
+pub struct FileHit {
+    pub assertion: model.Assertion
+    pub mine: str
+    pub theirs: str
+    pub observed: bool
+    pub seq: i64
+    pub title: str
+}
+
+pub fn by_files(c: db.Conn, task: model.Task, patterns: Vec<str>, limit: u64) -> Vec<FileHit> needs { db.Sq } fails { db.Refused } {
+    let out: Vec<FileHit> = []
+    if patterns.is_empty() { return out }
+    let found = db.rows(c, "SELECT $COLUMNS, t.seq, t.title, p.pattern, p.observed FROM assertions a JOIN tasks t ON t.id = a.task_id JOIN (SELECT task_id, pattern, 0 AS observed, rowid AS ord FROM task_paths UNION ALL SELECT task_id, path, 1 AS observed, rowid AS ord FROM task_changes UNION ALL SELECT tt.task_id, tc.path, 1 AS observed, tc.rowid AS ord FROM tenure_changes tc JOIN task_tenures tt ON tt.id = tc.tenure_id) p ON p.task_id = t.id WHERE a.project = ?1 AND a.superseded_by IS NULL AND a.task_id <> ?2 ORDER BY a.created_at DESC, a.rowid DESC, p.observed, p.ord",
+        [db.t(task.project), db.t(task.id)])?
+    let last: str = ""
+    for row in found {
+        if row.text(0) == last { continue }
+        for mine in patterns {
+            if glob.intersects(mine, row.text(10)) {
+                last = row.text(0)
+                out.push(FileHit { assertion: assertion(row), mine: mine.clone(), theirs: row.text(10), observed: row.flag(11), seq: row.int(8), title: row.text(9) })
+                break
+            }
+        }
+        if out.len() >= limit { break }
+    }
+    out
+}
+
+test "phrases split into terms" {
+    assert terms_of("fix: the db_path, again") == ["fix", "the", "db_path", "again"]
+    assert terms_of("--") == []
+}

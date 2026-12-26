@@ -1,0 +1,141 @@
+/// Text, time and id helpers shared by every module.
+namespace text
+
+/// An instant as hird stores it: RFC 3339, UTC, always three decimals, so
+/// that comparing the text compares the time.
+pub fn stamp(at: std.time.Timestamp) -> str {
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: at.ns / 1_000_000_000 * 1_000_000_000 })
+    let ms = (at.ns % 1_000_000_000 / 1_000_000).to_u64()
+    let digits = if ms < 10 { "00$ms" } else if ms < 100 { "0$ms" } else { "$ms" }
+    "${whole[0..19]}.${digits}Z"
+}
+
+pub fn now() -> str needs { std.sys.Clock } { stamp(std.sys.Clock.wall()) }
+
+/// The instant `minutes` from now; a negative count looks back.
+pub fn minutes_from_now(minutes: i64) -> str needs { std.sys.Clock } {
+    stamp(std.time.Timestamp { ns: std.sys.Clock.wall().ns + minutes * 60_000_000_000 })
+}
+
+const CROCKFORD: str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+/// A fresh ULID: 48 bits of milliseconds, 80 of chance, in Crockford base 32.
+pub fn new_id() -> str needs { std.sys.Clock, std.sys.Random } {
+    let ms = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+    let chance = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => [] }
+    // Random.bytes answers all it was asked for or fails; without it the
+    // monotonic clock still tells two ids in one process apart.
+    while chance.len() < 16 { chance.push(((std.sys.Clock.now() >> (chance.len() % 8)) & 255).to_u8()) }
+    let out: str = ""
+    for i in 0..10 { out.push_byte(CROCKFORD.byte((ms >> ((9 - i) * 5)) & 31) & 127) }
+    for b in chance { out.push_byte(CROCKFORD.byte(b.to_u64() & 31) & 127) }
+    out
+}
+
+/// One line of at most `width` characters, with an ellipsis for the rest.
+pub fn truncate(s: str, width: u64) -> str {
+    let flat: str = ""
+    for c in s.chars() {
+        if c < 32 || (c >= 127 && c < 160) { flat.push(" ") } else { flat.push_scalar(c) }
+    }
+    let kept = flat.trim()
+    if kept.char_count() <= width { return kept }
+    if width <= 1 { return "…" }
+    "${first_chars(kept, width - 1).trim_end()}…"
+}
+
+pub fn first_chars(s: str, count: u64) -> str {
+    let out: str = ""
+    let taken: u64 = 0
+    for c in s.chars() {
+        if taken == count { break }
+        out.push_scalar(c)
+        taken += 1
+    }
+    out
+}
+
+/// `s` in double quotes, escaped the way Rust's `{:?}` escapes it.
+pub fn quoted(s: str) -> str {
+    let out: str = "\""
+    for c in s.chars() {
+        if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else { out.push_scalar(c) }
+    }
+    out.push("\"")
+    out
+}
+
+pub fn plural(count: u64) -> str { if count == 1 { "" } else { "s" } }
+
+/// "a", "a and b", "a, b and c".
+pub fn join_and(items: Vec<str>) -> str {
+    if items.is_empty() { return "nothing" }
+    let last = items.len() - 1
+    if last == 0 { return items[0].clone() }
+    "${std.text.join(items.slice(0, last), ", ")} and ${items[last]}"
+}
+
+pub fn numbers(items: Vec<i64>) -> str {
+    let out: Vec<str> = []
+    for item in items { out.push("$item") }
+    std.text.join(out, ", ")
+}
+
+/// The non-empty pieces of a comma-separated list, trimmed.
+pub fn pieces(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for piece in raw.split(",") {
+        let clean = piece.trim()
+        if !clean.is_empty() { out.push(clean) }
+    }
+    out
+}
+
+/// Sorted, each once: what Rust gets from collecting into a BTreeSet.
+pub fn sorted_unique(items: Vec<str>) -> Vec<str> {
+    let all = items.clone()
+    all.sort()
+    let out: Vec<str> = []
+    for item in all {
+        if out.is_empty() || out[out.len() - 1] != item { out.push(item.clone()) }
+    }
+    out
+}
+
+pub fn before(s: str, sep: str) -> str {
+    let at = s.find(sep) ?? s.len()
+    s[0..at]
+}
+
+test "stamps always carry milliseconds" {
+    assert stamp(std.time.Timestamp { ns: 0 }) == "1970-01-01T00:00:00.000Z"
+    assert stamp(std.time.Timestamp { ns: 1_700_000_000_045_999_999 }) == "2023-11-14T22:13:20.045Z"
+}
+
+test "truncate counts characters and flattens lines" {
+    assert truncate("  a\nb  ", 10) == "a b"
+    assert truncate("héllo wörld", 6) == "héllo…"
+    assert truncate("abc", 1) == "…"
+}
+
+test "ids are ULIDs in time order" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = new_id()
+        assert a.len() == 26
+        assert a[0..2] == "01"
+        assert new_id() != a
+    }
+}
+
+test "lists read as prose" {
+    assert join_and([]) == "nothing"
+    assert join_and(["a"]) == "a"
+    assert join_and(["a", "b", "c"]) == "a, b and c"
+    assert quoted("a\"b\n") == "\"a\\\"b\\n\""
+    assert sorted_unique(["b", "a", "b"]) == ["a", "b"]
+}

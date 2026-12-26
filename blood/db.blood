@@ -1,0 +1,184 @@
+/// SQLite, reached through `shim.c`. The Rust `hird` owns the schema; this
+/// module opens a database it finds and never creates or migrates one.
+namespace db
+
+pub extern service Sq {
+    fn open(path: [u8]) -> i64 = "hs_open"
+    fn error(db: i64, mut out: [u8]) -> i64 = "hs_error"
+    fn prepare(db: i64, sql: [u8]) -> i64 = "hs_prepare"
+    fn bind_null(st: i64, i: i32) -> i32 = "hs_bind_null"
+    fn bind_int(st: i64, i: i32, v: i64) -> i32 = "hs_bind_int"
+    fn bind_text(st: i64, i: i32, v: [u8]) -> i32 = "hs_bind_text"
+    fn bind_blob(st: i64, i: i32, v: [u8]) -> i32 = "hs_bind_blob"
+    fn step(st: i64) -> i32 = "hs_step"
+    fn columns(st: i64) -> i32 = "hs_columns"
+    fn kind(st: i64, i: i32) -> i32 = "hs_type"
+    fn int(st: i64, i: i32) -> i64 = "hs_int"
+    fn size(st: i64, i: i32) -> i64 = "hs_len"
+    fn copy(st: i64, i: i32, mut out: [u8]) = "hs_copy"
+    fn finalize(st: i64) = "hs_finalize"
+    fn changes(db: i64) -> i64 = "hs_changes"
+}
+
+/// What a write to the queue needs besides SQLite: the time and fresh ids.
+pub bundle Store = { Sq, std.sys.Clock.Live, std.sys.Random.Live }
+
+/// A call that did not go through, as the plain sentence the agent reads.
+@derive(Eq, Show) pub struct Refused { pub msg: str }
+
+@derive(Copy) pub struct Conn { priv raw: i64 }
+
+@derive(Eq, Show) pub enum Val {
+    Null
+    Int { v: i64 }
+    Text { v: str }
+    Blob { v: Vec<u8> }
+}
+
+pub struct Row { priv cells: Vec<Val> }
+
+pub fn n(v: i64) -> Val { .Int(v) }
+
+pub fn t(v: str) -> Val { .Text(v.clone()) }
+
+pub fn opt(v: Option<str>) -> Val {
+    match v {
+        .Some(s) => .Text(s.clone())
+        .None => .Null
+    }
+}
+
+pub fn Row.int(r: Row, i: u64) -> i64 {
+    match r.cells[i] {
+        .Int(v) => v
+        .Text(v) => std.num.parse_i64(v) ?? 0
+        _ => 0
+    }
+}
+
+pub fn Row.flag(r: Row, i: u64) -> bool { r.int(i) != 0 }
+
+pub fn Row.text(r: Row, i: u64) -> str { r.maybe(i) ?? "" }
+
+pub fn Row.maybe(r: Row, i: u64) -> Option<str> {
+    match r.cells[i] {
+        .Text(v) => .Some(v.clone())
+        .Int(v) => .Some("$v")
+        _ => .None
+    }
+}
+
+pub fn Row.maybe_int(r: Row, i: u64) -> Option<i64> {
+    match r.cells[i] {
+        .Int(v) => .Some(v)
+        _ => .None
+    }
+}
+
+pub fn Row.bytes(r: Row, i: u64) -> Vec<u8> {
+    match r.cells[i] {
+        .Blob(v) => v.clone()
+        .Text(v) => std.bytes.of_str(v)
+        _ => []
+    }
+}
+
+const OK_ROW: i32 = 100
+const OK_DONE: i32 = 101
+const TYPE_INT: i32 = 1
+const TYPE_BLOB: i32 = 4
+const TYPE_NULL: i32 = 5
+
+pub fn open(path: str) -> Option<Conn> needs { Sq } {
+    let raw = Sq.open(path)
+    if raw == 0 { .None } else { .Some(Conn { raw }) }
+}
+
+priv fn why(c: Conn) -> Refused needs { Sq } {
+    let buf: Vec<u8> = Vec.filled<u8>(512, 0)
+    let len = Sq.error(c.raw, mut buf).to_u64()
+    Refused { msg: std.bytes.to_str(buf.view_of()[0..len]) ?? "SQLite failed" }
+}
+
+priv fn cell(st: i64, i: i32) -> Val needs { Sq } {
+    let kind = Sq.kind(st, i)
+    if kind == TYPE_NULL { return .Null }
+    if kind == TYPE_INT { return .Int(Sq.int(st, i)) }
+    let buf: Vec<u8> = Vec.filled<u8>(Sq.size(st, i).to_u64(), 0)
+    Sq.copy(st, i, mut buf)
+    if kind == TYPE_BLOB { return .Blob(move buf) }
+    .Text(std.text.from_utf8_lossy(buf))
+}
+
+/// Run one statement and return every row it produced.
+pub fn rows(c: Conn, sql: str, params: [Val]) -> Vec<Row> needs { Sq } fails { Refused } {
+    let st = Sq.prepare(c.raw, sql)
+    if st == 0 { fail why(c) }
+    defer Sq.finalize(st)
+    for i in 0..params.len() {
+        let at = i.to_i32() + 1
+        let _ = match params[i] {
+            .Null => Sq.bind_null(st, at)
+            .Int(v) => Sq.bind_int(st, at, v)
+            .Text(v) => Sq.bind_text(st, at, v)
+            .Blob(v) => Sq.bind_blob(st, at, v)
+        }
+    }
+    let width = Sq.columns(st)
+    let out: Vec<Row> = []
+    loop {
+        let rc = Sq.step(st)
+        if rc == OK_DONE { break }
+        if rc != OK_ROW { fail why(c) }
+        let cells: Vec<Val> = []
+        for i in 0..width { cells.push(cell(st, i)) }
+        out.push(Row { cells })
+    }
+    out
+}
+
+/// The first row, for a query that names one.
+pub fn one(c: Conn, sql: str, params: [Val]) -> Option<Row> needs { Sq } fails { Refused } {
+    let found = rows(c, sql, params)?
+    found.get_cloned(0)
+}
+
+/// The first column of every row, as text.
+pub fn texts(c: Conn, sql: str, params: [Val]) -> Vec<str> needs { Sq } fails { Refused } {
+    let out: Vec<str> = []
+    for row in rows(c, sql, params)? { out.push(row.text(0)) }
+    out
+}
+
+/// A single number: a COUNT, a MAX, an EXISTS.
+pub fn number(c: Conn, sql: str, params: [Val]) -> i64 needs { Sq } fails { Refused } {
+    match one(c, sql, params)? {
+        .Some(row) => row.int(0)
+        .None => 0
+    }
+}
+
+/// Run a write and say how many rows it changed.
+pub fn exec(c: Conn, sql: str, params: [Val]) -> i64 needs { Sq } fails { Refused } {
+    let _ = rows(c, sql, params)?
+    Sq.changes(c.raw)
+}
+
+/// An IMMEDIATE transaction around `body`: committed when it returns, rolled
+/// back when it fails, so a refusal never leaves half a move behind.
+pub fn tx<R>(c: Conn, body: () -> R from { body } fails E) -> R needs { Sq } fails { Refused, E } {
+    let _ = rows(c, "BEGIN IMMEDIATE", [])?
+    errdefer rollback(c)
+    let out = body()?
+    let _ = rows(c, "COMMIT", [])?
+    out
+}
+
+priv fn rollback(c: Conn) needs { Sq } {
+    let _ = try rows(c, "ROLLBACK", [])
+}
+
+/// The schema version the Rust `hird` recorded, 0 when it has recorded none.
+pub fn schema_version(c: Conn) -> i64 needs { Sq } {
+    number(c, "SELECT value FROM meta WHERE key = 'schema_version'", []) ?? 0
+}

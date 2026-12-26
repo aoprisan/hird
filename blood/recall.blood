@@ -1,0 +1,89 @@
+/// Which recorded facts to hand somebody starting a task, and why.
+namespace recall
+
+pub struct Recalled {
+    pub assertion: model.Assertion
+    pub why: str
+    /// 0 for this very task, 1 for the same files, 2 for similar wording.
+    pub strength: i64
+    pub task_seq: Option<i64>
+    pub standing: Option<model.Standing>
+    pub corroboration: Option<str>
+}
+
+const STOPWORDS: str = " and are but for from into not the that this those these with when why how its our out over under onto off all any can has have was were will should must then than there their them they you your "
+
+priv fn title_terms(title: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in memory.terms_of(title) {
+        let word = std.text.lower(raw)
+        if word.len() < 3 || STOPWORDS.contains(" $word ") || out.contains(word) { continue }
+        out.push(word)
+        if out.len() == 8 { break }
+    }
+    out
+}
+
+pub fn of_task(c: db.Conn, w: Option<eyes.Witness>, task: model.Task, limit: u64) -> Vec<Recalled> needs { std.sys.Fs, db.Sq } fails { db.Refused } {
+    let out: Vec<Recalled> = []
+    if limit == 0 { return out }
+    let taken: Vec<str> = []
+    for fact in memory.learned_on(c, task.id)? {
+        taken.push(fact.id.clone())
+        out.push(Recalled { assertion: fact.clone(), why: "recorded while working this task earlier", strength: 0, task_seq: .Some(task.seq), standing: .None, corroboration: .None })
+    }
+    let patterns = scopes.patterns(c, task.id)?
+    for seen in sightings.touched(c, task.id)? {
+        if !patterns.contains(seen.path) { patterns.push(seen.path.clone()) }
+    }
+    for hit in memory.by_files(c, task, patterns, limit)? {
+        if taken.contains(hit.assertion.id) { continue }
+        taken.push(hit.assertion.id.clone())
+        let place = if hit.mine == hit.theirs { hit.mine.clone() } else { "${hit.theirs}, which your ${hit.mine} overlaps" }
+        let doing = if hit.observed { "which changed" } else { "working" }
+        out.push(Recalled {
+            assertion: hit.assertion.clone(), why: "learned on task ${hit.seq} (${hit.title}), $doing $place"
+            strength: 1, task_seq: .Some(hit.seq), standing: .None, corroboration: .None
+        })
+    }
+    if out.len() < limit { by_wording(c, task, limit, taken, mut out)? }
+    out.sort_by_key { r => r.strength }
+    out.truncate(limit)
+    for r in mut out {
+        r.standing = footing.standing(c, w, task.project, r.assertion.id)
+        r.corroboration = footing.corroboration(c, r.assertion)
+    }
+    out.sort_by_key { r => r.strength * 10 + rank(r.standing) }
+    out
+}
+
+priv fn rank(standing: Option<model.Standing>) -> i64 {
+    match standing {
+        .Some(s) => s.rank()
+        .None => 1
+    }
+}
+
+priv fn by_wording(c: db.Conn, task: model.Task, limit: u64, taken: Vec<str>, mut out: Vec<Recalled>) needs { db.Sq } fails { db.Refused } {
+    let terms = title_terms(task.title)
+    if terms.is_empty() { return }
+    let quoted: Vec<str> = []
+    for term in terms { quoted.push("\"$term\"") }
+    let hits = memory.search(c, memory.Query { words: std.text.join(quoted, " OR "), project: .Some(task.project.clone()), limit: limit.to_i64(), superseded: false })?
+    for fact in hits {
+        if taken.contains(fact.id) { continue }
+        let haystack = std.text.lower("${fact.content} ${fact.tags}")
+        let matched: Vec<str> = []
+        for term in terms { if haystack.contains(term) { matched.push("\"$term\"") } }
+        let why = if matched.is_empty() { "reads like this task's title" } else { "mentions ${std.text.join(matched, ", ")}" }
+        let task_seq: Option<i64> = match db.one(c, "SELECT seq FROM tasks WHERE id = ?1", [db.opt(fact.task_id)])? {
+            .Some(row) => .Some(row.int(0))
+            .None => .None
+        }
+        out.push(Recalled { assertion: fact.clone(), why, strength: 2, task_seq, standing: .None, corroboration: .None })
+    }
+}
+
+test "titles are reduced to telling words" {
+    assert title_terms("Fix the DB path for the db Path") == ["fix", "path"]
+}

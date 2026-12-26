@@ -63,7 +63,7 @@ The human creates tasks (CLI or TUI), then tells any agent in any harness "pick 
 ## 3. Identity & scoping
 
 - **Agent identity:** every MCP session identifies itself as `<harness>:<session>`, e.g. `claude-code:af31`. The harness name comes from the `HIRD_HARNESS` env var set in each harness's MCP registration config; failing that **(v1.6)** from the name the client gives for itself, latched from the first request that carries one; failing that `unknown`. The session suffix is a short random id generated at MCP process start. Stored on claims and assertions.
-- **Project scoping:** every task and assertion carries a `project` string — the canonicalized project root path. The MCP server resolves it from `HIRD_PROJECT` env var if set, else the git toplevel of the server's CWD, else the CWD itself. One global DB, filterable by project. All MCP list/search tools default to the current project scope with an explicit `all_projects: true` escape hatch.
+- **Project scoping:** every task and assertion carries a `project` string — the canonicalized project root path. The MCP server resolves it from `--project` if given, else the `HIRD_PROJECT` env var if set, else the git toplevel of the server's CWD, else the CWD itself. One global DB, filterable by project. All MCP list/search tools default to the current project scope with an explicit `all_projects: true` escape hatch.
 
 ## 4. Data model
 
@@ -3035,3 +3035,22 @@ Self-reported numbers are an account, not a measurement. hird checks who
 may report and that the numbers are sane; it cannot check that they are
 true. The reliable source is a harness hook that reads the model's own
 usage and passes it through, not a model estimating its own spend.
+
+## 39. The Blood server — a second `hird mcp`
+
+`blood/` holds a second implementation of the MCP server, in Blood. The Rust
+one stays, and stays the one that ships. `blood/README.md` covers building it.
+
+- **Only the MCP server.** It is the part each agent session starts a copy of,
+  so a small, quick process pays off most, and stdio with a database behind it
+  is a narrow enough contract to test from outside. The CLI, TUI and web board
+  are not ported.
+- **Rust owns the schema.** Two programs migrating one database could disagree
+  about it, so the Blood server refuses any version but the one it knows.
+- **One set of tests.** `HIRD_MCP_BIN` points `tests/mcp_stdio.rs` at another
+  binary. One test there compares the two servers' tools and instructions, so
+  neither can change alone.
+- **The same SQLite.** The C source comes from the crate the Rust build uses.
+  Two builds sharing a WAL file is ordinary SQLite; a rewrite of it would not be.
+
+The cost is that every change to a tool, a rule or the schema is made twice.

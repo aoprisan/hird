@@ -1,0 +1,149 @@
+/// How far each group has got, and what in it needs somebody.
+namespace rollup
+
+/// One group's report, ready to send, with what `select` picks by.
+pub struct Rollup {
+    pub path: str
+    pub depth: u64
+    pub json: str
+}
+
+@derive(Copy) priv struct Tally { open: i64, claimed: i64, in_progress: i64, done: i64, failed: i64, cancelled: i64 }
+
+priv fn Tally.add(mut t: Tally, status: str) {
+    if status == "open" { t.open += 1 }
+    else if status == "claimed" { t.claimed += 1 }
+    else if status == "in_progress" { t.in_progress += 1 }
+    else if status == "done" { t.done += 1 }
+    else if status == "failed" { t.failed += 1 }
+    else { t.cancelled += 1 }
+}
+
+priv fn Tally.in_scope(t: Tally) -> i64 { t.open + t.claimed + t.in_progress + t.done + t.failed }
+
+priv fn Tally.json(t: Tally) -> str {
+    let o = reply.new()
+    o.int("open", t.open)
+    o.int("claimed", t.claimed)
+    o.int("in_progress", t.in_progress)
+    o.int("done", t.done)
+    o.int("failed", t.failed)
+    o.int("cancelled", t.cancelled)
+    o.done()
+}
+
+pub fn depth(path: str) -> u64 { path.split("/").len() - 1 }
+
+pub fn under(path: str, base: str) -> bool { path == base || path.starts_with("$base/") }
+
+/// How many rounds the unfinished tasks take when everything ready runs at
+/// once.
+pub fn waves(pending: Vec<i64>, edges: Vec<deps.Edge>) -> i64 {
+    if pending.is_empty() { return 0 }
+    let level: std.Map<i64, i64> = std.Map.new()
+    for seq in pending { level.insert(seq, 1) }
+    let deepest: i64 = 1
+    for _ in 0..=pending.len() {
+        let changed = false
+        for edge in edges {
+            let .Some(behind) = level.lookup(edge.on) else { continue }
+            let .Some(mine) = level.lookup(edge.task) else { continue }
+            if mine > behind { continue }
+            level.insert(edge.task, behind + 1)
+            deepest = std.num.max(deepest, behind + 1)
+            changed = true
+        }
+        if !changed { break }
+    }
+    deepest
+}
+
+priv fn row(seq: i64, title: str, key: str, value: str) -> str {
+    let o = reply.new()
+    o.int("seq", seq)
+    o.put("title", title)
+    o.put(key, value)
+    o.done()
+}
+
+pub fn of_project(c: db.Conn, project: str, holds: bool) -> Vec<Rollup> needs { db.Store } fails { db.Refused } {
+    let out: Vec<Rollup> = []
+    let listed = groups.list(c, project)?
+    if listed.is_empty() { return out }
+    let scope: Option<str> = .Some(project.clone())
+    let membership = groups.membership(c, scope)?
+    let all = tasks.list(c, scope, .None)?
+    all.sort_by_key { t => t.seq }
+    let unmet = deps.unmet_map(c, scope, holds)?
+    let asked = questions.unanswered_map(c, scope)?
+    let standing = verdicts.standing(c, scope)?
+    let edges = deps.edges(c, project)?
+    for entry in listed {
+        let group = entry.group
+        let tally = Tally { open: 0, claimed: 0, in_progress: 0, done: 0, failed: 0, cancelled: 0 }
+        let ready: Vec<i64> = []
+        let blocked: Vec<i64> = []
+        let waiting: Vec<i64> = []
+        let pending: Vec<i64> = []
+        let active: Vec<str> = []
+        let attention: Vec<str> = []
+        let members: std.Map<i64, bool> = std.Map.new()
+        for task in all {
+            if !under(membership.lookup(task.seq) ?? "", group.path) { continue }
+            members.insert(task.seq, true)
+            tally.add(task.status)
+            if !model.is_terminal(task.status) { pending.push(task.seq) }
+            if task.status == "open" {
+                let waits = unmet.lookup(task.seq) ?? []
+                if asked.contains(task.seq) { attention.push(row(task.seq, task.title, "why", "awaits answer")) }
+                else if waits.is_empty() { ready.push(task.seq) }
+                else { blocked.push(task.seq) }
+                for seq in waits { waiting.push(seq) }
+                if (standing.lookup(task.seq) ?? "") == "sent_back" { attention.push(row(task.seq, task.title, "why", "sent back")) }
+            } else if model.is_active(task.status) {
+                active.push(row(task.seq, task.title, "holder", task.claimed_by ?? ""))
+            } else if task.status == "failed" {
+                attention.push(row(task.seq, task.title, "why", "failed"))
+            }
+        }
+        let outside: Vec<i64> = []
+        for seq in waiting { if !members.contains(seq) && !outside.contains(seq) { outside.push(seq) } }
+        outside.sort()
+        let of = tally.in_scope()
+        let state = if members.is_empty() { "empty" }
+            else if of == 0 { "cancelled" }
+            else if tally.done == of { "done" }
+            else if !attention.is_empty() { "needs_attention" }
+            else if !active.is_empty() { "active" }
+            else if !ready.is_empty() { "ready" }
+            else { "blocked" }
+        let o = reply.new()
+        o.put("path", group.path)
+        o.filled("title", group.title)
+        o.filled("body", group.body)
+        o.count("depth", depth(group.path))
+        o.put("state", state)
+        o.int("direct", entry.direct)
+        o.int("total", entry.total)
+        o.raw("counts", tally.json())
+        o.int("done", tally.done)
+        o.int("of", of)
+        if of > 0 { o.int("percent", tally.done * 100 / of) }
+        o.int("waves_to_go", waves(pending, edges))
+        o.ints("ready", ready)
+        o.ints("blocked", blocked)
+        o.ints("waits_outside", outside)
+        o.list("active", active)
+        o.list("attention", attention)
+        out.push(Rollup { path: group.path.clone(), depth: depth(group.path), json: o.done() })
+    }
+    out
+}
+
+test "waves follow the longest chain" {
+    assert waves([], []) == 0
+    assert waves([1, 2, 3], []) == 1
+    assert waves([1, 2, 3], [deps.Edge { task: 3, on: 2 }, deps.Edge { task: 2, on: 1 }]) == 3
+    assert waves([2], [deps.Edge { task: 2, on: 1 }]) == 1
+    assert under("a/b", "a") && !under("ab", "a") && depth("a/b") == 1
+}

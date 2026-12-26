@@ -1,0 +1,68 @@
+/// Writing a tool's answer: a JSON object, leaving out what is empty.
+namespace reply
+
+pub struct Obj { priv out: str }
+
+pub fn new() -> Obj { Obj { out: "{" } }
+
+pub fn Obj.raw(mut o: Obj, key: str, value: str) {
+    if o.out.len() > 1 { o.out.push(",") }
+    o.out.push(quote(key))
+    o.out.push(":")
+    o.out.push(value)
+}
+
+pub fn quote(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    std.json.push_str(mut buf, s)
+    buf.into_str_lossy()
+}
+
+pub fn Obj.put(mut o: Obj, key: str, value: str) { o.raw(key, quote(value)) }
+
+pub fn Obj.int(mut o: Obj, key: str, value: i64) { o.raw(key, "$value") }
+
+pub fn Obj.count(mut o: Obj, key: str, value: u64) { o.raw(key, "$value") }
+
+pub fn Obj.bool(mut o: Obj, key: str, value: bool) { o.raw(key, "$value") }
+
+/// Written only when it is true.
+pub fn Obj.flag(mut o: Obj, key: str, value: bool) { if value { o.raw(key, "true") } }
+
+/// Written only when it says something.
+pub fn Obj.filled(mut o: Obj, key: str, value: str) { if !value.is_empty() { o.put(key, value) } }
+
+pub fn Obj.maybe(mut o: Obj, key: str, value: Option<str>) { if value is .Some(v) { o.put(key, v) } }
+
+pub fn Obj.maybe_int(mut o: Obj, key: str, value: Option<i64>) { if value is .Some(v) { o.int(key, v) } }
+
+/// A list of ready JSON values, written even when it is empty.
+pub fn Obj.array(mut o: Obj, key: str, items: Vec<str>) { o.raw(key, "[${std.text.join(items, ",")}]") }
+
+pub fn Obj.list(mut o: Obj, key: str, items: Vec<str>) { if !items.is_empty() { o.array(key, items) } }
+
+pub fn Obj.strings(mut o: Obj, key: str, items: Vec<str>) {
+    let quoted: Vec<str> = []
+    for item in items { quoted.push(quote(item)) }
+    o.list(key, quoted)
+}
+
+pub fn Obj.ints(mut o: Obj, key: str, items: Vec<i64>) {
+    let shown: Vec<str> = []
+    for item in items { shown.push("$item") }
+    o.list(key, shown)
+}
+
+pub fn Obj.done(o: Obj) -> str { "${o.out}}" }
+
+test "empty things are left out" {
+    let o = new()
+    o.put("a", "x\"\n")
+    o.filled("b", "")
+    o.ints("c", [])
+    o.strings("d", ["é"])
+    o.array("e", [])
+    o.flag("f", false)
+    assert o.done() == r#"{"a":"x\"\n","d":["é"],"e":[]}"#
+    assert new().done() == "{}"
+}

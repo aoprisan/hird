@@ -1,0 +1,52 @@
+/// What an agent asked the human before it could go on.
+namespace questions
+
+priv fn question(row: db.Row) -> model.Question {
+    model.Question {
+        id: row.text(0), n: row.int(1), asked_by: row.text(2), question: row.text(3), asked_at: row.text(4)
+        answer: row.maybe(5), answered_by: row.maybe(6), answered_at: row.maybe(7)
+    }
+}
+
+pub fn unanswered(c: db.Conn, task_id: str) -> Option<model.Question> needs { db.Sq } fails { db.Refused } {
+    let found = db.one(c, r#"SELECT id, n, asked_by, question, asked_at, answer, answered_by, answered_at
+         FROM task_questions WHERE task_id = ?1 AND answer IS NULL"#, [db.t(task_id)])?
+    match found {
+        .Some(row) => .Some(question(row))
+        .None => .None
+    }
+}
+
+pub fn history(c: db.Conn, task_id: str) -> Vec<model.Question> needs { db.Sq } fails { db.Refused } {
+    let out: Vec<model.Question> = []
+    let found = db.rows(c, r#"SELECT id, n, asked_by, question, asked_at, answer, answered_by, answered_at
+         FROM task_questions WHERE task_id = ?1 ORDER BY n"#, [db.t(task_id)])?
+    for row in found { out.push(question(row)) }
+    out
+}
+
+/// The open question on each open task that has one.
+pub fn unanswered_map(c: db.Conn, project: Option<str>) -> std.Map<i64, model.Question> needs { db.Sq } fails { db.Refused } {
+    let out: std.Map<i64, model.Question> = std.Map.new()
+    let found = db.rows(c, r#"SELECT q.id, q.n, q.asked_by, q.question, q.asked_at, q.answer, q.answered_by, q.answered_at, t.seq
+             FROM task_questions q
+             JOIN tasks t ON t.id = q.task_id
+             WHERE (?1 IS NULL OR t.project = ?1) AND t.status = 'open' AND q.answer IS NULL
+             ORDER BY t.seq"#, [db.opt(project)])?
+    for row in found { out.insert(row.int(8), question(row)) }
+    out
+}
+
+pub fn ask(c: db.Conn, task_id: str, actor: str, said: str, now: str) -> model.Question needs { db.Store } fails { db.Refused } {
+    let words = said.trim()
+    if words.is_empty() { fail db.Refused { msg: "question must not be empty; say what answer the task needs" } }
+    if unanswered(c, task_id)? is .Some(_) {
+        fail db.Refused { msg: "this task is already awaiting an answer; answer it before asking another question" }
+    }
+    let n = db.number(c, "SELECT COALESCE(MAX(n), 0) + 1 FROM task_questions WHERE task_id = ?1", [db.t(task_id)])?
+    let id = text.new_id()
+    let _ = db.exec(c, "INSERT INTO task_questions (id, task_id, n, asked_by, question, asked_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        [db.t(id), db.t(task_id), db.n(n), db.t(actor), db.t(words), db.t(now)])?
+    audit.event(c, task_id, now, actor, "asked", words)?
+    model.Question { id, n, asked_by: actor.clone(), question: words, asked_at: now.clone(), answer: .None, answered_by: .None, answered_at: .None }
+}

@@ -48,6 +48,30 @@ impl Sandbox {
         cmd
     }
 
+    /// The command that starts the MCP server, ready for its flags.
+    ///
+    /// `HIRD_MCP_BIN` names another implementation of `hird mcp` to put
+    /// through the same tests, such as the one in `blood/`. Everything else
+    /// still runs the Rust binary, which also creates the database: the other
+    /// server only ever opens one that exists.
+    pub fn mcp_command(&self) -> Command {
+        let mut cmd = self.command();
+        if let Some(other) = std::env::var_os("HIRD_MCP_BIN") {
+            self.run(&["ls"]);
+            let mut swapped = Command::new(other);
+            swapped.current_dir(self.project());
+            for (name, value) in cmd.get_envs() {
+                match value {
+                    Some(value) => swapped.env(name, value),
+                    None => swapped.env_remove(name),
+                };
+            }
+            cmd = swapped;
+        }
+        cmd.arg("mcp");
+        cmd
+    }
+
     /// Run a `hird` subcommand and require success.
     pub fn run(&self, args: &[&str]) -> String {
         let output = self.command().args(args).output().expect("spawn hird");
@@ -184,8 +208,7 @@ impl McpSession {
     /// in the environment — the arrangement an SSH forced command uses, where
     /// the far end does not get to say who it is.
     pub fn start_with_flags(sandbox: &Sandbox, flags: &[&str]) -> McpSession {
-        let mut command: Command = sandbox.command();
-        command.arg("mcp");
+        let mut command = sandbox.mcp_command();
         for flag in flags {
             command.arg(flag);
         }
@@ -208,11 +231,10 @@ impl McpSession {
     /// starts one.
     /// A session that says which model it runs, the way `HIRD_MODEL` does.
     pub fn start_running(sandbox: &Sandbox, harness: &str, model: &str) -> McpSession {
-        let mut command = sandbox.command();
+        let mut command = sandbox.mcp_command();
         command
             .env("HIRD_HARNESS", harness)
-            .env("HIRD_MODEL", model)
-            .arg("mcp");
+            .env("HIRD_MODEL", model);
         McpSession::from_command(command, Lifecycle::Handshake(CLIENT_NAME))
     }
 
@@ -253,7 +275,7 @@ impl McpSession {
         capabilities: Option<&str>,
         principal: Option<&str>,
     ) -> McpSession {
-        let mut command: Command = sandbox.command();
+        let mut command = sandbox.mcp_command();
         if let Some(harness) = harness {
             command.env("HIRD_HARNESS", harness);
         }
@@ -263,12 +285,11 @@ impl McpSession {
         if let Some(principal) = principal {
             command.env("HIRD_IDENTITY", principal);
         }
-        command.arg("mcp");
         McpSession::from_command(command, lifecycle)
     }
 
     /// Drive an already-configured `hird mcp` command as a session.
-    fn from_command(mut command: Command, lifecycle: Lifecycle) -> McpSession {
+    pub fn from_command(mut command: Command, lifecycle: Lifecycle) -> McpSession {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

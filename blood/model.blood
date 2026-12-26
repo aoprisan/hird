@@ -1,0 +1,411 @@
+/// The queue's nouns, and the sentences hird says about them. A status is
+/// its stored text: "open", "claimed", "in_progress", "done", "failed" or
+/// "cancelled".
+namespace model
+
+pub struct Task {
+    pub id: str
+    pub seq: i64
+    pub project: str
+    pub title: str
+    pub body: str
+    pub status: str
+    pub priority: i64
+    pub claimed_by: Option<str>
+    pub lease_expires_at: Option<str>
+    pub result: Option<str>
+    pub review: bool
+    pub created_at: str
+    pub updated_at: str
+}
+
+pub struct Summary {
+    pub seq: i64
+    pub project: str
+    pub title: str
+    pub status: str
+    pub priority: i64
+    pub claimed_by: Option<str>
+    pub lease_expires_at: Option<str>
+    pub updated_at: str
+    pub requirements: Vec<str>
+    pub tags: Vec<str>
+}
+
+pub fn is_active(status: str) -> bool { status == "claimed" || status == "in_progress" }
+
+pub fn is_terminal(status: str) -> bool { status == "done" || status == "failed" || status == "cancelled" }
+
+/// The status a filter argument names, or the refusal that lists them.
+pub fn parse_status(raw: str) -> str fails { db.Refused } {
+    let known: Vec<str> = ["open", "claimed", "in_progress", "done", "failed", "cancelled"]
+    let name = if raw == "in-progress" { "in_progress" } else if raw == "canceled" { "cancelled" } else { raw.clone() }
+    if known.contains(name) { return name }
+    fail db.Refused { msg: "unknown status ${text.quoted(raw)} (expected one of: open, claimed, in_progress, done, failed, cancelled)" }
+}
+
+pub struct Question {
+    pub id: str
+    pub n: i64
+    pub asked_by: str
+    pub question: str
+    pub asked_at: str
+    pub answer: Option<str>
+    pub answered_by: Option<str>
+    pub answered_at: Option<str>
+}
+
+pub struct Blocker {
+    pub seq: i64
+    pub title: str
+    pub status: str
+    pub pending_review: Option<i64>
+}
+
+/// Done is enough, unless the queue holds dependents for the verdict.
+pub fn Blocker.is_cleared(b: Blocker, holds: bool) -> bool {
+    b.status == "done" && (!holds || b.pending_review is .None)
+}
+
+pub fn blocked_message(seq: i64, blockers: Vec<Blocker>) -> str {
+    let listed: Vec<str> = []
+    let only_verdicts = true
+    for b in blockers {
+        let title = text.truncate(b.title, 40)
+        if b.status == "done" && b.pending_review is .Some(review) {
+            listed.push("task ${b.seq} ($title, done but under review $review)")
+        } else {
+            only_verdicts = false
+            listed.push("task ${b.seq} ($title, ${b.status})")
+        }
+    }
+    let all = text.join_and(listed)
+    if only_verdicts {
+        "task $seq is blocked by $all; the work is finished, but this queue holds dependents until the review delivers its verdict"
+    } else {
+        "task $seq is blocked by $all; it becomes claimable once every dependency is done"
+    }
+}
+
+pub struct Conflict {
+    pub pattern: str
+    pub other_seq: i64
+    pub other_title: str
+    pub other_pattern: str
+    pub other_status: str
+    pub other_holder: Option<str>
+}
+
+pub fn Conflict.describe(c: Conflict) -> str {
+    let title = text.truncate(c.other_title, 40)
+    let what = "${c.pattern} overlaps ${c.other_pattern} on task ${c.other_seq}"
+    match c.other_holder {
+        .Some(holder) => "$what ($title), held by $holder"
+        .None => "$what ($title, ${c.other_status})"
+    }
+}
+
+@derive(Copy, Eq, Show) pub enum GroundStanding {
+    Done
+    Upheld
+    UnderReview { review: i64 }
+}
+
+/// A finished dependency this task builds on.
+pub struct Ground {
+    pub seq: i64
+    pub title: str
+    pub result: Option<str>
+    pub standing: GroundStanding
+}
+
+pub fn Ground.is_provisional(g: Ground) -> bool { g.standing is .UnderReview(_) }
+
+pub fn GroundStanding.describe(s: GroundStanding) -> str {
+    match s {
+        .Done => "done"
+        .Upheld => "upheld"
+        .UnderReview(review) => "under review $review, provisional"
+    }
+}
+
+/// A dependency that was done when the task was claimed and no longer is.
+pub struct Shifted {
+    pub seq: i64
+    pub title: str
+    pub status: str
+    pub sent_back_by: Option<i64>
+}
+
+pub fn Shifted.describe(s: Shifted) -> str {
+    let name = "task ${s.seq} (${text.truncate(s.title, 40)}), which this task builds on,"
+    if s.sent_back_by is .Some(review) {
+        return "$name was sent back by review $review and reopened; re-read it — the findings are in its brief — before building further on its work"
+    }
+    if s.status == "cancelled" { return "$name has been cancelled since this task was claimed" }
+    if s.status == "failed" { return "$name has failed since this task was claimed" }
+    "$name was reopened since this task was claimed and is no longer done"
+}
+
+/// A file the witness saw move under a task.
+pub struct Observed {
+    pub path: str
+    pub kind: str
+    pub hash: str
+    pub first_seen: str
+    pub last_seen: str
+}
+
+pub fn Observed.describe(o: Observed) -> str { "${o.path} (${o.kind})" }
+
+/// One past holding of a task, and what moved during it.
+pub struct Tenure {
+    pub n: i64
+    pub holder: str
+    pub began_at: str
+    pub ended: str
+    pub ended_at: str
+    pub changes: Vec<Observed>
+}
+
+pub fn Tenure.describe(t: Tenure, seq: i64) -> str {
+    let who = if t.holder.is_empty() { "an earlier holder" } else { t.holder.clone() }
+    let ending = if t.ended == "completed" { "completed it" }
+        else if t.ended == "failed" { "failed it" }
+        else if t.ended == "released" { "handed it back unfinished" }
+        else if t.ended == "lease_expired" { "went quiet until the lease expired" }
+        else if t.ended == "cancelled" { "held it when it was cancelled" }
+        else { "held it before this claim" }
+    if t.changes.is_empty() {
+        return "$who $ending without the tree moving — there are no leftover edits to inherit"
+    }
+    let listed: Vec<str> = []
+    for change in t.changes {
+        if listed.len() == 6 { break }
+        listed.push(change.describe())
+    }
+    if t.changes.len() > 6 { listed.push("and ${t.changes.len() - 6} more") }
+    "$who $ending, and these files moved while they held it: ${std.text.join(listed, ", ")}. Whatever state they left is part of the tree this claim starts from — `hird diff $seq --tenure ${t.n}` shows that round's changes before you build on or over them"
+}
+
+/// How much of a mark a holding left on the tree.
+@derive(Copy, Eq, Show) pub enum Footprint {
+    Unwatched
+    ReadOnly
+    Modified { paths: i64, shared: bool }
+}
+
+pub fn Footprint.describe(f: Footprint, live: bool) -> Option<str> {
+    match f {
+        .Unwatched => .None
+        .ReadOnly => .Some(if live {
+            "read-only so far — nothing in the working tree has moved since it was claimed"
+        } else {
+            "read-only — nothing in the working tree moved while it was held"
+        })
+        .Modified { paths, shared } => {
+            let label = "modified $paths file${text.plural(paths.to_u64())}"
+            .Some(if shared { "$label, though another agent was live in some of them" } else { label })
+        }
+    }
+}
+
+/// One file two live tasks have both changed.
+pub struct Contention {
+    pub path: str
+    pub hash: str
+    pub last_seen: str
+    pub other_seq: i64
+    pub other_title: str
+    pub other_status: str
+    pub other_holder: Option<str>
+    pub other_hash: str
+    pub other_last_seen: str
+}
+
+pub fn Contention.describe(c: Contention) -> str {
+    let title = text.truncate(c.other_title, 40)
+    let who = match c.other_holder {
+        .Some(holder) => "task ${c.other_seq} ($title), held by $holder"
+        .None => "task ${c.other_seq} ($title, ${c.other_status})"
+    }
+    if c.last_seen > c.other_last_seen {
+        return "${c.path} changed under $who, and again on your side afterwards — check you did not write over their edit"
+    }
+    "${c.path} changed under $who at ${short_time(c.other_last_seen)}, at or after the version hird last confirmed for you — re-read it before you write, or your edit will discard theirs"
+}
+
+priv fn short_time(stamp: str) -> str {
+    if stamp.len() < 16 { stamp.clone() } else { "${stamp[11..16]} UTC" }
+}
+
+pub struct Attempt {
+    pub n: i64
+    pub holder: str
+    pub model: str
+    pub outcome: str
+    pub source: str
+    pub actor: str
+    pub output: str
+    pub at: str
+}
+
+/// A task somebody may not take because of what they already worked.
+pub struct Recusal {
+    pub from_seq: i64
+    pub from_title: str
+    pub reason: str
+    pub worker: Option<str>
+    pub earlier: Vec<str>
+}
+
+pub fn Recusal.holders(r: Recusal) -> Vec<str> {
+    let out: Vec<str> = []
+    if r.worker is .Some(worker) { out.push(worker.clone()) }
+    for holder in r.earlier { out.push(holder.clone()) }
+    out
+}
+
+pub fn Recusal.describe(r: Recusal) -> str {
+    let what = "task ${r.from_seq} (${text.truncate(r.from_title, 40)})"
+    let why = if r.reason.is_empty() { "" } else { " — ${r.reason}" }
+    match r.worker {
+        .Some(worker) => "not whoever worked $what: that was $worker, so this needs another harness$why"
+        .None => "not whoever works $what; nobody has yet$why"
+    }
+}
+
+pub fn Recusal.refusal(r: Recusal, seq: i64, actor: str) -> str {
+    let why = if r.reason.is_empty() { "" } else { " (${r.reason})" }
+    "task $seq is recused from task ${r.from_seq} (${text.truncate(r.from_title, 40)})$why, which ${r.worker ?? "nobody"} worked — so $actor cannot take it. Tell the human it needs an agent in a different harness."
+}
+
+pub struct Recess {
+    pub project: str
+    pub reason: str
+    pub actor: str
+    pub at: str
+}
+
+pub fn Recess.describe(r: Recess) -> str {
+    let why = if r.reason.is_empty() { "" } else { " (${text.quoted(r.reason)})" }
+    "the human stood this queue down$why — nothing is handed out until `hird resume` lifts it, though work already claimed continues"
+}
+
+pub struct Links {
+    pub branch: Option<str>
+    pub worktree: Option<str>
+    pub pr_url: Option<str>
+    pub updated_by: str
+    pub at: str
+}
+
+pub struct Assertion {
+    pub id: str
+    pub project: str
+    pub content: str
+    pub tags: str
+    pub actor: str
+    pub task_id: Option<str>
+    pub superseded_by: Option<str>
+    pub created_at: str
+}
+
+pub struct Anchor {
+    pub path: str
+    pub hash: str
+}
+
+@derive(Eq, Show) pub struct Shift {
+    pub path: str
+    pub gone: bool
+}
+
+/// Whether the files a fact was recorded against still say what they said.
+@derive(Eq, Show) pub enum Standing {
+    Unanchored
+    Firm { paths: Vec<str> }
+    Shaky { moved: Vec<Shift>, firm: Vec<str> }
+    Orphaned { paths: Vec<str> }
+}
+
+pub fn Standing.name(s: Standing) -> str {
+    match s {
+        .Unanchored => "unanchored"
+        .Firm(_) => "firm"
+        .Shaky { .. } => "shaky"
+        .Orphaned(_) => "orphaned"
+    }
+}
+
+pub fn Standing.rank(s: Standing) -> i64 {
+    match s {
+        .Firm(_) => 0
+        .Unanchored => 1
+        .Shaky { .. } => 2
+        .Orphaned(_) => 3
+    }
+}
+
+pub fn Standing.needs_checking(s: Standing) -> bool { s.rank() >= 2 }
+
+pub fn Standing.describe(s: Standing) -> Option<str> {
+    match s {
+        .Unanchored => .None
+        .Firm(paths) => .Some(if paths.len() == 1 {
+            "${paths[0]} is unchanged since this was recorded"
+        } else {
+            "all ${paths.len()} files this was recorded against are unchanged"
+        })
+        .Shaky { moved, .. } => .Some("${describe_shifts(moved)} since this was recorded — re-read before relying on it")
+        .Orphaned(paths) => .Some(if paths.len() == 1 {
+            "${paths[0]} no longer exists — this was recorded about a file that has gone"
+        } else {
+            "all ${paths.len()} files this was recorded against have been deleted"
+        })
+    }
+}
+
+priv fn describe_shifts(moved: Vec<Shift>) -> str {
+    if moved.is_empty() { return "nothing has changed" }
+    let first = "${moved[0].path} ${if moved[0].gone { "is gone" } else { "has changed" }}"
+    let others = moved.len() - 1
+    if others == 0 { return first }
+    let all_gone = true
+    for i in 1..moved.len() { if !moved[i].gone { all_gone = false } }
+    let tail = if others == 1 {
+        if all_gone { "is gone" } else { "has changed" }
+    } else if all_gone { "are gone" } else { "have changed" }
+    "$first and $others other${text.plural(others)} $tail"
+}
+
+/// Who else has stated a fact, as one clause.
+pub fn describe_voices(actors: Vec<str>) -> Option<str> {
+    if actors.len() < 2 { return .None }
+    let shown = actors.slice(1, std.num.min(actors.len(), 4))
+    let sentence = "also stated by ${std.text.join(shown, ", ")}"
+    if actors.len() - 1 > shown.len() { sentence.push(" and ${actors.len() - 1 - shown.len()} more") }
+    let harnesses: Vec<str> = []
+    for actor in actors {
+        let harness = identity.harness_of(actor).clone()
+        if !harnesses.contains(harness) { harnesses.push(move harness) }
+    }
+    if harnesses.len() > 1 { sentence.push(", independently across ${harnesses.len()} harnesses") }
+    .Some(sentence)
+}
+
+test "sentences name what the reader needs" {
+    let c = Conflict { pattern: "src/db.rs", other_seq: 4, other_title: "port", other_pattern: "src/**", other_status: "claimed", other_holder: .Some("codex:ab") }
+    assert c.describe() == "src/db.rs overlaps src/** on task 4 (port), held by codex:ab"
+    let s = Standing.Shaky { moved: [Shift { path: "a", gone: false }, Shift { path: "b", gone: true }], firm: [] }
+    assert s.describe() == .Some("a has changed and 1 other is gone since this was recorded — re-read before relying on it")
+    assert describe_voices(["a:1"]) == .None
+    assert describe_voices(["a:1", "b:2"]) == .Some("also stated by b:2, independently across 2 harnesses")
+    assert (try parse_status("x")).is_err()
+}
+
+test "blockers under review read differently" {
+    let b = Blocker { seq: 1, title: "t", status: "done", pending_review: .Some(2) }
+    assert b.is_cleared(false) && !b.is_cleared(true)
+    assert blocked_message(3, [b.clone()]).contains("until the review delivers its verdict")
+}

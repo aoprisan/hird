@@ -1447,8 +1447,7 @@ fn a_client_that_only_discovers_leaves_a_clean_exit() {
 
     let sandbox = Sandbox::new();
     let mut child = sandbox
-        .command()
-        .arg("mcp")
+        .mcp_command()
         .env("HIRD_HARNESS", "claude-code")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2026,4 +2025,73 @@ fn codex_and_gemini_hooks_report_through_the_holders_call_too() {
         (Some(300), Some(25))
     );
     session.shutdown();
+}
+
+/// Another implementation offers the same tools and tells agents the same
+/// rules. Without `HIRD_MCP_BIN` this compares the Rust server with itself.
+#[test]
+fn every_implementation_describes_itself_alike() {
+    let sandbox = Sandbox::new();
+    sandbox.git_init();
+    let open = |command| {
+        let mut session = McpSession::from_command(command, support::Lifecycle::Raw);
+        let hello = session.initialize();
+        let tools = session.request("tools/list", json!({}));
+        session.shutdown();
+        (hello["result"].clone(), tools["result"]["tools"].clone())
+    };
+    let mut native = sandbox.command();
+    native.arg("mcp");
+    let (rust_hello, rust_tools) = open(native);
+    let (hello, tools) = open(sandbox.mcp_command());
+
+    assert_eq!(hello["instructions"], rust_hello["instructions"]);
+    assert_eq!(hello["serverInfo"], rust_hello["serverInfo"]);
+    assert_eq!(tools, rust_tools);
+}
+
+/// `group_put` says what became of each task: new to a group, moved out of
+/// another one, or there already.
+#[test]
+fn putting_tasks_in_a_group_says_where_each_came_from() {
+    let sandbox = Sandbox::new();
+    sandbox.run(&["add", "one"]);
+    sandbox.run(&["add", "two"]);
+    sandbox.run(&["group", "add", "old"]);
+    sandbox.run(&["group", "add", "new"]);
+    sandbox.run(&["group", "put", "old", "1"]);
+
+    let mut session = McpSession::start(&sandbox, "codex");
+    let put = json!({"path": "new", "seqs": [1, 2]});
+    let first = session.call("group_put", put.clone()).unwrap();
+    assert_eq!(
+        first["placed"],
+        json!([
+            {"seq": 1, "placement": "moved", "from": "old"},
+            {"seq": 2, "placement": "joined"},
+        ])
+    );
+    let again = session.call("group_put", put).unwrap();
+    assert_eq!(again["placed"][0]["placement"], "already");
+    session.shutdown();
+}
+
+/// `--project` beats `HIRD_PROJECT`, so a registration that pins a project
+/// cannot be moved off it by the environment. It names a directory in the
+/// project, and a relative one counts from where the server started.
+#[test]
+fn the_project_flag_wins_over_the_environment() {
+    let sandbox = Sandbox::new();
+    let other = sandbox.dir.path().join("other");
+    std::fs::create_dir_all(other.join(".git")).unwrap();
+    std::fs::create_dir_all(other.join("src")).unwrap();
+    let expected = std::fs::canonicalize(&other).unwrap();
+
+    // The sandbox sets HIRD_PROJECT to its own project.
+    for named in [other.to_str().unwrap(), "../other", "../other/src"] {
+        let mut session = McpSession::start_with_flags(&sandbox, &["--project", named]);
+        let listed = session.call("task_list", json!({})).unwrap();
+        assert_eq!(listed["project"], expected.to_str().unwrap(), "{named}");
+        session.shutdown();
+    }
 }

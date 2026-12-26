@@ -1,0 +1,147 @@
+/// Path patterns: `*` and `?` within a segment, `**` across segments.
+namespace glob
+
+/// The pattern in its one canonical spelling, or nothing when it climbs out
+/// of the project or names nothing.
+pub fn normalize(pattern: str) -> Option<str> {
+    let trimmed = pattern.trim()
+    let out: Vec<str> = []
+    for segment in trimmed.split("/") {
+        if segment.is_empty() || segment == "." { continue }
+        if segment == ".." { return .None }
+        if segment == "**" && ends_in_star(out) { continue }
+        out.push(segment.clone())
+    }
+    if out.is_empty() { return .None }
+    if trimmed.ends_with("/") && !ends_in_star(out) { out.push("**") }
+    .Some(std.text.join(out, "/"))
+}
+
+priv fn ends_in_star(parts: Vec<str>) -> bool {
+    !parts.is_empty() && parts[parts.len() - 1] == "**"
+}
+
+pub fn is_literal(pattern: str) -> bool {
+    match normalize(pattern) {
+        .Some(p) => !p.contains("*") && !p.contains("?")
+        .None => false
+    }
+}
+
+/// Whether `path` is one of the files `pattern` names.
+pub fn matches(pattern: str, path: str) -> bool {
+    let .Some(p) = normalize(pattern) else { return false }
+    let .Some(q) = normalize(path) else { return false }
+    let names = p.split("/")
+    let parts = q.split("/")
+    path_matches(names, parts)
+}
+
+/// Whether some path could match both patterns.
+pub fn intersects(a: str, b: str) -> bool {
+    let .Some(p) = normalize(a) else { return false }
+    let .Some(q) = normalize(b) else { return false }
+    let left = p.split("/")
+    let right = q.split("/")
+    reachable(left, right, { x, y => segments_agree(x, y) }, { x => x == "**" })
+}
+
+priv fn path_matches(pattern: [str], path: [str]) -> bool {
+    if pattern.len() == 0 { return path.len() == 0 }
+    if pattern[0] == "**" {
+        for skip in 0..=path.len() {
+            if path_matches(pattern[1..], path[skip..]) { return true }
+        }
+        return false
+    }
+    path.len() > 0 && segment_matches(pattern[0], path[0]) && path_matches(pattern[1..], path[1..])
+}
+
+priv fn scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() {
+        let raw: u32 = c
+        out.push(raw)
+    }
+    out
+}
+
+const STAR: u32 = '*'
+const ANY: u32 = '?'
+
+priv fn segment_matches(pattern: str, name: str) -> bool {
+    let pat = scalars(pattern)
+    let txt = scalars(name)
+    let p: u64 = 0
+    let t: u64 = 0
+    let star: Option<(u64, u64)> = .None
+    while t < txt.len() {
+        if p < pat.len() && (pat[p] == ANY || pat[p] == txt[t]) {
+            p += 1
+            t += 1
+        } else if p < pat.len() && pat[p] == STAR {
+            star = .Some((p, t))
+            p += 1
+        } else {
+            let .Some(back) = star else { return false }
+            p = back.0 + 1
+            t = back.1 + 1
+            star = .Some((back.0, back.1 + 1))
+        }
+    }
+    while p < pat.len() && pat[p] == STAR { p += 1 }
+    p == pat.len()
+}
+
+/// Whether two patterns can be walked to their ends together, where a star
+/// on either side may stand for any run of the other.
+priv fn reachable<T>(a: [T], b: [T], agree: (T, T) -> bool, is_star: T -> bool) -> bool {
+    let n = a.len()
+    let m = b.len()
+    let seen: Vec<bool> = Vec.filled<bool>((n + 1) * (m + 1), false)
+    let stack: Vec<(u64, u64)> = [(0, 0)]
+    while stack.try_pop() is .Some(at) {
+        let i = at.0
+        let j = at.1
+        let key = i * (m + 1) + j
+        if seen[key] { continue }
+        seen[key] = true
+        if i == n && j == m { return true }
+        if i < n && is_star(a[i]) { stack.push((i + 1, j)) }
+        if j < m && is_star(b[j]) { stack.push((i, j + 1)) }
+        if i == n || j == m { continue }
+        if agree(a[i], b[j]) {
+            stack.push((if is_star(a[i]) { i } else { i + 1 }, if is_star(b[j]) { j } else { j + 1 }))
+        }
+    }
+    false
+}
+
+priv fn segments_agree(a: str, b: str) -> bool {
+    if a == "**" || b == "**" { return true }
+    let left = scalars(a)
+    let right = scalars(b)
+    reachable(left, right, { x, y => x == y || x == STAR || x == ANY || y == STAR || y == ANY }, { x => x == STAR })
+}
+
+test "patterns have one spelling" {
+    assert normalize(" ./src//db.rs ") == .Some("src/db.rs")
+    assert normalize("src/") == .Some("src/**")
+    assert normalize("a/**/**/b") == .Some("a/**/b")
+    assert normalize("../x") == .None
+    assert normalize("  ") == .None
+    assert is_literal("a/b") && !is_literal("a/*")
+}
+
+test "matching walks segments" {
+    assert matches("src/*.rs", "src/db.rs")
+    assert !matches("src/*.rs", "src/repo/db.rs")
+    assert matches("src/**", "src/repo/db.rs") && matches("**/db.rs", "db.rs")
+    assert matches("a/?.r*", "a/b.rs") && !matches("a/b", "a/bc")
+}
+
+test "overlap is symmetric" {
+    assert intersects("src/**", "src/db.rs") && intersects("src/db.rs", "src/**")
+    assert intersects("src/*.rs", "src/d*")
+    assert !intersects("src/a.rs", "src/b.rs") && !intersects("docs/**", "src/**")
+}

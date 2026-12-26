@@ -1,0 +1,98 @@
+/// What a task changed, as a diff between the versions the witness kept.
+namespace exhibit
+
+const BRIEF_MAX_BYTES: u64 = 24 * 1024
+
+/// One side of a file's change: its bytes, or why there are none to show.
+enum Side {
+    Bytes { content: Vec<u8> }
+    Unkept { why: str }
+}
+
+/// The diff a review's brief carries, or nothing when there is none to show.
+pub fn brief(c: db.Conn, w: eyes.Witness, task: model.Task) -> str needs { eyes.Look, std.sys.Env, db.Store } fails { db.Refused } {
+    let .Some(baseline) = sightings.baseline_of(c, task.id)? else { return "" }
+    let out: str = ""
+    for seen in sightings.touched(c, task.id)? {
+        let before = before_side(c, w, baseline, seen)
+        let after = after_side(c, w, seen, model.is_active(task.status))
+        let name = seen.describe()
+        match (before, after) {
+            (.Unkept(why), _) => out.push("$name — before-version $why; no diff to show\n")
+            (_, .Unkept(why)) => out.push("$name — after-version $why; no diff to show\n")
+            (.Bytes(was), .Bytes(now)) => {
+                if was == now { continue }
+                out.push(unified(seen.path, was, now) ?? "$name — diff could not be rendered\n")
+            }
+        }
+    }
+    if out.trim().is_empty() { "" } else { clipped(out, BRIEF_MAX_BYTES, task.seq) }
+}
+
+priv fn before_side(c: db.Conn, w: eyes.Witness, baseline: sightings.Baseline, seen: model.Observed) -> Side needs { std.sys.Process, db.Sq } {
+    if seen.kind == "added" { return .Bytes([]) }
+    let .Some(hash) = baseline.tree.entries.lookup(seen.path) else {
+        return match w.content_at(baseline.tree.head, seen.path) {
+            .Some(content) => .Bytes(content.clone())
+            .None => .Unkept("not in the repository at the claim's commit (${text.first_chars(baseline.tree.head, 7)})")
+        }
+    }
+    if hash.is_empty() { return .Bytes([]) }
+    if hash.starts_with("size:") { return .Unkept("too large for the witness to keep") }
+    match (sightings.blob(c, hash) ?? .None) {
+        .Some(content) => .Bytes(content.clone())
+        .None => .Unkept("the version at claim time is no longer kept")
+    }
+}
+
+priv fn after_side(c: db.Conn, w: eyes.Witness, seen: model.Observed, live: bool) -> Side needs { std.sys.Fs, db.Sq } {
+    if seen.kind == "deleted" { return .Bytes([]) }
+    if seen.hash.starts_with("size:") { return .Unkept("too large for the witness to keep") }
+    if live {
+        return match w.read(seen.path) {
+            .Some(content) => .Bytes(content.clone())
+            .None => .Unkept("unreadable in the working tree right now")
+        }
+    }
+    if (sightings.blob(c, seen.hash) ?? .None) is .Some(content) { return .Bytes(content.clone()) }
+    if w.fingerprint(seen.path) == seen.hash && w.read(seen.path) is .Some(content) { return .Bytes(content.clone()) }
+    .Unkept("the final version was not kept")
+}
+
+/// Whole lines up to `most` bytes, saying so when lines were left out.
+priv fn clipped(shown: str, most: u64, seq: i64) -> str {
+    if shown.len() <= most { return shown.clone() }
+    let out: str = ""
+    for line in shown.split("\n") {
+        if out.len() + line.len() + 1 > most { break }
+        out.push("$line\n")
+    }
+    "$out… clipped — `hird diff $seq` has the whole change\n"
+}
+
+/// git's own diff of two versions of a file, staged in a scratch directory.
+priv fn unified(path: str, was: Vec<u8>, now: Vec<u8>) -> Option<str> needs { eyes.Look, std.sys.Env, db.Store } {
+    let stage = std.path.join(std.sys.temp_dir(), "hird-exhibit-${text.new_id()}")
+    defer { let _ = try std.sys.Fs.remove_tree(stage) }
+    if !(place(stage, "before/$path", was) && place(stage, "after/$path", now)) { return .None }
+    let .Some(raw) = eyes.git_up_to(stage, ["-c", "core.quotepath=false", "diff", "--no-index", "--no-color", "--", "before/$path", "after/$path"], 1) else { return .None }
+    let shown = std.text.from_utf8_lossy(raw)
+    shown = shown.replace("a/before/$path", "a/$path")
+    shown = shown.replace("b/after/$path", "b/$path")
+    shown = shown.replace("before/$path", "a/$path")
+    .Some(shown.replace("after/$path", "b/$path"))
+}
+
+priv fn place(stage: str, path: str, content: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let full = std.path.join(stage, path)
+    let made = try {
+        std.sys.Fs.make_dir_all(std.path.parent(full) ?? stage)?
+        std.sys.Fs.write(full, content)?
+    }
+    made.is_ok()
+}
+
+test "long briefs are cut at a line" {
+    assert clipped("ab\ncd\n", 100, 1) == "ab\ncd\n"
+    assert clipped("ab\ncd\nef\n", 7, 3) == "ab\ncd\n… clipped — `hird diff 3` has the whole change\n"
+}

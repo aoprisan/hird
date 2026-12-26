@@ -1,0 +1,75 @@
+/// What an agent is told when it connects: the queue's rules, word for word
+/// what the Rust server says.
+namespace prose
+
+const RULES: str = r##"hird is a shared work queue and memory, used at the same time by other agents in other harnesses and by a human watching a TUI. Assume you are not alone.
+
+Tasks are referred to by their number (`seq`), the way the human says them: "pick up task 42" means seq 42. Always quote that number back.
+
+Getting work:
+- Told a number ("pick up task 42") → `task_claim`.
+- Told to work the queue, with no number → `task_next`. It picks the most important task that is actually workable and claims it for you. Call it again when you finish; keep going until it comes back with nothing.
+
+Working a task:
+1. `task_get` to read the full instructions.
+2. Claim BEFORE doing any work. Claims are atomic — if another agent holds the task the call fails and tells you who has it; relay that to the human instead of working the task anyway.
+3. `task_scope` with the files you are about to change, as soon as you know them. This is how the queue keeps two agents out of the same file: it answers with any overlap with work already under way. If it reports one, say so and coordinate rather than editing over someone.
+4. `task_update` with a short note as you go. A claim is a lease of {ttl} minutes and every update renews it, so call it at least every {heartbeat} minutes or the task returns to the pool and another agent may take it.
+5. `task_complete` with a result summary, or `task_fail` with a reason. Only the lease holder may do either.
+
+Token usage: `task_update`, `task_complete` and `task_fail` take optional `input_tokens` and `output_tokens` — what you spent since your last report, not a running total. Pass them only when your harness gives you real figures; never estimate. Leave them off otherwise.
+
+When a task turns out to be bigger than one job, `task_split` files the pieces as real tasks, makes the original wait for them, and puts it back in the pool — so the other agents can work the pieces in parallel while it waits. When you simply cannot do a task, `task_release` hands it back without marking it failed. When no agent can continue until a human decides or supplies something, pass the exact `question`: the task stays out of dispatch until `hird answer` records the response, and the next claim receives that question and answer.
+
+Tasks can depend on other tasks. A task whose dependencies are unfinished cannot be claimed, and the refusal names what it is waiting for. When you do claim, `built_on` carries each finished dependency's own result — the work this task was ordered after, summarised by whoever did it. Read it before the body: it is the context the dependency existed to produce. A `built_on` entry marked provisional is done but still under review; if its verdict sends that work back while you hold this task, your next `task_update` answers with `ground_shifted` — stop and re-read the reopened task before building further on what it made.
+
+A task may require capabilities such as `browser` or `network`. This session advertises [{capabilities}]. Named claims are refused when those do not fit, and `task_next` routes around incompatible work. That is not a transient race: relay it to the human, who must use a suitably configured harness.
+
+Some tasks are reviews, and a review is barred to the harness whose work it reviews — including this one. If a claim comes back saying the task is recused, that is not a race you can retry: relay it to the human, who needs to point a different tool at it. When a task you finish was marked for review, the answer names the review it filed; say that number out loud too. You are not being distrusted, you are being read by somebody who was not in the room, which is the whole reason the human is running more than one of us.
+
+A review ends in a verdict, not just prose: `task_complete` on a review requires `verdict` — "upheld" if the work stands, "sent_back" if it does not. Sending work back acts immediately: the queue reopens it with your findings appended to its brief, any agent (its author included) may pick it up, and completing it again files a fresh review — so write the result as instructions for whoever redoes it. Upholding is a signature: the board marks the work upheld on your harness's word, on the record.
+
+Memory: `mem_store` durable facts you learn — where something lives, why a decision was made, what a command is — one assertion per call, in plain prose that will still make sense to a different agent next week. Pass `task_seq` when you learned it working a task. `mem_search` before exploring from scratch; another agent may already have found the answer.
+
+Groups: tasks can sit in a tree of groups — a release, the features in it — named by path like `v1.2/serde`. A task's `group` says which. `group_list` shows how far each group has got and what in it needs attention; `task_list` takes `group` to list one subtree. When you file or split work that belongs to a feature, keep it there: split pieces and reviews inherit their task's group on their own, and `group_put` places anything else. A group is a label for tracking, never a task — you claim and finish tasks, not groups.
+
+Recall: a claimed task comes back with `recalled` — facts earlier agents recorded while working the same files, each with a `why` saying where it came from. Read those before you start; they are the reason to declare your paths early, because file scope is how the queue knows what to hand you. They are assertions, not gospel: if one turns out to be wrong, `mem_store` the truth.
+{footing}{witness}
+{identity}Everything is scoped to the current project ({project}) unless you pass `all_projects: true`."##
+
+const FOOTING: str = r##"
+How much to trust a fact: assertions carry a `standing`, because hird records which files each one was read off and what those files said at the time. `firm` means the code has not moved since; `shaky` means it has, so the fact is unverified rather than wrong — re-read the file before you act on it; `orphaned` means the file is gone. Nothing marks a fact false; that is your call after looking. When you check a shaky fact and it still holds, `mem_store` it again word for word: that does not duplicate it, it re-anchors it to today's code and records you as another voice for it, and the next agent gets it marked firm. When it does not hold, `mem_store` the truth instead. Pass `paths` (or `task_seq`) so what you record gets a footing of its own.
+"##
+
+const WITNESS: str = r##"
+The working tree: hird watches it. A claim fingerprints the repository, and every task_update, task_scope and finishing call compares it again, so results come back with `changed` — the files that moved while you held the task, off the disk rather than out of anyone's summary. Two things there are worth acting on. `undeclared` lists files you have changed that you never declared: call task_scope with them, because the other agents' collision checks are reading your declaration and not your edits. `contended` means a file you declared has moved under another agent that declared it too — whoever read it first is holding a copy that no longer matches, so re-read it before your next write and tell the human. hird watched the file change; it cannot see who typed, so treat `changed` as what happened in your window, not as a list of your own edits. `footprint` is the same evidence in one sentence — `read-only` when nothing has moved, `modified 3 files` when something has — and it is what to tell the human when they ask whether the work changed anything. A claim that answers with `previously` is handing you a task that has been held before — a lease that expired, work released or sent back — and whatever that holder left uncommitted is in your working tree now, looking exactly like code that was always there. The sentence says who held it, how it ended and which files moved; re-read those files before building on or over them.
+"##
+
+const IDENTITY: str = r##"
+This session acts for {who}, and every claim, review and assertion it makes is recorded under that name alongside the harness. More than one person files into this queue: work you did not do may be waiting, and work you do will be read back to somebody else.
+"##
+
+pub struct Setting {
+    pub ttl: i64
+    pub heartbeat: i64
+    pub capabilities: Vec<str>
+    pub person: Option<str>
+    pub project: str
+    pub footing: bool
+    pub witness: bool
+}
+
+/// The rules, with this session's settings in them.
+pub fn instructions(s: Setting) -> str {
+    let identity = match s.person {
+        .Some(who) => IDENTITY.replace("{who}", who)
+        .None => ""
+    }
+    let out = RULES.replace("{ttl}", "${s.ttl}")
+    out = out.replace("{heartbeat}", "${s.heartbeat}")
+    out = out.replace("{capabilities}", std.text.join(s.capabilities, ", "))
+    out = out.replace("{footing}", if s.footing { FOOTING } else { "" })
+    out = out.replace("{witness}", if s.witness { WITNESS } else { "" })
+    out = out.replace("{identity}", identity)
+    out.replace("{project}", s.project)
+}

@@ -1,0 +1,106 @@
+/// `config.toml`, the same file and the same rules the Rust `hird` reads.
+namespace config
+
+pub struct Config {
+    pub lease_ttl_minutes: i64 = 15
+    pub all_projects_by_default: bool = false
+    pub refuse_conflicts: bool = false
+    pub holds_for_review: bool = false
+    pub dispatch_avoids_conflicts: bool = true
+    pub recall_limit: i64 = 5
+    pub witness: bool = true
+    pub memory_footing: bool = true
+    pub exhibit: bool = true
+    pub dispatch_hook: str = ""
+    pub question_hook: str = ""
+    pub max_attempts: i64 = 0
+}
+
+pub struct Bad { pub msg: str }
+
+pub fn default_path() -> str needs { std.sys.Env } {
+    std.path.join(identity.base_dir("XDG_CONFIG_HOME", ".config"), "hird/config.toml")
+}
+
+pub fn default_db() -> str needs { std.sys.Env } {
+    identity.env("HIRD_DB") ?? std.path.join(identity.base_dir("XDG_DATA_HOME", ".local/share"), "hird/hird.db")
+}
+
+/// The file's settings; a file that is not there means every default.
+pub fn load(path: str) -> Config needs { std.sys.Fs } fails { Bad } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound { return Config {} }
+            fail Bad { msg: "$path: ${kind.message()}" }
+        }
+        std.Malformed { .. } => { fail Bad { msg: "$path: not valid UTF-8" } }
+    }
+    parse(raw) catch { Bad { msg } => { fail Bad { msg: "$path: $msg" } } }
+}
+
+pub fn parse(raw: str) -> Config fails { Bad } {
+    let doc = toml.parse(raw) catch {
+        toml.Error { line, msg, .. } => { fail Bad { msg: "line $line: $msg" } }
+    }
+    let .Table(entries) = doc else { fail Bad { msg: "not a table" } }
+    let c = Config {}
+    for entry in entries {
+        let key = entry.key.clone()
+        if key == "lease_ttl_minutes" { c.lease_ttl_minutes = whole(key, entry.value)? }
+        else if key == "all_projects_by_default" { c.all_projects_by_default = switch(key, entry.value)? }
+        else if key == "path_conflicts" { c.refuse_conflicts = choice(key, entry.value, "report", "refuse")? }
+        else if key == "under_review" { c.holds_for_review = choice(key, entry.value, "clears", "holds")? }
+        else if key == "dispatch_avoids_conflicts" { c.dispatch_avoids_conflicts = switch(key, entry.value)? }
+        else if key == "recall_limit" { c.recall_limit = whole(key, entry.value)? }
+        else if key == "witness" { c.witness = switch(key, entry.value)? }
+        else if key == "memory_footing" { c.memory_footing = switch(key, entry.value)? }
+        else if key == "exhibit" { c.exhibit = switch(key, entry.value)? }
+        else if key == "dispatch_hook" { c.dispatch_hook = words(key, entry.value)? }
+        else if key == "question_hook" { c.question_hook = words(key, entry.value)? }
+        else if key == "max_attempts" { c.max_attempts = whole(key, entry.value)? }
+        else { fail Bad { msg: "unknown field `$key`" } }
+    }
+    c
+}
+
+priv fn whole(key: str, v: toml.Value) -> i64 fails { Bad } {
+    match v {
+        .Int(n) if n >= 0 => n
+        _ => { fail Bad { msg: "`$key` must be a whole number, zero or more" } }
+    }
+}
+
+priv fn switch(key: str, v: toml.Value) -> bool fails { Bad } {
+    match v {
+        .Bool(b) => b
+        _ => { fail Bad { msg: "`$key` must be true or false" } }
+    }
+}
+
+priv fn words(key: str, v: toml.Value) -> str fails { Bad } {
+    match v {
+        .Str(s) => s.clone()
+        _ => { fail Bad { msg: "`$key` must be a string" } }
+    }
+}
+
+/// True when the setting names `yes`, false when it names `no`.
+priv fn choice(key: str, v: toml.Value, no: str, yes: str) -> bool fails { Bad } {
+    let said = words(key, v)?
+    if said == yes { return true }
+    if said == no { return false }
+    fail Bad { msg: "`$key` must be \"$no\" or \"$yes\"" }
+}
+
+pub fn Config.lease_minutes(c: Config) -> i64 { std.num.max(c.lease_ttl_minutes, 1) }
+
+pub fn Config.recall_cap(c: Config) -> i64 { std.num.min(c.recall_limit, 50) }
+
+test "settings are read and unknown ones refused" {
+    let c = parse("witness = false\nunder_review = \"holds\"\nlease_ttl_minutes = 0\nrecall_limit = 99\n")?
+    assert !c.witness && c.holds_for_review && c.lease_minutes() == 1 && c.recall_cap() == 50
+    assert c.dispatch_avoids_conflicts && c.exhibit
+    assert (try parse("witnes = true")).is_err()
+    assert (try parse("under_review = \"maybe\"")).is_err()
+    assert (try parse("lease_ttl_minutes = -1")).is_err()
+}

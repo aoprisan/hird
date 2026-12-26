@@ -1,0 +1,95 @@
+/// Where a task's work lives outside the queue: branch, worktree, pull request.
+namespace links
+
+/// Absent leaves a link as it is; empty clears it.
+pub struct Change {
+    pub branch: Option<str>
+    pub worktree: Option<str>
+    pub pr_url: Option<str>
+}
+
+pub fn Change.is_empty(l: Change) -> bool { l.branch is .None && l.worktree is .None && l.pr_url is .None }
+
+pub fn Change.normalized(l: Change) -> Change fails { db.Refused } {
+    let branch = clean(l.branch, "branch", 255)?
+    if has_space(branch ?? "") { fail refused("branch", branch ?? "", "a branch name has no whitespace") }
+    let worktree = clean(l.worktree, "worktree", 1024)?
+    let pr_url = clean(l.pr_url, "pr_url", 2048)?
+    let url = pr_url ?? ""
+    if !url.is_empty() && !url.starts_with("https://") && !url.starts_with("http://") {
+        fail refused("pr_url", url, "a pull request link is an http(s) URL")
+    }
+    if has_space(url) { fail refused("pr_url", url, "a URL has no whitespace") }
+    Change { branch, worktree, pr_url }
+}
+
+priv fn refused(name: str, value: str, why: str) -> db.Refused {
+    db.Refused { msg: "$name ${text.quoted(value)} refused: $why" }
+}
+
+priv fn has_space(s: str) -> bool {
+    for c in s.chars() { if std.text.is_whitespace(c) { return true } }
+    false
+}
+
+priv fn clean(value: Option<str>, name: str, max: u64) -> Option<str> fails { db.Refused } {
+    let .Some(raw) = value else { return .None }
+    let kept = raw.trim()
+    if kept.char_count() > max { fail db.Refused { msg: "$name is longer than $max characters" } }
+    for c in kept.chars() {
+        if c < 32 || (c >= 127 && c < 160) { fail db.Refused { msg: "$name must not contain control characters" } }
+    }
+    .Some(kept)
+}
+
+priv fn some(s: str) -> Option<str> { if s.is_empty() { .None } else { .Some(s.clone()) } }
+
+pub fn of_task(c: db.Conn, task_id: str) -> Option<model.Links> needs { db.Sq } fails { db.Refused } {
+    let .Some(row) = db.one(c, "SELECT branch, worktree, pr_url, updated_by, at FROM task_links WHERE task_id = ?1", [db.t(task_id)])? else { return .None }
+    let found = model.Links { branch: some(row.text(0)), worktree: some(row.text(1)), pr_url: some(row.text(2)), updated_by: row.text(3), at: row.text(4) }
+    if found.branch is .None && found.worktree is .None && found.pr_url is .None { return .None }
+    .Some(found)
+}
+
+pub fn set(c: db.Conn, task_id: str, actor: str, change: Change, now: str) -> Option<model.Links> needs { db.Store } fails { db.Refused } {
+    let old_branch: str = ""
+    let old_tree: str = ""
+    let old_pr: str = ""
+    if of_task(c, task_id)? is .Some(old) {
+        old_branch = old.branch ?? ""
+        old_tree = old.worktree ?? ""
+        old_pr = old.pr_url ?? ""
+    }
+    let branch = change.branch.clone() ?? old_branch.clone()
+    let worktree = change.worktree.clone() ?? old_tree.clone()
+    let pr_url = change.pr_url.clone() ?? old_pr.clone()
+    let moved: Vec<str> = []
+    note_move(mut moved, "branch", old_branch, branch)
+    note_move(mut moved, "worktree", old_tree, worktree)
+    note_move(mut moved, "pr", old_pr, pr_url)
+    if !moved.is_empty() {
+        let _ = db.exec(c, r#"INSERT INTO task_links (task_id, branch, worktree, pr_url, updated_by, at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT (task_id) DO UPDATE SET
+           branch = excluded.branch, worktree = excluded.worktree,
+           pr_url = excluded.pr_url, updated_by = excluded.updated_by, at = excluded.at"#,
+            [db.t(task_id), db.t(branch), db.t(worktree), db.t(pr_url), db.t(actor), db.t(now)])?
+        audit.append(c, audit.Entry {
+            task_id: task_id.clone(), at: now.clone(), actor: actor.clone(), kind: "linked"
+            detail: std.text.join(moved, "; "), evidence: pr_url
+        })?
+    }
+    of_task(c, task_id)?
+}
+
+priv fn note_move(mut moved: Vec<str>, name: str, old: str, new: str) {
+    if old == new { return }
+    moved.push(if new.is_empty() { "$name cleared" } else { "$name $new" })
+}
+
+test "links are checked before they are stored" {
+    let ok = Change { branch: .Some(" main "), worktree: .None, pr_url: .Some("") }.normalized()?
+    assert ok.branch == .Some("main") && ok.pr_url == .Some("")
+    assert (try Change { branch: .Some("a b"), worktree: .None, pr_url: .None }.normalized()).is_err()
+    assert (try Change { branch: .None, worktree: .None, pr_url: .Some("ftp://x") }.normalized()).is_err()
+}

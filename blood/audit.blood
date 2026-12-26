@@ -1,0 +1,47 @@
+/// The append-only record of what happened to each task.
+namespace audit
+
+/// Remember which model and role sit behind an actor, the first time only.
+pub fn declare(c: db.Conn, actor: str, model: str, role: str) needs { db.Store } fails { db.Refused } {
+    let _ = db.exec(c, "INSERT OR IGNORE INTO agent_sessions (actor, model, role, first_seen) VALUES (?1, ?2, ?3, ?4)",
+        [db.t(actor), db.t(model), db.t(role), db.t(text.now())])?
+}
+
+pub struct Entry {
+    pub task_id: str
+    pub at: str
+    pub actor: str
+    pub kind: str
+    pub detail: str
+    pub from: str = ""
+    pub to: str = ""
+    pub evidence: str = ""
+}
+
+pub fn append(c: db.Conn, e: Entry) needs { db.Store } fails { db.Refused } {
+    let _ = db.exec(c, r#"INSERT INTO task_events
+           (id, task_id, at, actor, kind, detail, from_state, to_state, evidence, model, role)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+           COALESCE((SELECT model FROM agent_sessions WHERE actor = ?4), ''),
+           COALESCE((SELECT role  FROM agent_sessions WHERE actor = ?4), ''))"#,
+        [db.t(text.new_id()), db.t(e.task_id), db.t(e.at), db.t(e.actor), db.t(e.kind), db.t(e.detail),
+         db.t(e.from), db.t(e.to), db.t(e.evidence)])?
+}
+
+/// Something worth recording that left the task's status alone.
+pub fn event(c: db.Conn, task_id: str, at: str, actor: str, kind: str, detail: str) needs { db.Store } fails { db.Refused } {
+    append(c, Entry { task_id: task_id.clone(), at: at.clone(), actor: actor.clone(), kind: kind.clone(), detail: detail.clone() })?
+}
+
+/// The task's last `limit` events, oldest first.
+pub fn recent(c: db.Conn, task_id: str, limit: i64) -> Vec<Entry> needs { db.Sq } fails { db.Refused } {
+    let out: Vec<Entry> = []
+    let found = db.rows(c, r#"SELECT task_id, at, actor, kind, detail
+             FROM (SELECT id, task_id, at, actor, kind, detail FROM task_events
+                   WHERE task_id = ?1 ORDER BY at DESC, id DESC LIMIT ?2)
+             ORDER BY at ASC, id ASC"#, [db.t(task_id), db.n(limit)])?
+    for row in found {
+        out.push(Entry { task_id: row.text(0), at: row.text(1), actor: row.text(2), kind: row.text(3), detail: row.text(4) })
+    }
+    out
+}
