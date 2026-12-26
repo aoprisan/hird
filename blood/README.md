@@ -74,8 +74,8 @@ It differs from the Rust server in these ways:
 - A roster that is not TOML, or has a value of the wrong type, is refused in
   different words, as is a body that is not JSON.
 - A mistyped option is refused without a suggestion of the one it resembles.
-- Ctrl-C gives open connections five seconds to finish. The Rust server waits
-  for as long as they stay open.
+- Ctrl-C ends open event streams at once and gives other connections five
+  seconds to finish. The Rust server waits for as long as either stays open.
 - Request headers may take 8 KiB and 32 lines.
 
 ## Where it differs
