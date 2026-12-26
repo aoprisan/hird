@@ -31,4 +31,4 @@ The design is
 [the factory page](https://aoprisan.github.io/hird/factory.html) steps
 through a release.
 
-Licensed under MIT or Apache-2.0, at your option.
+Licensed under [MIT](../LICENSE-MIT).
