@@ -8,7 +8,7 @@ pub struct Rollup {
     pub json: str
 }
 
-priv struct Tally { open: i64, claimed: i64, in_progress: i64, done: i64, failed: i64, cancelled: i64 }
+@derive(Copy) priv struct Tally { open: i64, claimed: i64, in_progress: i64, done: i64, failed: i64, cancelled: i64 }
 
 priv fn Tally.add(mut t: Tally, status: str) {
     if status == "open" { t.open += 1 }

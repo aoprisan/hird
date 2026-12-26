@@ -21,8 +21,6 @@ priv fn ends_in_star(parts: Vec<str>) -> bool {
     !parts.is_empty() && parts[parts.len() - 1] == "**"
 }
 
-pub fn is_everything(pattern: str) -> bool { (normalize(pattern) ?? "") == "**" }
-
 pub fn is_literal(pattern: str) -> bool {
     match normalize(pattern) {
         .Some(p) => !p.contains("*") && !p.contains("?")
@@ -132,7 +130,7 @@ test "patterns have one spelling" {
     assert normalize("a/**/**/b") == .Some("a/**/b")
     assert normalize("../x") == .None
     assert normalize("  ") == .None
-    assert is_everything("**/") && is_literal("a/b") && !is_literal("a/*")
+    assert is_literal("a/b") && !is_literal("a/*")
 }
 
 test "matching walks segments" {

@@ -49,9 +49,9 @@ pub fn of_task(c: db.Conn, w: Option<eyes.Witness>, task: model.Task, limit: u64
     if out.len() < limit { by_wording(c, task, limit, taken, mut out)? }
     out.sort_by_key { r => r.strength }
     out.truncate(limit)
-    for i in 0..out.len() {
-        out[i].standing = footing.standing(c, w, task.project, out[i].assertion.id)
-        out[i].corroboration = footing.corroboration(c, out[i].assertion)
+    for r in mut out {
+        r.standing = footing.standing(c, w, task.project, r.assertion.id)
+        r.corroboration = footing.corroboration(c, r.assertion)
     }
     out.sort_by_key { r => r.strength * 10 + rank(r.standing) }
     out

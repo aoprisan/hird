@@ -284,7 +284,7 @@ priv fn taken_message(t: model.Task) -> str {
 pub struct Deferred { pub seq: i64, pub conflicts: Vec<model.Conflict> }
 pub struct Recused { pub seq: i64, pub recusal: model.Recusal }
 pub struct Incompatible { pub seq: i64, pub missing: Vec<str> }
-pub struct Held { pub seq: i64, pub review: i64 }
+@derive(Copy) pub struct Held { pub seq: i64, pub review: i64 }
 pub struct Awaiting { pub seq: i64, pub question: model.Question }
 
 /// The best task to work, and why each better one was passed over.

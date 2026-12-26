@@ -27,8 +27,8 @@ pub fn new_id() -> str needs { std.sys.Clock, std.sys.Random } {
     // monotonic clock still tells two ids in one process apart.
     while chance.len() < 16 { chance.push(((std.sys.Clock.now() >> (chance.len() % 8)) & 255).to_u8()) }
     let out: str = ""
-    for i in 0..10 { out.push_byte(CROCKFORD.byte((ms >> ((9 - i) * 5)) & 31)) }
-    for b in chance { out.push_byte(CROCKFORD.byte(b.to_u64() & 31)) }
+    for i in 0..10 { out.push_byte(CROCKFORD.byte((ms >> ((9 - i) * 5)) & 31) & 127) }
+    for b in chance { out.push_byte(CROCKFORD.byte(b.to_u64() & 31) & 127) }
     out
 }
 

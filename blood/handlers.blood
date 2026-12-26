@@ -117,7 +117,7 @@ priv fn barred(c: db.Conn, seq: i64, actor: str) -> Option<str> needs { db.Sq } 
     }
 }
 
-@derive(std.Json) priv struct SeqArgs { seq: i64 }
+@derive(std.Json, Copy) priv struct SeqArgs { seq: i64 }
 
 priv fn get(s: session.Session, a: SeqArgs) -> str needs { session.Live } fails { db.Refused } {
     s.sweep_announcing()
@@ -351,7 +351,7 @@ priv fn reminder(got: tasks.Claim, heartbeat: i64, recalled: bool, held_before: 
     said
 }
 
-@derive(std.Json) priv struct NextArgs { all_projects: Option<bool> = .None, avoid_conflicts: Option<bool> = .None }
+@derive(std.Json, Copy) priv struct NextArgs { all_projects: Option<bool> = .None, avoid_conflicts: Option<bool> = .None }
 
 priv fn next(s: session.Session, a: NextArgs) -> str needs { session.Live } fails { db.Refused } {
     s.sweep_announcing()
@@ -552,7 +552,7 @@ priv fn release(s: session.Session, a: ReleaseArgs) -> str needs { session.Live 
 }
 
 /// Token figures to put on record, checked before anything is written.
-priv struct Spent { input: i64, output: i64 }
+@derive(Copy) priv struct Spent { input: i64, output: i64 }
 
 priv fn spent(input: Option<u64>, output: Option<u64>) -> Option<Spent> fails { db.Refused } {
     if input is .None && output is .None { return .None }
@@ -560,9 +560,8 @@ priv fn spent(input: Option<u64>, output: Option<u64>) -> Option<Spent> fails { 
 }
 
 priv fn figure(name: str, value: u64) -> i64 fails { db.Refused } {
-    let n = if value > std.i64.MAX.to_u64() { std.i64.MAX } else { value.to_i64() }
-    usage.check(name, n)?
-    n
+    usage.check(name, value)?
+    value.to_i64()
 }
 
 priv fn put_on_record(s: session.Session, seq: i64, what: Option<Spent>) needs { session.Live } fails { db.Refused } {
@@ -735,7 +734,7 @@ priv fn group_put(s: session.Session, a: GroupPutArgs) -> str needs { session.Li
     if a.seqs.is_empty() { fail db.Refused { msg: "name at least one task in `seqs`" } }
     let rows: Vec<str> = []
     for p in groups.put(s.c, s.project, a.path, a.seqs, s.agent.actor())? {
-        let how = if p.joined { "joined" } else if p.from is .Some(_) { "moved" } else { "already" }
+        let how = if p.from is .Some(_) { "moved" } else if p.joined { "joined" } else { "already" }
         rows.push(placed_row(p.seq, how, p.from))
     }
     let o = reply.new()

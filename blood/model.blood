@@ -387,7 +387,7 @@ pub fn describe_voices(actors: Vec<str>) -> Option<str> {
     if actors.len() - 1 > shown.len() { sentence.push(" and ${actors.len() - 1 - shown.len()} more") }
     let harnesses: Vec<str> = []
     for actor in actors {
-        let harness = identity.harness_of(actor.clone()).clone()
+        let harness = identity.harness_of(actor).clone()
         if !harnesses.contains(harness) { harnesses.push(move harness) }
     }
     if harnesses.len() > 1 { sentence.push(", independently across ${harnesses.len()} harnesses") }

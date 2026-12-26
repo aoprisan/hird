@@ -2049,3 +2049,29 @@ fn every_implementation_describes_itself_alike() {
     assert_eq!(hello["serverInfo"], rust_hello["serverInfo"]);
     assert_eq!(tools, rust_tools);
 }
+
+/// `group_put` says what became of each task: new to a group, moved out of
+/// another one, or there already.
+#[test]
+fn putting_tasks_in_a_group_says_where_each_came_from() {
+    let sandbox = Sandbox::new();
+    sandbox.run(&["add", "one"]);
+    sandbox.run(&["add", "two"]);
+    sandbox.run(&["group", "add", "old"]);
+    sandbox.run(&["group", "add", "new"]);
+    sandbox.run(&["group", "put", "old", "1"]);
+
+    let mut session = McpSession::start(&sandbox, "codex");
+    let put = json!({"path": "new", "seqs": [1, 2]});
+    let first = session.call("group_put", put.clone()).unwrap();
+    assert_eq!(
+        first["placed"],
+        json!([
+            {"seq": 1, "placement": "moved", "from": "old"},
+            {"seq": 2, "placement": "joined"},
+        ])
+    );
+    let again = session.call("group_put", put).unwrap();
+    assert_eq!(again["placed"][0]["placement"], "already");
+    session.shutdown();
+}

@@ -11,7 +11,7 @@ pub fn parse(raw: str) -> str fails { db.Refused } {
     fail db.Refused { msg: "unknown verdict ${text.quoted(word)}: say \"upheld\" if the work stands, or \"sent_back\" to return it to the pool carrying your findings" }
 }
 
-pub struct Delivered {
+@derive(Copy) pub struct Delivered {
     pub seq: i64
     pub upheld: bool
     pub reopened: bool

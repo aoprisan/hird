@@ -151,8 +151,7 @@ priv fn react(mut s: session.Session, mut w: mcp.Session, mut client: str, event
                 db.Refused { msg } => mcp.Tool.Result.error(msg)
                 std.json.Bad { field, expected, .. } => {
                     let what = if field is .Some(name) { "`$name`: " } else { "" }
-                    let _ = w.reply_error(call.id, jsonrpc.RpcError { code: -32602, message: "failed to deserialize parameters: ${what}expected $expected" })
-                    return
+                    mcp.Tool.Result.error("failed to deserialize parameters: ${what}expected $expected")
                 }
             }
             let _ = w.reply_tool(call.id, move result)

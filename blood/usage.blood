@@ -1,7 +1,7 @@
 /// The tokens agents say a task cost them.
 namespace usage
 
-const REPORT_MAX: i64 = 1_000_000_000_000
+const REPORT_MAX: u64 = 1_000_000_000_000
 
 pub struct Holder {
     pub holder: str
@@ -17,15 +17,14 @@ pub struct Totals {
     pub by_holder: Vec<Holder>
 }
 
-pub fn check(name: str, value: i64) fails { db.Refused } {
+pub fn check(name: str, value: u64) fails { db.Refused } {
     if value > REPORT_MAX {
         fail db.Refused { msg: "$name $value is more than one report may claim ($REPORT_MAX)" }
     }
 }
 
+/// Add to what a task has cost. The caller has checked the figures.
 pub fn report(c: db.Conn, seq: i64, actor: str, model_name: str, input: i64, output: i64) needs { db.Store } fails { db.Refused } {
-    check("input_tokens", input)?
-    check("output_tokens", output)?
     db.tx(c) {
         let task = tasks.require_holder(c, seq, actor)?
         if input > 0 || output > 0 {
