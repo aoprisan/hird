@@ -1,7 +1,7 @@
 # hird in Blood
 
 A second implementation of hird, written in
-[Blood](https://github.com/anomalyco/blood) 0.0.23: the whole `hird` command,
+[Blood](https://github.com/anomalyco/blood) 0.0.25: the whole `hird` command,
 with its MCP server, terminal board, web board, hooks and installer, and
 `hird-server`. The Rust programs are still the ones to install. This is an
 experiment on a pre-alpha compiler, whose TLS and cryptography nobody has

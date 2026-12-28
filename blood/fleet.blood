@@ -234,7 +234,7 @@ priv fn Held.offers(h: Held, name: str) -> bool {
 priv fn Held.ask(mut h: Held, body: [u8]) -> str needs { session.Live } {
     if h.wire.feed(body) is .Some(event) { h.act(event) }
     let out: str = ""
-    for sent in h.wire.take_outbound() { out = sent.bytes.into_str_lossy() }
+    for sent in h.wire.take_outbound() { out = sent.bytes.clone().into_str_lossy() }
     out
 }
 
