@@ -1,7 +1,7 @@
 Package {
     name: "hird"
     version: "0.3.1"
-    toolchain: "0.0.27"
+    toolchain: "0.0.28"
     entry: "hird.main"
     ffi: Ffi {
         symbols: ["hs_*"]
