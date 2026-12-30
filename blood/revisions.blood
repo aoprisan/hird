@@ -30,9 +30,13 @@ priv fn renamed(message: str, from: str, to: str) -> str {
     "${message[0..key]}${rest[0..at]}$to${rest[at + from.len()..]}"
 }
 
-/// The list of revisions in a discovery or a refusal, with the older ones.
+/// The list of revisions in a discovery or a refusal, with the older ones. The
+/// package names only the last one there. The key is part of what is looked for,
+/// as a tool's answer may hold a list with that date in it.
 pub fn widened(said: str) -> str {
-    said.replace(":[\"2026-07-28\",\"2025-11-25\",\"2025-06-18\"]", ":[${std.text.join([reply.quote(v) for v in all()], ",")}]")
+    let list = std.text.join([reply.quote(v) for v in all()], ",")
+    said.replace("\"supportedVersions\":[\"2026-07-28\"]", "\"supportedVersions\":[$list]")
+        .replace("\"supported\":[\"2026-07-28\"]", "\"supported\":[$list]")
 }
 
 test "an old client is told its own revision, and nothing else changes" {
@@ -43,8 +47,10 @@ test "an old client is told its own revision, and nothing else changes" {
     assert is_old("2025-03-26") && !is_old("2025-06-18")
 }
 
-test "a discovery lists every revision" {
-    assert widened(r#"{"supportedVersions":["2026-07-28","2025-11-25","2025-06-18"],"a":1}"#)
-        == r#"{"supportedVersions":["2024-11-05","2025-03-26","2025-06-18","2025-11-25","2026-07-28"],"a":1}"#
+test "a discovery and a refusal list every revision" {
+    let every = r#"["2024-11-05","2025-03-26","2025-06-18","2025-11-25","2026-07-28"]"#
+    assert widened(r#"{"supportedVersions":["2026-07-28"],"a":1}"#) == "{\"supportedVersions\":$every,\"a\":1}"
+    assert widened(r#"{"supported":["2026-07-28"],"requested":"x"}"#) == "{\"supported\":$every,\"requested\":\"x\"}"
+    assert widened(r#"{"tags":["2026-07-28"]}"#) == r#"{"tags":["2026-07-28"]}"#
     assert widened("{}") == "{}"
 }

@@ -1,7 +1,7 @@
 Package {
     name: "hird"
     version: "0.3.1"
-    toolchain: "0.0.26"
+    toolchain: "0.0.27"
     entry: "hird.main"
     ffi: Ffi {
         symbols: ["hs_*"]
@@ -18,8 +18,8 @@ Package {
         Dep { name: "ui.tokens", source: .Blood, caps: [] },
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] },
-        Grant { via: ["http", "tls"], caps: [.Fs] },
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] },
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] },
+        Grant { source: .Blood, via: ["http", "tls"], caps: [.Fs] },
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] },
     ]
 }

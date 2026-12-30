@@ -36,7 +36,7 @@ test-factory:
     cargo test -p hird-factory
 
 # Build the Blood `hird` and put it through the same integration tests.
-# Needs the Blood 0.0.26 toolchain; `check` does not run this.
+# Needs the Blood 0.0.27 toolchain; `check` does not run this.
 test-blood: build
     cargo build -p hird-server
     python3 blood/sync.py target/debug/hird target/debug/hird-server
