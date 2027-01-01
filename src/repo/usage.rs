@@ -113,7 +113,7 @@ fn for_id(conn: &Connection, task_id: &str) -> Result<TaskUsage> {
            FROM task_usage
           WHERE task_id = ?1
           GROUP BY holder, model
-          ORDER BY MIN(id)",
+          ORDER BY MIN(rowid)",
     )?;
     let rows = stmt.query_map([task_id], |row| {
         Ok((
@@ -202,6 +202,21 @@ mod tests {
         assert_eq!((usage.input_tokens, usage.output_tokens), (107, 13));
         let holders: Vec<_> = usage.by_holder.iter().map(|h| h.holder.as_str()).collect();
         assert_eq!(holders, ["a", "b"]);
+    }
+
+    /// Ids made in the same millisecond sort at random, so they can't give the order.
+    #[test]
+    fn holders_are_listed_in_the_order_they_first_reported() {
+        let (db, seq) = db_with_task();
+        let names: Vec<String> = (0..20).map(|i| format!("holder-{i}")).collect();
+        for name in &names {
+            db.tasks().claim(seq, name, TTL).unwrap();
+            db.usage().report(seq, name, None, spent(1, 1)).unwrap();
+            db.tasks().release(seq, name, "handing over").unwrap();
+        }
+        let usage = db.usage().for_task(seq).unwrap();
+        let holders: Vec<_> = usage.by_holder.iter().map(|h| &h.holder).collect();
+        assert_eq!(holders, names.iter().collect::<Vec<_>>());
     }
 
     #[test]

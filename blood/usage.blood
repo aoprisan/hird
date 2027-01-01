@@ -37,7 +37,7 @@ pub fn report(c: db.Conn, seq: i64, actor: str, model_name: str, input: i64, out
 pub fn of_task(c: db.Conn, task_id: str) -> Totals needs { db.Sq } fails { db.Refused } {
     let out = Totals { input_tokens: 0, output_tokens: 0, reports: 0, by_holder: [] }
     let found = db.rows(c, r#"SELECT holder, model, SUM(input_tokens), SUM(output_tokens), COUNT(*)
-           FROM task_usage WHERE task_id = ?1 GROUP BY holder, model ORDER BY MIN(id)"#, [db.t(task_id)])?
+           FROM task_usage WHERE task_id = ?1 GROUP BY holder, model ORDER BY MIN(rowid)"#, [db.t(task_id)])?
     for row in found {
         out.input_tokens += row.int(2)
         out.output_tokens += row.int(3)
