@@ -147,7 +147,7 @@ priv fn Tour.handover(t: Tour) -> str {
 
 /// One tool call that belongs to no session, as a request to the server.
 priv fn Tour.call(t: Tour, at: std.sync.Shared<std.sync.Mutex<fleet.Fleet>>, token: str, tool: str, args: str) -> Said needs { session.Live } fails { db.Refused } {
-    let meta = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"hird-tour","version":"0.3.1"},"io.modelcontextprotocol/clientCapabilities":{}}"#
+    let meta = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"hird-tour","version":"0.4.0"},"io.modelcontextprotocol/clientCapabilities":{}}"#
     let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args,$meta}}"
     let ask = streamable.Ask {
         method: "POST", path: "/mcp", body: std.bytes.of_str(body)

@@ -210,7 +210,7 @@ priv fn Held.reply(mut h: Held, sent: streamable.Message, body: [u8]) -> str nee
     said
 }
 
-const SERVER_META: str = r#""_meta":{"io.modelcontextprotocol/serverInfo":{"name":"hird","version":"0.3.1","title":"hird work queue & memory"}},"#
+const SERVER_META: str = r#""_meta":{"io.modelcontextprotocol/serverInfo":{"name":"hird","version":"0.4.0","title":"hird work queue & memory"}},"#
 
 /// A call whose arguments are null is one without any.
 priv fn without_null(body: [u8]) -> Vec<u8> {

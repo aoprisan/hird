@@ -429,7 +429,7 @@ namespace options
 
 /// Coordinate AI coding agents across harnesses through a shared work queue and a shared assertion memory, all in one local SQLite database
 @derive(cli.Command)
-@cli.Command(name: "hird", version: "hird 0.3.1")
+@cli.Command(name: "hird", version: "hird 0.4.0")
 pub struct Hird {
     @cli.Command(value_name: "PATH", help: "Database file to use. Overrides HIRD_DB and the default location")
     pub db: Option<str>

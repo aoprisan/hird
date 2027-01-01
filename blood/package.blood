@@ -1,6 +1,6 @@
 Package {
     name: "hird"
-    version: "0.3.1"
+    version: "0.4.0"
     toolchain: "0.0.30"
     entry: "hird.main"
     ffi: Ffi {

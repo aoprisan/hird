@@ -29,7 +29,7 @@ dependencies that clear on merge, branch and PR links, and an append-only
 audit trail that records the model behind every move. The herdr
 plugin packages the pairing, with an optional harness classifier. Releases are
 tagged and published, with prebuilt `hird` and `hird-server` binaries for
-Linux and Apple silicon; the current one is 0.3.1.
+Linux and Apple silicon; the current one is 0.4.0.
 
 `DESIGN.md` records each of those decisions as it was made and stays the
 specification. This file is only about what is not built yet.
