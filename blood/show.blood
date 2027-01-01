@@ -18,12 +18,12 @@ priv fn target(s: session.Session, a: options.ShowArgs, path: str) needs { hird.
         fail db.Refused { msg: "--why, --recall and --brief ask about a task; ${text.quoted(path)} is not a task number" }
     }
     if !path.starts_with("./") {
-        let known = try {
+        let known: Option<str> = try {
             let clean = groups.normalize_path(path)?
             groups.require(s.c, s.project, clean)?
-            clean
-        } catch { db.Refused { .. } => "" }
-        if !known.is_empty() { return board.show_group(s, known)? }
+            .Some(clean)
+        } catch { db.Refused { .. } => .None }
+        if known is .Some(group) { return board.show_group(s, group)? }
     }
     s.look()
     blame(s, path)?
