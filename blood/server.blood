@@ -6,7 +6,7 @@ priv fn wire(s: session.Session) -> mcp.Session fails { mcp.Error } { opened(pro
 
 /// The same with these instructions and tools.
 pub fn opened(instructions: str, move tools: Vec<mcp.Tool>) -> mcp.Session fails { mcp.Error } {
-    let setup = mcp.Session.Config.new("hird", "0.3.1")
+    let setup = mcp.Session.Config.new("hird", "0.4.0")
     setup.server.title = .Some("hird work queue & memory")
     setup.instructions = .Some(instructions.clone())
     setup.cache = mcp.CachePolicy { ttl: .Some(std.time.millis(0)), scope: .Private }

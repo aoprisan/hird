@@ -61,7 +61,7 @@ pub fn parse(args: Vec<str>) -> Said fails { Usage } {
         let arg = args[i].clone()
         if arg == "quickstart" { return quickstart(args[i + 1..].to_vec())? }
         if arg == "help" { return .Show(help_on(args[i + 1..].to_vec())?) }
-        if arg == "-V" || arg.starts_with("-V") || arg == "--version" { return .Show("hird-server 0.3.1\n") }
+        if arg == "-V" || arg.starts_with("-V") || arg == "--version" { return .Show("hird-server 0.4.0\n") }
         if arg == "--help" { return .Show(central_help.LONG.clone()) }
         if arg.starts_with("-h") { return .Show(central_help.SHORT.clone()) }
         if arg == "--" && i + 1 == args.len() { break }

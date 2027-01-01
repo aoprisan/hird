@@ -73,7 +73,7 @@ it against the release's checksum, and installs it as `~/.local/bin/hird`.
 Append `-s -- --install-skill` to the `sh` to also install the agent skill,
 `-s -- --server` to also install `hird-server` (the central queue and the
 software factory) as `~/.local/bin/hird-server`, and set
-`HIRD_VERSION=v0.3.1` to pin a release instead of taking the latest.
+`HIRD_VERSION=v0.4.0` to pin a release instead of taking the latest.
 
 With a Rust toolchain, `cargo install hird --locked` gets the same binary
 from crates.io (and `cargo install hird-server --locked` gets

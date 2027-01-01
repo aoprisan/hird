@@ -19,7 +19,7 @@
 #
 # HIRD_VERSION pins a release tag (default: the latest release):
 #
-#   HIRD_VERSION=v0.3.1 sh scripts/get.sh
+#   HIRD_VERSION=v0.4.0 sh scripts/get.sh
 #
 # Building from source instead is scripts/install.sh, which needs a Rust
 # toolchain and nothing here.
