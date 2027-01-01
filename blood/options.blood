@@ -307,7 +307,7 @@ namespace options
     pub clear: bool
 }
 
-@derive(cli.Command) pub struct ScopeFilterArgs {
+@derive(cli.Command, Copy) pub struct ScopeFilterArgs {
     @cli.Command(help: "Span every project rather than just the current one")
     pub all_projects: bool
 }

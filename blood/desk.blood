@@ -13,7 +13,7 @@ pub const POLL: i64 = SECOND / 2
 /// runs git and hashes whatever is dirty.
 const LOOK: i64 = SECOND * 2
 
-pub enum Key {
+@derive(Copy) pub enum Key {
     Char { c: std.text.Char }
     Enter, Esc, Tab, BackTab, Backspace, Up, Down, Left, Right, Home, End
 }
